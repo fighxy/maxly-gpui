@@ -1,11 +1,13 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use max_proto::redact::redact_urls;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+use tracing::{debug, warn};
 
 use crate::{Result, TransportError};
 
@@ -98,16 +100,53 @@ pub async fn connect(
     tls: Arc<ClientConfig>,
     connect_timeout: Duration,
 ) -> Result<TlsStream<TcpStream>> {
+    let started = Instant::now();
     let name = ServerName::try_from(endpoint.host.clone())
         .map_err(|_| TransportError::ServerName(endpoint.host.clone()))?;
+    debug!(host = %endpoint.host, port = endpoint.port, "tcp connect");
     let tcp = tokio::time::timeout(
         connect_timeout,
         TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
     )
     .await
-    .map_err(|_| TransportError::ConnectTimeout(endpoint.to_string()))??;
+    .map_err(|_| {
+        warn!(
+            host = %endpoint.host,
+            port = endpoint.port,
+            timeout_ms = connect_timeout.as_secs_f64() * 1000.0,
+            "tcp connect timed out"
+        );
+        TransportError::ConnectTimeout(endpoint.to_string())
+    })?
+    .map_err(|e| {
+        warn!(
+            host = %endpoint.host,
+            port = endpoint.port,
+            error = %redact_urls(&e.to_string()),
+            "tcp connect failed"
+        );
+        e
+    })?;
     tcp.set_nodelay(true)?;
-    Ok(TlsConnector::from(tls).connect(name, tcp).await?)
+    let stream = TlsConnector::from(tls)
+        .connect(name, tcp)
+        .await
+        .map_err(|e| {
+            warn!(
+                host = %endpoint.host,
+                port = endpoint.port,
+                error = %redact_urls(&e.to_string()),
+                "tls handshake failed"
+            );
+            e
+        })?;
+    debug!(
+        host = %endpoint.host,
+        port = endpoint.port,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "tls connected"
+    );
+    Ok(stream)
 }
 
 #[cfg(test)]

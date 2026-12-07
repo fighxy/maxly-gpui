@@ -6,7 +6,7 @@
 
 use max_proto::Opcode;
 use max_proto::schema::packets::contact::{
-    contact_create, contact_info, contact_list, contact_update,
+    contact_by_phone, contact_create, contact_info, contact_list, contact_update,
 };
 use max_transport::Transport;
 use serde::Serialize;
@@ -63,6 +63,15 @@ pub async fn create(transport: &Transport, phone: &str, name: &str) -> Result<Op
         last_name: last.map(|s| s.to_string()),
     };
     let r: contact_create::Response = transport.call(Opcode::ContactCreate, &params).await?;
+    Ok(r.contact)
+}
+
+/// Find a user by phone (`CONTACT_BY_PHONE`, opcode 46). `None` when nobody has it.
+pub async fn by_phone(transport: &Transport, phone: &str) -> Result<Option<Contact>> {
+    let params = contact_by_phone::Parameters {
+        phone: phone.trim().to_string(),
+    };
+    let r: contact_by_phone::Response = transport.call(Opcode::ContactByPhone, &params).await?;
     Ok(r.contact)
 }
 

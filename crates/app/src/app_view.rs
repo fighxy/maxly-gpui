@@ -1153,6 +1153,33 @@ impl AppView {
                     contact.blocked = blocked;
                 }
             }
+            UiEvent::PhoneFound {
+                contact_id,
+                name,
+                avatar,
+            } => {
+                let display = name.clone();
+                if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == contact_id) {
+                    contact.name = name;
+                    if avatar.is_some() {
+                        contact.avatar = avatar;
+                    }
+                } else {
+                    self.contacts.push(ContactRow {
+                        id: contact_id,
+                        name,
+                        chat_id: None,
+                        avatar,
+                        blocked: false,
+                    });
+                    self.contacts.sort_by_key(|c| c.name.to_lowercase());
+                }
+                self.contact_selected = Some(contact_id);
+                self.section = Section::Contacts;
+                if let Screen::Main { status, .. } = &mut self.screen {
+                    *status = Some(format!("Найден: {display}"));
+                }
+            }
             UiEvent::ChatCreated(row) => {
                 if let Screen::Main { chats, .. } = &mut self.screen {
                     upsert_chat(chats, row.clone());
@@ -5663,6 +5690,16 @@ impl AppView {
                                             this.ask_add_contact(window, cx)
                                         })),
                                 )
+                                .child(
+                                    Button::new("contact-find")
+                                        .ghost()
+                                        .small()
+                                        .label("🔍")
+                                        .tooltip("Найти по номеру")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.ask_find_phone(window, cx)
+                                        })),
+                                )
                             })
                             .when(
                                 self.section == Section::Chats && !self.archived.is_empty(),
@@ -6476,6 +6513,56 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Добавляется…".into());
+            cx.notify();
+        }
+    }
+
+    /// Find a user by phone; the found person appears in Contacts.
+    fn ask_find_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let phone = cx.new(|cx| InputState::new(window, cx).placeholder("+7 900 000-00-00"));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let phone = phone.clone();
+            let find_input = phone.clone();
+            let find = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let raw = find_input.read(cx).value().to_string();
+                let Some(phone) = normalize_phone(&raw) else {
+                    return;
+                };
+                let _ = view.update(cx, |this, cx| this.find_phone(phone, cx));
+                window.close_dialog(cx);
+            };
+            dialog
+                .w(px(440.))
+                .title("Найти по номеру")
+                .child(Input::new(&phone))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("contact-find-cancel")
+                                .ghost()
+                                .label("Отмена")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("contact-find-save")
+                                .primary()
+                                .label("Найти")
+                                .on_click(find),
+                        ),
+                )
+        });
+    }
+
+    fn find_phone(&mut self, phone: String, cx: &mut Context<Self>) {
+        if self.commands.send(UiCommand::FindPhone { phone }).is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Ищем по номеру…".into());
             cx.notify();
         }
     }

@@ -149,6 +149,12 @@ pub enum UiEvent {
     BlockedContacts(Vec<i64>),
     /// A contact was blocked or unblocked on the server.
     ContactBlocked { contact_id: i64, blocked: bool },
+    /// A user was found by phone.
+    PhoneFound {
+        contact_id: i64,
+        name: String,
+        avatar: Option<String>,
+    },
     /// A group was created; the row is ready for the chat list.
     ChatCreated(ChatRow),
     /// Server-side message search results for `query`.
@@ -224,6 +230,7 @@ impl UiEvent {
             UiEvent::ContactAdded { .. } => "contact_added",
             UiEvent::BlockedContacts(_) => "blocked_contacts",
             UiEvent::ContactBlocked { .. } => "contact_blocked",
+            UiEvent::PhoneFound { .. } => "phone_found",
             UiEvent::ChatCreated(_) => "chat_created",
             UiEvent::SearchHits { .. } => "search_hits",
             UiEvent::PublicHits { .. } => "public_hits",
@@ -319,6 +326,8 @@ pub enum UiCommand {
     JoinChat { link: String },
     /// Add an existing user to contacts.
     AddContact { contact_id: i64 },
+    /// Find a user by phone number.
+    FindPhone { phone: String },
     /// Open history ending at the found message, at `time`.
     JumpToMessage { chat_id: i64, time: i64 },
     /// Add a user to a group or channel.
@@ -398,6 +407,7 @@ impl UiCommand {
             UiCommand::SearchPublic { .. } => "search_public",
             UiCommand::JoinChat { .. } => "join_chat",
             UiCommand::AddContact { .. } => "add_contact",
+            UiCommand::FindPhone { .. } => "find_phone",
             UiCommand::JumpToMessage { .. } => "jump_to_message",
             UiCommand::AddMember { .. } => "add_member",
             UiCommand::RemoveMember { .. } => "remove_member",
@@ -928,6 +938,7 @@ async fn demo_flow(
             UiCommand::SearchPublic { .. } => {}
             UiCommand::JoinChat { .. } => {}
             UiCommand::AddContact { .. } => {}
+            UiCommand::FindPhone { .. } => {}
             UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
@@ -1078,6 +1089,7 @@ async fn demo_flow(
             UiCommand::SearchPublic { .. } => {}
             UiCommand::JoinChat { .. } => {}
             UiCommand::AddContact { .. } => {}
+            UiCommand::FindPhone { .. } => {}
             UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
@@ -2517,6 +2529,34 @@ async fn run_logged_in(
                                 ),
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось добавить контакт: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::FindPhone { phone } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::contacts::by_phone(&t, &phone).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(Some(contact)) => {
+                                    names
+                                        .write()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .add(std::slice::from_ref(&contact));
+                                    UiEvent::PhoneFound {
+                                        contact_id: contact.id,
+                                        name: contact_name(&contact),
+                                        avatar: contact_avatar(&contact),
+                                    }
+                                }
+                                Ok(None) => UiEvent::Notice(
+                                    "По этому номеру никого не нашли.".into(),
+                                ),
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось найти по номеру: {}",
                                     message(&e)
                                 )),
                             });

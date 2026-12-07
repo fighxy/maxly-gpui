@@ -443,6 +443,11 @@ pub enum OutgoingAttachment {
         /// `fileId`.
         file_id: i64,
     },
+    /// A sticker from the account's sets.
+    Sticker {
+        /// `stickerId`.
+        sticker_id: i64,
+    },
 }
 
 impl OutgoingAttachment {
@@ -455,6 +460,10 @@ impl OutgoingAttachment {
             OutgoingAttachment::File { file_id } => Value::Map(vec![
                 ("_type".into(), "FILE".into()),
                 ("fileId".into(), Value::from(*file_id)),
+            ]),
+            OutgoingAttachment::Sticker { sticker_id } => Value::Map(vec![
+                ("_type".into(), "STICKER".into()),
+                ("stickerId".into(), Value::from(*sticker_id)),
             ]),
         }
     }
@@ -480,6 +489,23 @@ pub async fn send_attachment(
         ..send::Parameters::default()
     };
     Ok(transport.call(Opcode::MessagingSend, &params).await?)
+}
+
+/// Send one sticker (`MSG_SEND` with a `STICKER` attachment and no text).
+pub async fn send_sticker(
+    transport: &Transport,
+    chat_id: i64,
+    sticker_id: i64,
+    cid: i64,
+) -> Result<SendResponse> {
+    send_attachment(
+        transport,
+        chat_id,
+        &OutgoingAttachment::Sticker { sticker_id },
+        None,
+        cid,
+    )
+    .await
 }
 
 /// Whether a file name looks like an image the server takes as a photo.
@@ -658,6 +684,15 @@ mod tests {
         );
         let file = OutgoingAttachment::File { file_id: 7 }.to_value();
         assert_eq!(field(&file, "fileId").and_then(Value::as_i64), Some(7));
+        let sticker = OutgoingAttachment::Sticker { sticker_id: 42 }.to_value();
+        assert_eq!(
+            field(&sticker, "_type").and_then(Value::as_str),
+            Some("STICKER")
+        );
+        assert_eq!(
+            field(&sticker, "stickerId").and_then(Value::as_i64),
+            Some(42)
+        );
     }
 
     #[test]

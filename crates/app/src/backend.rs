@@ -131,6 +131,10 @@ pub enum UiEvent {
     AnimojiCatalog(Vec<max_core::assets::AnimojiFace>),
     /// The animated catalog did not load. The plain emoji stay available.
     AnimojiFailed(String),
+    /// Sticker sets for the picker.
+    StickerCatalog(max_core::stickers::StickerCatalog),
+    /// The sticker catalog did not load.
+    StickerFailed(String),
     /// The people we know, for the contacts section.
     Contacts(Vec<ContactRow>),
     /// A contact was renamed on the server.
@@ -208,6 +212,8 @@ impl UiEvent {
             UiEvent::LottieFailed { .. } => "lottie_failed",
             UiEvent::AnimojiCatalog(_) => "animoji_catalog",
             UiEvent::AnimojiFailed(_) => "animoji_failed",
+            UiEvent::StickerCatalog(_) => "sticker_catalog",
+            UiEvent::StickerFailed(_) => "sticker_failed",
             UiEvent::Contacts(_) => "contacts",
             UiEvent::ContactRenamed { .. } => "contact_renamed",
             UiEvent::ContactAdded { .. } => "contact_added",
@@ -331,6 +337,10 @@ pub enum UiCommand {
     FetchLottie(String),
     /// Load the account's animated emoji for the picker.
     LoadAnimoji,
+    /// Load the sticker sets for the picker.
+    LoadStickers,
+    /// Send one sticker to a chat.
+    SendSticker { chat_id: i64, sticker_id: i64 },
     /// Pin or unpin a chat in the account settings.
     SetPinned { chat_id: i64, pinned: bool },
     /// Mute or unmute a chat.
@@ -386,6 +396,8 @@ impl UiCommand {
             UiCommand::ReactionDetails { .. } => "reaction_details",
             UiCommand::FetchLottie(_) => "fetch_lottie",
             UiCommand::LoadAnimoji => "load_animoji",
+            UiCommand::LoadStickers => "load_stickers",
+            UiCommand::SendSticker { .. } => "send_sticker",
             UiCommand::SetPinned { .. } => "set_pinned",
             UiCommand::SetMuted { .. } => "set_muted",
             UiCommand::MarkUnread { .. } => "mark_unread",
@@ -899,6 +911,8 @@ async fn demo_flow(
             | UiCommand::ReactionDetails { .. }
             | UiCommand::FetchLottie(_)
             | UiCommand::LoadAnimoji
+            | UiCommand::LoadStickers
+            | UiCommand::SendSticker { .. }
             | UiCommand::SetPinned { .. }
             | UiCommand::SetMuted { .. }
             | UiCommand::MarkUnread { .. }
@@ -1146,6 +1160,10 @@ async fn demo_flow(
             UiCommand::LoadAnimoji => {
                 let _ = ui.send(UiEvent::AnimojiCatalog(demo_animoji()));
             }
+            UiCommand::LoadStickers => {
+                let _ = ui.send(UiEvent::StickerFailed("В демо-режиме стикеров нет.".into()));
+            }
+            UiCommand::SendSticker { .. } => {}
             UiCommand::SetPinned { chat_id, pinned } => {
                 let _ = ui.send(UiEvent::ChatPref {
                     chat_id,
@@ -2027,6 +2045,54 @@ async fn run_logged_in(
                                         message(&e)
                                     ))
                                 }
+                            });
+                        });
+                    }
+                    UiCommand::LoadStickers => {
+                        tokio::spawn(async move {
+                            let loaded = match handle.transport() {
+                                Ok(t) => max_core::stickers::catalog(&t).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match loaded {
+                                Ok(catalog) => UiEvent::StickerCatalog(catalog),
+                                Err(e) => {
+                                    crate::trace::note(&format!("sticker catalog failed: {e}"));
+                                    UiEvent::StickerFailed(format!(
+                                        "Не удалось загрузить стикеры: {}",
+                                        message(&e)
+                                    ))
+                                }
+                            });
+                        });
+                    }
+                    UiCommand::SendSticker {
+                        chat_id,
+                        sticker_id,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::media::send_sticker(
+                                        &t, chat_id, sticker_id, now_ms(),
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(sent) => {
+                                    let names =
+                                        names.read().unwrap_or_else(PoisonError::into_inner);
+                                    UiEvent::MessageAdded {
+                                        chat_id,
+                                        message: names.row(&sent.message),
+                                    }
+                                }
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось отправить стикер: {}",
+                                    message(&e)
+                                )),
                             });
                         });
                     }

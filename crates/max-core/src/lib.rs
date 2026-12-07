@@ -24,6 +24,7 @@ pub mod media;
 pub mod messages;
 pub mod search;
 mod session;
+pub mod stickers;
 mod supervisor;
 
 pub use auth::{AuthStep, CodeRequest, QrLogin, QrPoll};

@@ -455,6 +455,16 @@ pub struct AppView {
     animoji_note: Option<String>,
     /// Animated emoji inserted into the composer and not yet deleted.
     animoji_picks: Vec<max_core::assets::AnimojiFace>,
+    /// The sticker picker is open above the composer.
+    sticker_open: bool,
+    /// Sticker sets already loaded. `None` until the first request finishes.
+    sticker_catalog: Option<max_core::stickers::StickerCatalog>,
+    /// A sticker catalog request is in flight.
+    sticker_loading: bool,
+    /// Why the sticker catalog is missing, when the request failed.
+    sticker_note: Option<String>,
+    /// Selected sticker set, an index into `sticker_catalog.packs`.
+    sticker_pack: usize,
     screen: Screen,
     histories: HashMap<i64, History>,
     phone: Entity<InputState>,
@@ -710,6 +720,11 @@ impl AppView {
             animoji_loading: false,
             animoji_note: None,
             animoji_picks: Vec::new(),
+            sticker_open: false,
+            sticker_catalog: None,
+            sticker_loading: false,
+            sticker_note: None,
+            sticker_pack: 0,
             commands,
             account: None,
             typing: HashMap::new(),
@@ -904,6 +919,28 @@ impl AppView {
                 self.animoji_loading = false;
                 self.animoji_note = Some(note);
             }
+            UiEvent::StickerCatalog(catalog) => {
+                let urls: Vec<String> = catalog
+                    .packs
+                    .iter()
+                    .flat_map(|pack| pack.stickers.iter().map(|face| face.url.clone()))
+                    .chain(catalog.recent.iter().map(|face| face.url.clone()))
+                    .collect();
+                self.request_images(urls);
+                self.sticker_catalog = Some(catalog);
+                self.sticker_loading = false;
+                self.sticker_note = None;
+                self.sticker_pack = 0;
+            }
+            UiEvent::StickerFailed(note) => {
+                tracing::warn!(
+                    target: "ui",
+                    error = %crate::logging::redact(&note),
+                    "sticker catalog failed"
+                );
+                self.sticker_loading = false;
+                self.sticker_note = Some(note);
+            }
             UiEvent::Sessions(rows) => {
                 if let Some(panel) = &mut self.account {
                     panel.sessions = Some(rows);
@@ -949,6 +986,10 @@ impl AppView {
                 self.reaction_picker = None;
                 self.reaction_people = None;
                 self.emoji_open = false;
+                self.sticker_open = false;
+                self.sticker_catalog = None;
+                self.sticker_loading = false;
+                self.sticker_note = None;
                 self.animoji_picks.clear();
                 self.screen = Screen::Status("Вы вышли из аккаунта".into());
             }
@@ -4866,6 +4907,10 @@ impl AppView {
                     .when(self.emoji_open && chat.kind != ChatKind::Channel, |this| {
                         this.child(self.emoji_panel(cx))
                     })
+                    .when(
+                        self.sticker_open && chat.kind != ChatKind::Channel,
+                        |this| this.child(self.sticker_panel(cx)),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -4887,6 +4932,9 @@ impl AppView {
                                         .label("😊")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.emoji_open = !this.emoji_open;
+                                            if this.emoji_open {
+                                                this.sticker_open = false;
+                                            }
                                             if this.emoji_open
                                                 && this.animoji.is_none()
                                                 && !this.animoji_loading
@@ -4896,6 +4944,30 @@ impl AppView {
                                                     .is_ok()
                                             {
                                                 this.animoji_loading = true;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("stickers")
+                                        .ghost()
+                                        .selected(self.sticker_open)
+                                        .label("🃏")
+                                        .tooltip("Стикеры")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sticker_open = !this.sticker_open;
+                                            if this.sticker_open {
+                                                this.emoji_open = false;
+                                            }
+                                            if this.sticker_open
+                                                && this.sticker_catalog.is_none()
+                                                && !this.sticker_loading
+                                                && this
+                                                    .commands
+                                                    .send(UiCommand::LoadStickers)
+                                                    .is_ok()
+                                            {
+                                                this.sticker_loading = true;
                                             }
                                             cx.notify();
                                         })),
@@ -5230,6 +5302,113 @@ impl AppView {
                     }))
                     .into_any_element()
             })
+    }
+
+    /// The sticker sets above the composer: pack tabs, then a grid of images.
+    fn sticker_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(chat_id) = self.history_for.or_else(|| match &self.screen {
+            Screen::Main { selected, .. } => *selected,
+            _ => None,
+        }) else {
+            return v_flex().id("sticker-panel");
+        };
+        let catalog = self.sticker_catalog.clone().unwrap_or_default();
+        let mut packs: Vec<(String, Vec<max_core::stickers::StickerFace>)> = Vec::new();
+        if !catalog.recent.is_empty() {
+            packs.push(("Недавние".into(), catalog.recent));
+        }
+        for pack in &catalog.packs {
+            packs.push((pack.name.clone(), pack.stickers.clone()));
+        }
+        let selected = if packs.is_empty() {
+            0
+        } else {
+            self.sticker_pack.min(packs.len() - 1)
+        };
+        let muted = cx.theme().muted_foreground;
+        let mut panel = v_flex()
+            .id("sticker-panel")
+            .w_full()
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border);
+        if !packs.is_empty() {
+            panel = panel.child(
+                h_flex()
+                    .id("sticker-packs")
+                    .w_full()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .children(packs.iter().enumerate().map(|(i, (name, _))| {
+                        Button::new(("sticker-pack", i as u64))
+                            .small()
+                            .when(i == selected, |this| this.primary())
+                            .when(i != selected, |this| this.ghost())
+                            .label(name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sticker_pack = i;
+                                cx.notify();
+                            }))
+                    })),
+            );
+        }
+        panel = if self.sticker_loading {
+            panel.child(div().text_sm().text_color(muted).child("Загрузка…"))
+        } else if let Some(note) = &self.sticker_note {
+            panel.child(div().text_sm().text_color(muted).child(note.clone()))
+        } else if packs.is_empty() {
+            panel.child(div().text_sm().text_color(muted).child("Стикеров нет."))
+        } else {
+            let faces = packs[selected].1.clone();
+            let mut grid = h_flex().flex_wrap().gap_1();
+            for face in faces {
+                let id = face.id;
+                let url = face.url.clone();
+                let content = match self.images.get(&url) {
+                    Some(ImageState::Ready(image)) => img(image.clone())
+                        .size(px(48.))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    _ => div().size(px(48.)).into_any_element(),
+                };
+                grid = grid.child(
+                    div()
+                        .size(px(56.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(cx.theme().secondary_hover))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.send_sticker(chat_id, id, cx)),
+                        )
+                        .child(content),
+                );
+            }
+            panel.child(grid)
+        };
+        panel
+    }
+
+    /// Send one sticker; the message arrives from the server reply.
+    fn send_sticker(&mut self, chat_id: i64, sticker_id: i64, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::SendSticker {
+                chat_id,
+                sticker_id,
+            })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Стикер отправляется…".into());
+            cx.notify();
+        }
     }
 
     /// Put `emoji` at the cursor. An animated one is remembered until the text loses it.

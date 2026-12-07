@@ -135,6 +135,11 @@ pub enum UiEvent {
     Contacts(Vec<ContactRow>),
     /// A contact was renamed on the server.
     ContactRenamed { contact_id: i64, name: String },
+    /// A page of a group/channel member list.
+    Members {
+        chat_id: i64,
+        members: Vec<MemberRow>,
+    },
     /// Something failed; shown with a way to start over.
     Error(String),
 }
@@ -181,6 +186,7 @@ impl UiEvent {
             UiEvent::AnimojiFailed(_) => "animoji_failed",
             UiEvent::Contacts(_) => "contacts",
             UiEvent::ContactRenamed { .. } => "contact_renamed",
+            UiEvent::Members { .. } => "members",
             UiEvent::Error(_) => "error",
         }
     }
@@ -254,6 +260,8 @@ pub enum UiCommand {
     LoadSessions,
     /// Rename a contact for this account.
     RenameContact { contact_id: i64, name: String },
+    /// Load a page of the chat's members.
+    LoadMembers { chat_id: i64 },
     /// End every session but this one.
     CloseOtherSessions,
     /// End this session and forget the token.
@@ -313,6 +321,7 @@ impl UiCommand {
             UiCommand::MarkRead { .. } => "mark_read",
             UiCommand::LoadSessions => "load_sessions",
             UiCommand::RenameContact { .. } => "rename_contact",
+            UiCommand::LoadMembers { .. } => "load_members",
             UiCommand::CloseOtherSessions => "close_other_sessions",
             UiCommand::Logout => "logout",
             UiCommand::Typing { .. } => "typing",
@@ -491,6 +500,17 @@ pub struct ContactRow {
     pub name: String,
     /// Our dialog with them, if one is in the chat list.
     pub chat_id: Option<i64>,
+    /// Profile photo address.
+    pub avatar: Option<String>,
+}
+
+/// A person in a group or channel member list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberRow {
+    /// User id.
+    pub id: i64,
+    /// Display name.
+    pub name: String,
     /// Profile photo address.
     pub avatar: Option<String>,
 }
@@ -775,6 +795,7 @@ async fn demo_flow(
             UiCommand::EditText { .. } | UiCommand::Delete { .. } => {}
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
+            UiCommand::LoadMembers { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
             UiCommand::Typing { .. } => {}
@@ -910,6 +931,7 @@ async fn demo_flow(
             }
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
+            UiCommand::LoadMembers { .. } => {}
             UiCommand::EditText {
                 chat_id,
                 message_id,
@@ -2034,6 +2056,34 @@ async fn run_logged_in(
                                 Ok(None) => UiEvent::Notice("Сервер не вернул контакт после переименования.".into()),
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось переименовать контакт: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::LoadMembers { chat_id } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::chats::members(&t, chat_id, 50).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(members) => UiEvent::Members {
+                                    chat_id,
+                                    members: members
+                                        .into_iter()
+                                        .filter_map(|m| {
+                                            let contact = m.contact.as_ref()?;
+                                            Some(MemberRow {
+                                                id: contact.id,
+                                                name: contact_name(contact),
+                                                avatar: contact_avatar(contact),
+                                            })
+                                        })
+                                        .collect(),
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось загрузить участников: {}",
                                     message(&e)
                                 )),
                             });

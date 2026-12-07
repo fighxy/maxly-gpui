@@ -21,8 +21,8 @@ use max_core::media::Attachment;
 
 use crate::album;
 use crate::backend::{
-    ChatKind, ChatRow, ContactRow, Delivery, MessageRow, Quote, ReactionCount, SessionRow,
-    UiCommand, UiEvent, element_marks, one_line, place_row, reaction_counts,
+    ChatKind, ChatRow, ContactRow, Delivery, MemberRow, MessageRow, Quote, ReactionCount,
+    SessionRow, UiCommand, UiEvent, element_marks, one_line, place_row, reaction_counts,
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
@@ -524,6 +524,10 @@ pub struct AppView {
     ui: UiSettings,
     /// People for the contacts section.
     contacts: Vec<ContactRow>,
+    /// Members of the open group or channel, when the profile asks for them.
+    members: Vec<MemberRow>,
+    /// The chat `members` belong to.
+    members_chat: Option<i64>,
     /// Chats hidden into the local archive.
     archived: Vec<ChatRow>,
     /// The contact whose card is shown.
@@ -707,6 +711,8 @@ impl AppView {
             settings_page: SettingsPage::Account,
             ui,
             contacts: Vec::new(),
+            members: Vec::new(),
+            members_chat: None,
             archived: Vec::new(),
             contact_selected: None,
             profile_open: false,
@@ -909,6 +915,8 @@ impl AppView {
                 self.settings_page = SettingsPage::Account;
                 self.search_open = false;
                 self.contacts.clear();
+                self.members.clear();
+                self.members_chat = None;
                 self.archived.clear();
                 self.contact_selected = None;
                 self.profile_open = false;
@@ -1047,6 +1055,10 @@ impl AppView {
                 {
                     row.title = name;
                 }
+            }
+            UiEvent::Members { chat_id, members } => {
+                self.members = members;
+                self.members_chat = Some(chat_id);
             }
             UiEvent::ChatTitles(titles) => {
                 if let Screen::Main { chats, .. } = &mut self.screen {
@@ -1829,6 +1841,10 @@ impl AppView {
 
     fn open_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
         tracing::debug!(target: "ui", chat = chat_id, "open chat");
+        if self.members_chat != Some(chat_id) {
+            self.members.clear();
+            self.members_chat = None;
+        }
         let Screen::Main {
             chats, selected, ..
         } = &mut self.screen
@@ -1843,6 +1859,13 @@ impl AppView {
         self.section = Section::Chats;
         if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
             row.unread = 0;
+        }
+        let kind = chats.iter().find(|c| c.id == chat_id).map(|c| c.kind);
+        if self.profile_open
+            && matches!(kind, Some(ChatKind::Group | ChatKind::Channel))
+            && self.members_chat != Some(chat_id)
+        {
+            let _ = self.commands.send(UiCommand::LoadMembers { chat_id });
         }
         let h = self.histories.entry(chat_id).or_default();
         if h.messages.is_empty() && !h.loading {
@@ -4596,6 +4619,8 @@ impl AppView {
             Some(typing) => (Some(typing), true),
             None => (chat.members_line(), false),
         };
+        let chat_id = chat.id;
+        let load_members = matches!(chat.kind, ChatKind::Group | ChatKind::Channel);
         h_flex()
             .id("chat-header")
             .gap_3()
@@ -4606,8 +4631,11 @@ impl AppView {
             .border_color(cx.theme().border)
             .cursor_pointer()
             .hover(|this| this.bg(cx.theme().secondary_hover))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.profile_open = !this.profile_open;
+                if this.profile_open && load_members && this.members_chat != Some(chat_id) {
+                    let _ = this.commands.send(UiCommand::LoadMembers { chat_id });
+                }
                 cx.notify();
             }))
             .child(self.avatar(&chat.title, chat.avatar.as_ref(), 40., cx))
@@ -4721,7 +4749,40 @@ impl AppView {
                     })
                     .when(chat.members.is_some(), |this| {
                         this.child(Self::info_row("Тип", kind.to_string(), cx))
-                    }),
+                    })
+                    .when(
+                        self.members_chat == Some(chat.id) && !self.members.is_empty(),
+                        |this| {
+                            this.child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("Участники: {}", self.members.len())),
+                                    )
+                                    .children(self.members.iter().take(50).map(|member| {
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(self.avatar(
+                                                &member.name,
+                                                member.avatar.as_ref(),
+                                                28.,
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .child(member.name.clone()),
+                                            )
+                                            .into_any_element()
+                                    })),
+                            )
+                        },
+                    ),
             )
     }
 

@@ -12,9 +12,9 @@
 use std::collections::BTreeMap;
 
 use max_proto::Opcode;
-use max_proto::schema::packets::chat::{chat_delete, chat_leave};
+use max_proto::schema::packets::chat::{chat_delete, chat_leave, chat_members};
 use max_proto::schema::packets::config;
-use max_proto::schema::types::{ChatSettings, Configuration};
+use max_proto::schema::types::{ChatMember, ChatSettings, Configuration};
 use max_transport::Transport;
 
 use crate::Result;
@@ -120,6 +120,17 @@ pub async fn leave(transport: &Transport, chat_id: i64) -> Result<()> {
     let params = chat_leave::Parameters { chat_id };
     let _: chat_leave::Response = transport.call(Opcode::ChatLeave, &params).await?;
     Ok(())
+}
+
+/// One page of a chat's members (`CHAT_MEMBERS`), up to `count`.
+pub async fn members(transport: &Transport, chat_id: i64, count: i32) -> Result<Vec<ChatMember>> {
+    let params = chat_members::Parameters {
+        chat_id,
+        count: Some(count),
+        ..chat_members::Parameters::default()
+    };
+    let r: chat_members::Response = transport.call(Opcode::ChatMembers, &params).await?;
+    Ok(r.members.unwrap_or_default())
 }
 
 /// Delete a dialog for ourselves (`CHAT_DELETE`, `forAll` false).

@@ -15,7 +15,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Default directives: normal application events, more detail from the protocol crates.
-pub const DEFAULT_FILTER: &str = "info,maxly_gpui=debug,max_core=debug,max_transport=debug";
+pub const DEFAULT_FILTER: &str =
+    "info,maxly_gpui=debug,max_core=debug,max_transport=debug,ui=debug,net=debug,perf=debug";
 
 /// Keep a week of daily files.
 const MAX_FILES: usize = 7;

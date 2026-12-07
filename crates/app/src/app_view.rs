@@ -5584,7 +5584,7 @@ impl AppView {
 
     /// The sticker sets above the composer: pack tabs, then a grid of images.
     fn sticker_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let Some(chat_id) = self.history_for.or_else(|| match &self.screen {
+        let Some(chat_id) = self.history_for.or(match &self.screen {
             Screen::Main { selected, .. } => *selected,
             _ => None,
         }) else {

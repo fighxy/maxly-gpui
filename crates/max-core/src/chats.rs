@@ -14,11 +14,14 @@ use std::collections::BTreeMap;
 use max_proto::Opcode;
 use max_proto::schema::Any;
 use max_proto::schema::packets::chat::{
-    chat_delete, chat_join, chat_leave, chat_members, chat_members_update, chat_update,
+    chat_delete, chat_leave, chat_link_create, chat_link_delete, chat_links_list, chat_members,
+    chat_members_update, chat_update, join as chat_join,
 };
 use max_proto::schema::packets::config;
 use max_proto::schema::packets::messaging::send;
-use max_proto::schema::types::{Chat, ChatMember, ChatSettings, Configuration, OutgoingMessage};
+use max_proto::schema::types::{
+    Chat, ChatId, ChatLink, ChatMember, ChatSettings, Configuration, OutgoingMessage,
+};
 use max_transport::Transport;
 use rmpv::Value;
 use serde::Deserialize;
@@ -141,6 +144,58 @@ pub async fn join(transport: &Transport, link: &str) -> Result<Option<Chat>> {
     };
     let r: JoinResponse = transport.call(Opcode::ChatJoin, &params).await?;
     Ok(r.chat)
+}
+
+/// `ChatId` of a group (`type` 1) or channel (`type` 2), as the MAX web client sends it.
+fn link_chat_id(chat_id: i64, channel: bool) -> ChatId {
+    ChatId {
+        type_: if channel { 2 } else { 1 },
+        primary_id: chat_id,
+        secondary_id: None,
+    }
+}
+
+/// Invite links of a group or channel (`CHAT_LINKS_LIST` 221).
+pub async fn invite_links(
+    transport: &Transport,
+    chat_id: i64,
+    channel: bool,
+) -> Result<Vec<ChatLink>> {
+    let params = chat_links_list::Parameters {
+        chat_id: link_chat_id(chat_id, channel),
+    };
+    let r: chat_links_list::Response = transport.call(Opcode::ChatLinksList, &params).await?;
+    Ok(r.links)
+}
+
+/// Create a new invite link (`CHAT_LINK_CREATE` 222).
+pub async fn create_invite_link(
+    transport: &Transport,
+    chat_id: i64,
+    channel: bool,
+    title: Option<&str>,
+) -> Result<ChatLink> {
+    let params = chat_link_create::Parameters {
+        chat_id: link_chat_id(chat_id, channel),
+        title: title.map(str::to_string),
+    };
+    let r: chat_link_create::Response = transport.call(Opcode::ChatLinkCreate, &params).await?;
+    Ok(r.link)
+}
+
+/// Delete invite links (`CHAT_LINK_DELETE` 223), returning the ids the server removed.
+pub async fn delete_invite_links(
+    transport: &Transport,
+    chat_id: i64,
+    channel: bool,
+    link_ids: &[i64],
+) -> Result<Vec<i64>> {
+    let params = chat_link_delete::Parameters {
+        chat_id: link_chat_id(chat_id, channel),
+        link_ids: link_ids.to_vec(),
+    };
+    let r: chat_link_delete::Response = transport.call(Opcode::ChatLinkDelete, &params).await?;
+    Ok(r.link_ids)
 }
 
 /// Create a group (`MSG_SEND` with a `CONTROL` `new` attachment, as MAX and PyMax do).

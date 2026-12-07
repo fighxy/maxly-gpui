@@ -21,8 +21,8 @@ use max_core::media::Attachment;
 
 use crate::album;
 use crate::backend::{
-    ChatKind, ChatRow, ContactRow, Delivery, MemberRow, MessageRow, PublicHitRow, Quote,
-    ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent, element_marks, one_line,
+    ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, PublicHitRow,
+    Quote, ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent, element_marks, one_line,
     place_row, reaction_counts,
 };
 use crate::desktop::{self, DesktopEvent};
@@ -548,6 +548,12 @@ pub struct AppView {
     members: Vec<MemberRow>,
     /// The chat `members` belong to.
     members_chat: Option<i64>,
+    /// Invite links of the open group or channel.
+    invite_links: Vec<InviteLinkRow>,
+    /// The chat `invite_links` belong to.
+    invite_links_chat: Option<i64>,
+    /// Invite links are loading.
+    invite_links_loading: bool,
     /// Server chat folders.
     folders: Vec<Folder>,
     /// The selected folder id; `None` is all chats.
@@ -746,6 +752,9 @@ impl AppView {
             contacts: Vec::new(),
             members: Vec::new(),
             members_chat: None,
+            invite_links: Vec::new(),
+            invite_links_chat: None,
+            invite_links_loading: false,
             folders: Vec::new(),
             folder: None,
             archived: Vec::new(),
@@ -974,6 +983,9 @@ impl AppView {
                 self.contacts.clear();
                 self.members.clear();
                 self.members_chat = None;
+                self.invite_links.clear();
+                self.invite_links_chat = None;
+                self.invite_links_loading = false;
                 self.folders.clear();
                 self.folder = None;
                 self.archived.clear();
@@ -1223,6 +1235,25 @@ impl AppView {
             UiEvent::Members { chat_id, members } => {
                 self.members = members;
                 self.members_chat = Some(chat_id);
+            }
+            UiEvent::InviteLinks { chat_id, links } => {
+                if self.invite_links_chat == Some(chat_id) {
+                    self.invite_links = links;
+                    self.invite_links_loading = false;
+                }
+            }
+            UiEvent::InviteLinkCreated { chat_id, link } => {
+                if self.invite_links_chat == Some(chat_id)
+                    && !self.invite_links.iter().any(|have| have.id == link.id)
+                {
+                    self.invite_links.push(link);
+                    self.invite_links_loading = false;
+                }
+            }
+            UiEvent::InviteLinkDeleted { chat_id, link_id } => {
+                if self.invite_links_chat == Some(chat_id) {
+                    self.invite_links.retain(|link| link.id != link_id);
+                }
             }
             UiEvent::Folders(folders) => {
                 self.folders = folders;
@@ -2311,6 +2342,9 @@ impl AppView {
         if self.members_chat != Some(chat_id) {
             self.members.clear();
             self.members_chat = None;
+            self.invite_links.clear();
+            self.invite_links_chat = None;
+            self.invite_links_loading = false;
         }
         let Screen::Main {
             chats, selected, ..
@@ -2333,6 +2367,12 @@ impl AppView {
             && self.members_chat != Some(chat_id)
         {
             let _ = self.commands.send(UiCommand::LoadMembers { chat_id });
+        }
+        if self.profile_open
+            && matches!(kind, Some(ChatKind::Group | ChatKind::Channel))
+            && self.invite_links_chat != Some(chat_id)
+        {
+            self.load_invite_links(chat_id, kind == Some(ChatKind::Channel));
         }
         let h = self.histories.entry(chat_id).or_default();
         if h.messages.is_empty() && !h.loading {
@@ -5119,6 +5159,7 @@ impl AppView {
         };
         let chat_id = chat.id;
         let load_members = matches!(chat.kind, ChatKind::Group | ChatKind::Channel);
+        let channel = chat.kind == ChatKind::Channel;
         h_flex()
             .id("chat-header")
             .gap_3()
@@ -5133,6 +5174,9 @@ impl AppView {
                 this.profile_open = !this.profile_open;
                 if this.profile_open && load_members && this.members_chat != Some(chat_id) {
                     let _ = this.commands.send(UiCommand::LoadMembers { chat_id });
+                }
+                if this.profile_open && load_members && this.invite_links_chat != Some(chat_id) {
+                    this.load_invite_links(chat_id, channel);
                 }
                 cx.notify();
             }))
@@ -5330,6 +5374,120 @@ impl AppView {
                                             )
                                             .into_any_element()
                                     })),
+                            )
+                        },
+                    )
+                    .when(
+                        matches!(chat.kind, ChatKind::Group | ChatKind::Channel),
+                        |this| {
+                            let channel = chat.kind == ChatKind::Channel;
+                            this.child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("Ссылки-приглашения"),
+                                            )
+                                            .child(
+                                                Button::new("invite-create")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Создать")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.create_invite_link(
+                                                                chat_id, channel, cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .when(self.invite_links_chat == Some(chat_id), |this| {
+                                        if self.invite_links_loading {
+                                            this.child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(muted)
+                                                    .child("Загрузка…"),
+                                            )
+                                        } else if self.invite_links.is_empty() {
+                                            this.child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(muted)
+                                                    .child("Ссылок пока нет."),
+                                            )
+                                        } else {
+                                            this.children(self.invite_links.iter().map(|link| {
+                                                let id = link.id;
+                                                let url = link.link.clone();
+                                                let copy_url = url.clone();
+                                                let label = if link.title.is_empty() {
+                                                    url
+                                                } else {
+                                                    format!("{} — {url}", link.title)
+                                                };
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_sm()
+                                                            .truncate()
+                                                            .child(label),
+                                                    )
+                                                    .child(
+                                                        Button::new(("invite-copy", id as u64))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Копировать")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            copy_url.clone(),
+                                                                        ),
+                                                                    );
+                                                                    if let Screen::Main {
+                                                                        status,
+                                                                        ..
+                                                                    } = &mut this.screen
+                                                                    {
+                                                                        *status = Some(
+                                                                            "Ссылка скопирована"
+                                                                                .into(),
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("invite-delete", id as u64))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Удалить")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.delete_invite_link(
+                                                                        chat_id, channel, id, cx,
+                                                                    )
+                                                                },
+                                                            )),
+                                                    )
+                                                    .into_any_element()
+                                            }))
+                                        }
+                                    }),
                             )
                         },
                     ),
@@ -6563,6 +6721,54 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Ищем по номеру…".into());
+            cx.notify();
+        }
+    }
+
+    /// Load invite links for the profile panel.
+    fn load_invite_links(&mut self, chat_id: i64, channel: bool) {
+        self.invite_links_chat = Some(chat_id);
+        self.invite_links.clear();
+        self.invite_links_loading = true;
+        if self
+            .commands
+            .send(UiCommand::LoadInviteLinks { chat_id, channel })
+            .is_err()
+        {
+            self.invite_links_loading = false;
+        }
+    }
+
+    fn create_invite_link(&mut self, chat_id: i64, channel: bool, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::CreateInviteLink { chat_id, channel })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Создаётся ссылка…".into());
+            cx.notify();
+        }
+    }
+
+    fn delete_invite_link(
+        &mut self,
+        chat_id: i64,
+        channel: bool,
+        link_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .commands
+            .send(UiCommand::DeleteInviteLink {
+                chat_id,
+                channel,
+                link_id,
+            })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Ссылка удаляется…".into());
             cx.notify();
         }
     }

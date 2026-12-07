@@ -15,7 +15,7 @@ use max_core::{
     Session, Supervisor, TlsConnector,
 };
 use max_identity::Environment;
-use max_proto::schema::types::{Chat, ChatMember, Contact};
+use max_proto::schema::types::{Chat, ChatLink, ChatMember, Contact};
 use max_store::{OsSecrets, Profile, SecretStore, default_profiles_dir};
 use max_transport::TransportError;
 use tokio::runtime::Runtime;
@@ -177,6 +177,15 @@ pub enum UiEvent {
         chat_id: i64,
         members: Vec<MemberRow>,
     },
+    /// Invite links of a group or channel.
+    InviteLinks {
+        chat_id: i64,
+        links: Vec<InviteLinkRow>,
+    },
+    /// One invite link was created.
+    InviteLinkCreated { chat_id: i64, link: InviteLinkRow },
+    /// One invite link was deleted.
+    InviteLinkDeleted { chat_id: i64, link_id: i64 },
     /// Server chat folders, after login.
     Folders(Vec<max_core::folders::Folder>),
     /// Something failed; shown with a way to start over.
@@ -236,6 +245,9 @@ impl UiEvent {
             UiEvent::PublicHits { .. } => "public_hits",
             UiEvent::Jumped { .. } => "jumped",
             UiEvent::Members { .. } => "members",
+            UiEvent::InviteLinks { .. } => "invite_links",
+            UiEvent::InviteLinkCreated { .. } => "invite_link_created",
+            UiEvent::InviteLinkDeleted { .. } => "invite_link_deleted",
             UiEvent::Folders(_) => "folders",
             UiEvent::Error(_) => "error",
         }
@@ -336,6 +348,16 @@ pub enum UiCommand {
     RemoveMember { chat_id: i64, user_id: i64 },
     /// Load a page of the chat's members.
     LoadMembers { chat_id: i64 },
+    /// Load the invite links of a group or channel.
+    LoadInviteLinks { chat_id: i64, channel: bool },
+    /// Create a new invite link.
+    CreateInviteLink { chat_id: i64, channel: bool },
+    /// Delete one invite link.
+    DeleteInviteLink {
+        chat_id: i64,
+        channel: bool,
+        link_id: i64,
+    },
     /// End every session but this one.
     CloseOtherSessions,
     /// End this session and forget the token.
@@ -412,6 +434,9 @@ impl UiCommand {
             UiCommand::AddMember { .. } => "add_member",
             UiCommand::RemoveMember { .. } => "remove_member",
             UiCommand::LoadMembers { .. } => "load_members",
+            UiCommand::LoadInviteLinks { .. } => "load_invite_links",
+            UiCommand::CreateInviteLink { .. } => "create_invite_link",
+            UiCommand::DeleteInviteLink { .. } => "delete_invite_link",
             UiCommand::CloseOtherSessions => "close_other_sessions",
             UiCommand::Logout => "logout",
             UiCommand::Typing { .. } => "typing",
@@ -479,6 +504,16 @@ fn member_rows(members: Vec<ChatMember>) -> Vec<MemberRow> {
             })
         })
         .collect()
+}
+
+/// One invite link as the profile panel shows it.
+fn invite_link_row(link: ChatLink) -> InviteLinkRow {
+    InviteLinkRow {
+        id: link.id,
+        title: link.title.unwrap_or_default(),
+        link: link.link,
+        join_count: link.join_count.map(i64::from),
+    }
 }
 
 /// Delivery state of a message in the history view.
@@ -622,6 +657,19 @@ pub struct MemberRow {
     pub name: String,
     /// Profile photo address.
     pub avatar: Option<String>,
+}
+
+/// One invite link of a group or channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InviteLinkRow {
+    /// Link id, for deleting it.
+    pub id: i64,
+    /// Link title (empty when the server sent none).
+    pub title: String,
+    /// The `max.ru/...` address.
+    pub link: String,
+    /// How many people joined through it, when known.
+    pub join_count: Option<i64>,
 }
 
 /// One server search hit: the chat it belongs to and the message row.
@@ -943,6 +991,9 @@ async fn demo_flow(
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
+            UiCommand::LoadInviteLinks { .. } => {}
+            UiCommand::CreateInviteLink { .. } => {}
+            UiCommand::DeleteInviteLink { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
             UiCommand::Typing { .. } => {}
@@ -1094,6 +1145,9 @@ async fn demo_flow(
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
+            UiCommand::LoadInviteLinks { .. } => {}
+            UiCommand::CreateInviteLink { .. } => {}
+            UiCommand::DeleteInviteLink { .. } => {}
             UiCommand::EditText {
                 chat_id,
                 message_id,
@@ -2656,6 +2710,76 @@ async fn run_logged_in(
                                 },
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось загрузить участников: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::LoadInviteLinks { chat_id, channel } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::chats::invite_links(&t, chat_id, channel).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(links) => UiEvent::InviteLinks {
+                                    chat_id,
+                                    links: links.into_iter().map(invite_link_row).collect(),
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось загрузить ссылки: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::CreateInviteLink { chat_id, channel } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::chats::create_invite_link(
+                                        &t, chat_id, channel, None,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(link) => UiEvent::InviteLinkCreated {
+                                    chat_id,
+                                    link: invite_link_row(link),
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось создать ссылку: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::DeleteInviteLink {
+                        chat_id,
+                        channel,
+                        link_id,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::chats::delete_invite_links(
+                                        &t,
+                                        chat_id,
+                                        channel,
+                                        &[link_id],
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(_) => UiEvent::InviteLinkDeleted { chat_id, link_id },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось удалить ссылку: {}",
                                     message(&e)
                                 )),
                             });

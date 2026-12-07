@@ -6,6 +6,7 @@ truth (ADR-002); it is reverse engineered, not ported line by line.
 
 Read first: `DECISIONS.md`, `GLOSSARY.md`, `research/protocol-and-telemetry.md`,
 `research/opcodes-desktop.md`, `research/server-config-keys.md`, `../re/README.md`.
+Сверка с MAX Web и Maxly KMP, пробелы и приоритеты — `research/parity.md`.
 
 ## Decisions (index)
 

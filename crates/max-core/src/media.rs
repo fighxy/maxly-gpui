@@ -311,7 +311,7 @@ pub async fn upload_photo(
         .mime_str(mime)
         .map_err(http_error)?;
     let form = reqwest::multipart::Form::new().part("file", part);
-    info!(host = %host, bytes = size, mime, "photo upload");
+    info!(host = %host, bytes = size, mime = %mime, "photo upload");
     let response = http
         .client
         .post(&r.url)

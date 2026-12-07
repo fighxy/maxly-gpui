@@ -79,6 +79,7 @@ fn main() {
         Err(e) => {
             eprintln!("cannot start the client runtime: {e}");
             tracing::error!(target: "app", error = %e, "cannot start the client runtime");
+            drop(_logs);
             std::process::exit(1);
         }
     };

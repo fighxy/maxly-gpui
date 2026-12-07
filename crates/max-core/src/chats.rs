@@ -12,9 +12,11 @@
 use std::collections::BTreeMap;
 
 use max_proto::Opcode;
-use max_proto::schema::packets::chat::{chat_delete, chat_leave, chat_members};
+use max_proto::schema::packets::chat::{
+    chat_delete, chat_leave, chat_members, chat_members_update, chat_update,
+};
 use max_proto::schema::packets::config;
-use max_proto::schema::types::{ChatMember, ChatSettings, Configuration};
+use max_proto::schema::types::{Chat, ChatMember, ChatSettings, Configuration};
 use max_transport::Transport;
 
 use crate::Result;
@@ -120,6 +122,54 @@ pub async fn leave(transport: &Transport, chat_id: i64) -> Result<()> {
     let params = chat_leave::Parameters { chat_id };
     let _: chat_leave::Response = transport.call(Opcode::ChatLeave, &params).await?;
     Ok(())
+}
+
+/// Rename a group or channel (`CHAT_UPDATE`). The protocol keeps the title in `theme`.
+pub async fn rename(transport: &Transport, chat_id: i64, title: &str) -> Result<Option<Chat>> {
+    let params = chat_update::Parameters {
+        chat_id: Some(chat_id),
+        theme: Some(title.trim().to_string()),
+        ..chat_update::Parameters::default()
+    };
+    let r: chat_update::Response = transport.call(Opcode::ChatUpdate, &params).await?;
+    Ok(r.chat)
+}
+
+/// Add members to a group or channel (`CHAT_MEMBERS_UPDATE`, `operation` `add`).
+pub async fn add_members(
+    transport: &Transport,
+    chat_id: i64,
+    user_ids: &[i64],
+) -> Result<Option<Chat>> {
+    let params = chat_members_update::Parameters {
+        chat_id,
+        operation: "add".to_string(),
+        user_ids: Some(user_ids.to_vec()),
+        show_history: Some(true),
+        ..chat_members_update::Parameters::default()
+    };
+    let r: chat_members_update::Response =
+        transport.call(Opcode::ChatMembersUpdate, &params).await?;
+    Ok(r.chat)
+}
+
+/// Remove members from a group or channel (`CHAT_MEMBERS_UPDATE`, `operation` `remove`).
+/// `clean_msg_period` 0 keeps their messages.
+pub async fn remove_members(
+    transport: &Transport,
+    chat_id: i64,
+    user_ids: &[i64],
+) -> Result<Option<Chat>> {
+    let params = chat_members_update::Parameters {
+        chat_id,
+        operation: "remove".to_string(),
+        user_ids: Some(user_ids.to_vec()),
+        clean_msg_period: Some(0),
+        ..chat_members_update::Parameters::default()
+    };
+    let r: chat_members_update::Response =
+        transport.call(Opcode::ChatMembersUpdate, &params).await?;
+    Ok(r.chat)
 }
 
 /// One page of a chat's members (`CHAT_MEMBERS`), up to `count`.

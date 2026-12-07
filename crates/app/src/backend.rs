@@ -15,7 +15,7 @@ use max_core::{
     Session, Supervisor, TlsConnector,
 };
 use max_identity::Environment;
-use max_proto::schema::types::{Chat, Contact};
+use max_proto::schema::types::{Chat, ChatMember, Contact};
 use max_store::{OsSecrets, Profile, SecretStore, default_profiles_dir};
 use max_transport::TransportError;
 use tokio::runtime::Runtime;
@@ -280,6 +280,12 @@ pub enum UiCommand {
     CreateContact { phone: String, name: String },
     /// Block or unblock a user.
     SetContactBlocked { contact_id: i64, blocked: bool },
+    /// Rename a group or channel.
+    RenameChat { chat_id: i64, title: String },
+    /// Add a user to a group or channel.
+    AddMember { chat_id: i64, user_id: i64 },
+    /// Remove a user from a group or channel.
+    RemoveMember { chat_id: i64, user_id: i64 },
     /// Load a page of the chat's members.
     LoadMembers { chat_id: i64 },
     /// End every session but this one.
@@ -343,6 +349,9 @@ impl UiCommand {
             UiCommand::RenameContact { .. } => "rename_contact",
             UiCommand::CreateContact { .. } => "create_contact",
             UiCommand::SetContactBlocked { .. } => "set_contact_blocked",
+            UiCommand::RenameChat { .. } => "rename_chat",
+            UiCommand::AddMember { .. } => "add_member",
+            UiCommand::RemoveMember { .. } => "remove_member",
             UiCommand::LoadMembers { .. } => "load_members",
             UiCommand::CloseOtherSessions => "close_other_sessions",
             UiCommand::Logout => "logout",
@@ -394,6 +403,21 @@ fn session_rows(list: &[max_core::account::SessionInfo]) -> Vec<SessionRow> {
     let mut rows: Vec<SessionRow> = list.iter().map(SessionRow::from_info).collect();
     rows.sort_by_key(|r| (std::cmp::Reverse(r.current), std::cmp::Reverse(r.time)));
     rows
+}
+
+/// People of one `CHAT_MEMBERS` page, dropping entries without a contact.
+fn member_rows(members: Vec<ChatMember>) -> Vec<MemberRow> {
+    members
+        .into_iter()
+        .filter_map(|m| {
+            let contact = m.contact.as_ref()?;
+            Some(MemberRow {
+                id: contact.id,
+                name: contact_name(contact),
+                avatar: contact_avatar(contact),
+            })
+        })
+        .collect()
 }
 
 /// Delivery state of a message in the history view.
@@ -531,6 +555,8 @@ pub struct ContactRow {
 /// A person in a group or channel member list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemberRow {
+    /// User id.
+    pub id: i64,
     /// Display name.
     pub name: String,
     /// Profile photo address.
@@ -819,6 +845,9 @@ async fn demo_flow(
             UiCommand::RenameContact { .. } => {}
             UiCommand::CreateContact { .. } => {}
             UiCommand::SetContactBlocked { .. } => {}
+            UiCommand::RenameChat { .. } => {}
+            UiCommand::AddMember { .. } => {}
+            UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
@@ -958,6 +987,9 @@ async fn demo_flow(
             UiCommand::RenameContact { .. } => {}
             UiCommand::CreateContact { .. } => {}
             UiCommand::SetContactBlocked { .. } => {}
+            UiCommand::RenameChat { .. } => {}
+            UiCommand::AddMember { .. } => {}
+            UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::EditText {
                 chat_id,
@@ -2152,6 +2184,78 @@ async fn run_logged_in(
                             });
                         });
                     }
+                    UiCommand::RenameChat { chat_id, title } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::chats::rename(&t, chat_id, &title).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(_) => UiEvent::ChatTitles(vec![ChatTitle {
+                                    chat_id,
+                                    title,
+                                    avatar: None,
+                                }]),
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось переименовать чат: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::AddMember { chat_id, user_id } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    match max_core::chats::add_members(&t, chat_id, &[user_id]).await
+                                    {
+                                        Ok(_) => {
+                                            max_core::chats::members(&t, chat_id, 50).await
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(members) => UiEvent::Members {
+                                    chat_id,
+                                    members: member_rows(members),
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось добавить участника: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::RemoveMember { chat_id, user_id } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    match max_core::chats::remove_members(&t, chat_id, &[user_id])
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            max_core::chats::members(&t, chat_id, 50).await
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(members) => UiEvent::Members {
+                                    chat_id,
+                                    members: member_rows(members),
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось удалить участника: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
                     UiCommand::LoadMembers { chat_id } => {
                         tokio::spawn(async move {
                             let result = match handle.transport() {
@@ -2161,16 +2265,7 @@ async fn run_logged_in(
                             let _ = ui.send(match result {
                                 Ok(members) => UiEvent::Members {
                                     chat_id,
-                                    members: members
-                                        .into_iter()
-                                        .filter_map(|m| {
-                                            let contact = m.contact.as_ref()?;
-                                            Some(MemberRow {
-                                                name: contact_name(contact),
-                                                avatar: contact_avatar(contact),
-                                            })
-                                        })
-                                        .collect(),
+                                    members: member_rows(members),
                                 },
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось загрузить участников: {}",

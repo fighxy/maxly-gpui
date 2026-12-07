@@ -4781,6 +4781,7 @@ impl AppView {
     /// The chat's profile beside the history: photo, title, members, description, link.
     fn render_profile(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
+        let chat_id = chat.id;
         let kind = match chat.kind {
             ChatKind::Dialog => "Личный чат",
             ChatKind::Saved => "Избранное: заметки для себя",
@@ -4836,6 +4837,26 @@ impl AppView {
                                     .text_center()
                                     .child(chat.title.clone()),
                             )
+                            .when(
+                                matches!(chat.kind, ChatKind::Group | ChatKind::Channel),
+                                |this| {
+                                    let current = chat.title.clone();
+                                    this.child(
+                                        Button::new("chat-rename")
+                                            .outline()
+                                            .small()
+                                            .label("Переименовать")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.ask_rename_chat(
+                                                    chat_id,
+                                                    current.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                },
+                            )
                             .child(div().text_sm().text_color(muted).child(subtitle)),
                     )
                     .when(!chat.description.is_empty(), |this| {
@@ -4877,12 +4898,27 @@ impl AppView {
                                 v_flex()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("Участники: {}", self.members.len())),
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(div().text_xs().text_color(muted).child(
+                                                format!("Участники: {}", self.members.len()),
+                                            ))
+                                            .child(
+                                                Button::new("member-add")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("＋ Добавить")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.ask_add_member(chat_id, window, cx)
+                                                        },
+                                                    )),
+                                            ),
                                     )
                                     .children(self.members.iter().take(50).map(|member| {
+                                        let member_id = member.id;
                                         h_flex()
                                             .gap_2()
                                             .items_center()
@@ -4894,9 +4930,25 @@ impl AppView {
                                             ))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .text_sm()
                                                     .truncate()
                                                     .child(member.name.clone()),
+                                            )
+                                            .child(
+                                                Button::new(("member-remove", member_id as u64))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("✕")
+                                                    .tooltip("Удалить из чата")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.remove_member(
+                                                                chat_id, member_id, cx,
+                                                            )
+                                                        },
+                                                    )),
                                             )
                                             .into_any_element()
                                     })),
@@ -5703,6 +5755,144 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Переименовывается…".into());
+            cx.notify();
+        }
+    }
+
+    /// Rename a group or channel; the dialog is prefilled with the current title.
+    fn ask_rename_chat(
+        &mut self,
+        chat_id: i64,
+        current: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Название"));
+        input.update(cx, |input, cx| input.set_value(current, window, cx));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let input = input.clone();
+            let save_input = input.clone();
+            let save = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let title = save_input.read(cx).value().trim().to_string();
+                if title.is_empty() {
+                    return;
+                }
+                let _ = view.update(cx, |this, cx| this.rename_chat(chat_id, title, cx));
+                window.close_dialog(cx);
+            };
+            dialog
+                .w(px(440.))
+                .title("Переименовать чат")
+                .child(Input::new(&input))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("chat-rename-cancel")
+                                .ghost()
+                                .label("Отмена")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("chat-rename-save")
+                                .primary()
+                                .label("Сохранить")
+                                .on_click(save),
+                        ),
+                )
+        });
+    }
+
+    fn rename_chat(&mut self, chat_id: i64, title: String, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::RenameChat { chat_id, title })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Переименовывается…".into());
+            cx.notify();
+        }
+    }
+
+    /// Pick a known contact who is not in the chat and add them.
+    fn ask_add_member(&mut self, chat_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let member_ids: Vec<i64> = self.members.iter().map(|m| m.id).collect();
+        let choices: Vec<(i64, String)> = self
+            .contacts
+            .iter()
+            .filter(|c| !member_ids.contains(&c.id))
+            .map(|c| (c.id, c.name.clone()))
+            .collect();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let mut list = v_flex()
+                .id("dialog-member-list")
+                .gap_1()
+                .max_h(px(420.))
+                .overflow_y_scroll();
+            if choices.is_empty() {
+                list = list.child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Нет контактов, которых можно добавить."),
+                );
+            }
+            for (user_id, name) in &choices {
+                let (view, user_id) = (view.clone(), *user_id);
+                list = list.child(
+                    Button::new(("member-add-to", user_id as u64))
+                        .ghost()
+                        .w_full()
+                        .label(name.clone())
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                view.update(cx, |this, cx| this.add_member(chat_id, user_id, cx));
+                            window.close_dialog(cx);
+                        }),
+                );
+            }
+            dialog
+                .w(px(440.))
+                .title("Добавить участника")
+                .child(list)
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("member-add-cancel")
+                            .ghost()
+                            .label("Отмена")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
+    fn add_member(&mut self, chat_id: i64, user_id: i64, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::AddMember { chat_id, user_id })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Добавляется…".into());
+            cx.notify();
+        }
+    }
+
+    fn remove_member(&mut self, chat_id: i64, user_id: i64, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::RemoveMember { chat_id, user_id })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Удаляется…".into());
             cx.notify();
         }
     }

@@ -123,12 +123,12 @@ Release (ADR-006): **v1** messaging core, **v2** full chat features,
 | # | Feature | Evidence | Release | State |
 |---|---|---|---|---|
 | F1 | Create group/channel | Q `NewChatDialog`, `SidebarChannelCreatePrivacyPanel` | v2 | open |
-| F2 | Members: list, add, remove, update | O 59, 77; Q `ChatParticipantsPage`, `AddParticipantsPage` | v2 | open |
+| F2 | Members: list, add, remove, update | O 59, 77; Q `ChatParticipantsPage`, `AddParticipantsPage` | v2 | first 50 members loaded; add from known contacts and remove from the profile panel (`CHAT_MEMBERS_UPDATE` `add`/`remove`, list reloads after); search, paging, admin actions and join requests open |
 | F3 | Admins and permissions | Q `AdminPermissionsPage`, `ChatPermissionsPage`, `ChannelPermissionsPage` | v2 | open |
 | F4 | Invite links: list, create, delete; join by link | O 221-223, 56, 57; Q `SidebarInviteByLinkPage` | v2 | open |
 | F5 | Join requests | Q `JoinRequestsPage`, `PinnedChannelJoinRequest` | v2 | open |
 | F6 | Leave, delete, clear chat | O 52, 58 | v1 | leave a group or channel (`CHAT_LEAVE`) and delete a dialog for us (`CHAT_DELETE` `forAll` false) from the chat's right-click menu, with confirmation; the row leaves the list. Clear history open. Unverified on the real server |
-| F7 | Chat/channel info and settings sidebar | O 48, 55; Q `Sidebar*` | v1 (view), v2 (edit) | view: header photo and count; panel with photo, title, count, description, link (copy), and the first 50 group/channel members loaded with `CHAT_MEMBERS`; admins, member actions and editing open |
+| F7 | Chat/channel info and settings sidebar | O 48, 55; Q `Sidebar*` | v1 (view), v2 (edit) | view: header photo and count; panel with photo, title, count, description, link (copy), and the first 50 group/channel members loaded with `CHAT_MEMBERS`; renaming a group/channel (`CHAT_UPDATE` `theme`), adding contacts and removing members (`CHAT_MEMBERS_UPDATE`) done in the panel; admins, settings and photos open |
 | F8 | Reactions settings per chat | O 257, 258; Q `ReactionsSettings*` | v2 | open |
 | F9 | Chat themes | Q `ChatThemeButton`; S `chat_theme` | v3 | open |
 | F10 | Common chats | O 198; Q `CommonChatsPage` | v2 | open |

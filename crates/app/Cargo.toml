@@ -27,6 +27,7 @@ max-proto = { path = "../max-proto" }
 max-store = { path = "../max-store" }
 max-transport = { version = "0.1.0", path = "../max-transport" }
 qrcode = { version = "0.15.0", default-features = false }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "mp4", "wav"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 tracing = "0.1.44"
 tracing-appender = "0.2.5"

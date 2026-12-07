@@ -8,6 +8,7 @@
 
 mod album;
 mod app_view;
+mod audio;
 mod backend;
 mod desktop;
 mod instance;

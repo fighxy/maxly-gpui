@@ -1847,6 +1847,64 @@ impl AppView {
         }
     }
 
+    fn pick_voice(&mut self, cx: &mut Context<Self>) {
+        let Screen::Main {
+            selected: Some(chat_id),
+            ..
+        } = self.screen
+        else {
+            return;
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Голосовое сообщение".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| view.send_voice_file(chat_id, path, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn send_voice_file(&mut self, chat_id: i64, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let cid = jiff::Timestamp::now().as_millisecond();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("?")
+            .to_ascii_lowercase();
+        tracing::info!(target: "ui", chat = chat_id, bytes = size, ext = %ext, "send voice");
+        let pending = MessageRow {
+            id: 0,
+            cid: Some(cid),
+            out: true,
+            sender: String::new(),
+            time: cid,
+            delivery: Delivery::Pending,
+            attachments: vec![Attachment::Audio {
+                audio_id: 0,
+                token: None,
+                duration: 0,
+                url: None,
+            }],
+            ..MessageRow::default()
+        };
+        if self
+            .commands
+            .send(UiCommand::SendVoice { chat_id, path, cid })
+            .is_ok()
+        {
+            self.message_added(chat_id, pending);
+            cx.notify();
+        }
+    }
+
     fn apply_screen(&mut self, event: UiEvent) {
         self.screen = match (
             event,
@@ -3490,6 +3548,49 @@ impl AppView {
                         .into_any_element(),
                 }
             }
+            Attachment::Audio {
+                audio_id,
+                token,
+                duration,
+                url,
+            } => {
+                let message_id = m.id;
+                let audio_id = *audio_id;
+                let token = token.clone();
+                let url = url.clone();
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        Button::new((
+                            "audio-play",
+                            u64::from_ne_bytes(m.id.to_ne_bytes()).wrapping_add(index as u64),
+                        ))
+                        .small()
+                        .label("▶")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.play_audio(
+                                chat_id,
+                                message_id,
+                                audio_id,
+                                token.clone(),
+                                url.clone(),
+                                cx,
+                            )
+                        })),
+                    )
+                    .child(
+                        v_flex()
+                            .child(div().font_medium().child("Голосовое сообщение"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .opacity(0.7)
+                                    .child(media_duration(*duration)),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Attachment::File {
                 file_id,
                 name,
@@ -5084,6 +5185,21 @@ impl AppView {
                                     .on_click(cx.listener(|this, _, _, cx| this.pick_file(cx))),
                             )
                             .when(chat.kind != ChatKind::Channel, |this| {
+                                this.child(
+                                    Button::new("voice")
+                                        .ghost()
+                                        .label("🎤")
+                                        .tooltip("Отправить голосовое из файла")
+                                        .disabled(matches!(
+                                            self.compose,
+                                            Some(Compose::Edit { .. })
+                                        ))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.pick_voice(cx)),
+                                        ),
+                                )
+                            })
+                            .when(chat.kind != ChatKind::Channel, |this| {
                                 let open = self.emoji_open;
                                 this.child(
                                     Button::new("emoji")
@@ -5714,6 +5830,33 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Стикер отправляется…".into());
+            cx.notify();
+        }
+    }
+
+    /// Load and play one voice message; the backend resolves `AUDIO_PLAY` when no URL is given.
+    fn play_audio(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        audio_id: i64,
+        token: Option<String>,
+        url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .commands
+            .send(UiCommand::PlayAudio {
+                chat_id,
+                message_id,
+                audio_id,
+                token,
+                url,
+            })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Загружается голосовое…".into());
             cx.notify();
         }
     }

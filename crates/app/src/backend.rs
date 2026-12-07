@@ -314,6 +314,20 @@ pub enum UiCommand {
         path: std::path::PathBuf,
         cid: i64,
     },
+    /// Upload and send a voice message.
+    SendVoice {
+        chat_id: i64,
+        path: std::path::PathBuf,
+        cid: i64,
+    },
+    /// Resolve and play one voice message.
+    PlayAudio {
+        chat_id: i64,
+        message_id: i64,
+        audio_id: i64,
+        token: Option<String>,
+        url: Option<String>,
+    },
     /// Load messages older than `before` (Unix ms).
     LoadOlder { chat_id: i64, before: i64 },
     /// Tell the server the chat is read up to `message_id`.
@@ -423,6 +437,8 @@ impl UiCommand {
             UiCommand::FetchImage(_) => "fetch_image",
             UiCommand::DownloadFile { .. } => "download_file",
             UiCommand::SendFile { .. } => "send_file",
+            UiCommand::SendVoice { .. } => "send_voice",
+            UiCommand::PlayAudio { .. } => "play_audio",
             UiCommand::LoadOlder { .. } => "load_older",
             UiCommand::MarkRead { .. } => "mark_read",
             UiCommand::LoadSessions => "load_sessions",
@@ -623,6 +639,7 @@ impl MessageRow {
             .map(|a| match a {
                 Attachment::Photo { .. } => "Фото".to_string(),
                 Attachment::Video { .. } => "Видео".to_string(),
+                Attachment::Audio { .. } => "Голосовое сообщение".to_string(),
                 Attachment::File { name, .. } => format!("Файл: {name}"),
                 Attachment::Sticker { .. } => "Стикер".to_string(),
                 Attachment::Share { title, host, .. } => {
@@ -1008,6 +1025,8 @@ async fn demo_flow(
             UiCommand::FetchImage(_)
             | UiCommand::DownloadFile { .. }
             | UiCommand::SendFile { .. }
+            | UiCommand::SendVoice { .. }
+            | UiCommand::PlayAudio { .. }
             | UiCommand::LinkInfo(_)
             | UiCommand::React { .. }
             | UiCommand::CancelReaction { .. }
@@ -1841,6 +1860,64 @@ async fn run_logged_in(
                                     crate::trace::note(&format!("send file failed: {e}"));
                                     UiEvent::SendFailed { chat_id, cid, error: e }
                                 }
+                            });
+                        });
+                    }
+                    UiCommand::SendVoice { chat_id, path, cid } => {
+                        tokio::spawn(async move {
+                            let result = send_voice_file(&handle, &http, chat_id, &path, cid).await;
+                            let _ = ui.send(match result {
+                                Ok(sent) => {
+                                    let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                    let mut row = names.row(&sent.message);
+                                    row.cid = Some(cid);
+                                    UiEvent::MessageAdded { chat_id, message: row }
+                                }
+                                Err(e) => {
+                                    crate::trace::note(&format!("send voice failed: {e}"));
+                                    UiEvent::SendFailed { chat_id, cid, error: e }
+                                }
+                            });
+                        });
+                    }
+                    UiCommand::PlayAudio {
+                        chat_id,
+                        message_id,
+                        audio_id,
+                        token,
+                        url,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = async {
+                                if let Some(url) = url {
+                                    return http.download(&url, 32 * 1024 * 1024).await;
+                                }
+                                let t = handle.transport()?;
+                                let Some(url) = media::audio_url(
+                                    &t,
+                                    chat_id,
+                                    message_id,
+                                    audio_id,
+                                    token.as_deref(),
+                                )
+                                .await?
+                                else {
+                                    return Err(CoreError::Http(
+                                        "AUDIO_PLAY answer without a URL".into(),
+                                    ));
+                                };
+                                http.download(&url, 32 * 1024 * 1024).await
+                            }
+                            .await;
+                            let _ = ui.send(match result {
+                                Ok(bytes) => {
+                                    crate::audio::play(bytes.to_vec());
+                                    UiEvent::Notice("Голосовое сообщение играет.".into())
+                                }
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось воспроизвести голосовое: {}",
+                                    message(&e)
+                                )),
                             });
                         });
                     }
@@ -2940,6 +3017,36 @@ async fn send_file(
         OutgoingAttachment::File { file_id }
     };
     media::send_attachment(&t, chat_id, &attachment, None, cid)
+        .await
+        .map_err(|e| message(&e))
+}
+
+/// Read a voice file, upload it and send it as an `AUDIO` message.
+async fn send_voice_file(
+    handle: &max_core::SupervisorHandle,
+    http: &Http,
+    chat_id: i64,
+    path: &std::path::Path,
+    cid: i64,
+) -> Result<messages::SendResponse, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "voice.m4a".into());
+    let size = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| e.to_string())?
+        .len();
+    if size > MAX_UPLOAD {
+        return Err(format!("{name}: файл больше 2 ГБ"));
+    }
+    let duration = crate::audio::duration_ms(path);
+    let data = bytes::Bytes::from(tokio::fs::read(path).await.map_err(|e| e.to_string())?);
+    let t = handle.transport().map_err(|e| message(&e))?;
+    let token = media::upload_voice(&t, http, data, &name)
+        .await
+        .map_err(|e| message(&e))?;
+    media::send_voice(&t, chat_id, &token, duration, cid)
         .await
         .map_err(|e| message(&e))
 }

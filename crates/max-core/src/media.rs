@@ -14,7 +14,9 @@ use bytes::Bytes;
 use max_proto::Opcode;
 use max_proto::redact::redact_urls;
 use max_proto::schema::Any;
-use max_proto::schema::packets::attachments::{file_download, file_upload, photo_upload};
+use max_proto::schema::packets::attachments::{
+    audio_play, file_download, file_upload, photo_upload, video_upload,
+};
 use max_proto::schema::packets::events::notification_attach_data;
 use max_proto::schema::packets::messaging::send;
 use max_proto::schema::types::OutgoingMessage;
@@ -64,6 +66,17 @@ pub enum Attachment {
         height: i32,
         /// Length in ms (0 if unknown).
         duration: i64,
+    },
+    /// A voice/audio message (`AUDIO`: `audioId`, `duration` in ms, optional `token` and `url`).
+    Audio {
+        /// Audio id, for `AUDIO_PLAY`.
+        audio_id: i64,
+        /// Playback token, when the server sent one.
+        token: Option<String>,
+        /// Length in ms (0 if unknown).
+        duration: i64,
+        /// Direct media address, when the server put one in the message.
+        url: Option<String>,
     },
     /// A sticker image.
     Sticker {
@@ -176,6 +189,12 @@ pub fn attachments(m: &Message) -> Vec<Attachment> {
                         .and_then(|h| i32::try_from(h).ok())
                         .unwrap_or(0),
                     duration: int(v, "duration").unwrap_or(0),
+                },
+                "AUDIO" => Attachment::Audio {
+                    audio_id: int(v, "audioId").unwrap_or(0),
+                    token: text(v, "token").filter(|t| !t.is_empty()),
+                    duration: int(v, "duration").unwrap_or(0),
+                    url: text(v, "url").filter(|u| !u.is_empty()),
                 },
                 "STICKER" => match text(v, "url") {
                     Some(url) => Attachment::Sticker { url },
@@ -408,6 +427,116 @@ pub async fn upload_file(
     Ok(info.file_id)
 }
 
+/// Upload one voice file (`VIDEO_UPLOAD` with `type` 2 and `uploaderType` 1) and return its token.
+///
+/// PyMax `upload_voice` uses the video upload slot for audio; the reply's `videoId` is only used
+/// to match the `NOTIF_ATTACH` signal, the message itself sends `token`, `duration` and `wave`.
+pub async fn upload_voice(
+    transport: &Transport,
+    http: &Http,
+    data: Bytes,
+    file_name: &str,
+) -> Result<String> {
+    let started = Instant::now();
+    let size = data.len();
+    let r: video_upload::Response = transport
+        .call(
+            Opcode::VideoUpload,
+            &video_upload::Parameters {
+                count: 1,
+                type_: Some(2),
+                uploader_type: Some(1),
+            },
+        )
+        .await?;
+    let info = r
+        .info
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::Http("VIDEO_UPLOAD answer without upload info".into()))?;
+    let host = host(&info.url);
+    let last = size.saturating_sub(1);
+    info!(host = %host, bytes = size, "voice upload");
+    http.client
+        .post(&info.url)
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename={}", urlencoding(file_name)),
+        )
+        .header("Content-Range", format!("0-{last}/{size}"))
+        .header("Content-Type", "application/octet-stream")
+        .body(data)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| {
+            warn!(
+                host = %host,
+                bytes = size,
+                error = %redact_urls(&e.to_string()),
+                "voice upload failed"
+            );
+            http_error(e)
+        })?;
+    debug!(
+        host = %host,
+        bytes = size,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "voice uploaded"
+    );
+    Ok(info.token)
+}
+
+/// Send one voice message (`MSG_SEND` with an `AUDIO` attachment).
+pub async fn send_voice(
+    transport: &Transport,
+    chat_id: i64,
+    token: &str,
+    duration: i64,
+    cid: i64,
+) -> Result<SendResponse> {
+    send_attachment(
+        transport,
+        chat_id,
+        &OutgoingAttachment::Voice {
+            token: token.to_string(),
+            duration,
+        },
+        None,
+        cid,
+    )
+    .await
+}
+
+/// Ask for playable URLs of an audio message (`AUDIO_PLAY` 301). MP3 is preferred.
+pub async fn audio_url(
+    transport: &Transport,
+    chat_id: i64,
+    message_id: i64,
+    audio_id: i64,
+    token: Option<&str>,
+) -> Result<Option<String>> {
+    let params = audio_play::Parameters {
+        audio_id,
+        chat_id: Some(chat_id),
+        message_id: (message_id != 0).then_some(message_id),
+        token: token.map(str::to_string),
+    };
+    let r: audio_play::Response = transport.call(Opcode::AudioPlay, &params).await?;
+    Ok(r.mp3.or(r.m4a).or(r.opus).map(absolute_url))
+}
+
+/// A CDN address as an absolute HTTPS URL.
+fn absolute_url(url: String) -> String {
+    if let Some(rest) = url.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if let Some(rest) = url.strip_prefix('/') {
+        format!("https://max.ru/{rest}")
+    } else {
+        url
+    }
+}
+
 /// Percent-encode a file name for a header (RFC 3986 unreserved characters stay).
 fn urlencoding(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -448,6 +577,13 @@ pub enum OutgoingAttachment {
         /// `stickerId`.
         sticker_id: i64,
     },
+    /// A voice message uploaded with [`upload_voice`].
+    Voice {
+        /// Upload token.
+        token: String,
+        /// Length in ms.
+        duration: i64,
+    },
 }
 
 impl OutgoingAttachment {
@@ -464,6 +600,12 @@ impl OutgoingAttachment {
             OutgoingAttachment::Sticker { sticker_id } => Value::Map(vec![
                 ("_type".into(), "STICKER".into()),
                 ("stickerId".into(), Value::from(*sticker_id)),
+            ]),
+            OutgoingAttachment::Voice { token, duration } => Value::Map(vec![
+                ("_type".into(), "AUDIO".into()),
+                ("token".into(), token.as_str().into()),
+                ("duration".into(), Value::from(*duration)),
+                ("wave".into(), Value::Binary(vec![0; 80])),
             ]),
         }
     }
@@ -563,6 +705,12 @@ mod tests {
                     ("_type", "STICKER".into()),
                     ("url", "https://i.example/s".into()),
                 ])),
+                Any(map(&[
+                    ("_type", "AUDIO".into()),
+                    ("audioId", 12.into()),
+                    ("token", "tok".into()),
+                    ("duration", 3_500.into()),
+                ])),
                 Any(map(&[("_type", "POLL".into())])),
             ]),
             ..Message::default()
@@ -583,6 +731,12 @@ mod tests {
                 },
                 Attachment::Sticker {
                     url: "https://i.example/s".into()
+                },
+                Attachment::Audio {
+                    audio_id: 12,
+                    token: Some("tok".into()),
+                    duration: 3_500,
+                    url: None
                 },
                 Attachment::Other {
                     kind: "POLL".into()
@@ -693,6 +847,25 @@ mod tests {
             field(&sticker, "stickerId").and_then(Value::as_i64),
             Some(42)
         );
+        let voice = OutgoingAttachment::Voice {
+            token: "a".into(),
+            duration: 1_500,
+        }
+        .to_value();
+        assert_eq!(
+            field(&voice, "_type").and_then(Value::as_str),
+            Some("AUDIO")
+        );
+        assert_eq!(field(&voice, "token").and_then(Value::as_str), Some("a"));
+        assert_eq!(
+            field(&voice, "duration").and_then(Value::as_i64),
+            Some(1_500)
+        );
+        let wave = match field(&voice, "wave") {
+            Some(Value::Binary(bytes)) => bytes.len(),
+            _ => 0,
+        };
+        assert_eq!(wave, 80);
     }
 
     #[test]

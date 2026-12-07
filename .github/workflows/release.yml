@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+jobs:
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Strawberry Perl for OpenSSL
+        shell: pwsh
+        run: |
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path $perl)) {
+            $perl = (Get-Command perl.exe -ErrorAction Stop).Source
+          }
+          "OPENSSL_SRC_PERL=$perl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build
+        run: cargo build --release --locked -p maxly-gpui
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\maxly-gpui.exe dist\
+          Copy-Item README.md dist\
+          Compress-Archive -Path dist\* -DestinationPath "maxly-gpui-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: "maxly-gpui-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip"
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ clang make perl pkg-config \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev \
+            libdbus-1-dev vulkan-validationlayers libvulkan1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build
+        run: cargo build --release --locked -p maxly-gpui
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/maxly-gpui dist/
+          cp packaging/arch/maxly-gpui.desktop dist/
+          cp packaging/arch/maxly-gpui.svg dist/
+          cp README.md dist/
+          tar -C dist -czf "maxly-gpui-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: "maxly-gpui-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz"
+
+  release:
+    name: Publish GitHub release
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: maxly-gpui ${{ github.ref_name }}
+          body: |
+            Неофициальный клиент MAX на Rust и GPUI. Без телеметрии.
+
+            **Windows**
+
+            Скачайте zip, распакуйте и запустите `maxly-gpui.exe`.
+
+            **Linux (x86_64)**
+
+            ```sh
+            tar -xzf maxly-gpui-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+            ./maxly-gpui
+            ```
+
+            Нужны X11 или Wayland, Vulkan, fontconfig и Secret Service
+            (gnome-keyring или KWallet).
+
+            Это ранний выпуск: звонков, папок и части экранов официального
+            клиента пока нет. Для входа лучше отдельный тестовый аккаунт.
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

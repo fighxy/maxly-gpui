@@ -13,7 +13,7 @@ pub fn play(bytes: Vec<u8>) {
         let Ok(handle) = rodio::DeviceSinkBuilder::open_default_sink() else {
             return;
         };
-        let player = rodio::Player::connect_new(&handle.mixer());
+        let player = rodio::Player::connect_new(handle.mixer());
         let Ok(source) = rodio::Decoder::try_from(std::io::Cursor::new(bytes)) else {
             return;
         };

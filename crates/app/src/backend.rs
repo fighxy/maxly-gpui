@@ -344,6 +344,12 @@ pub enum UiCommand {
     JumpToMessage { chat_id: i64, time: i64 },
     /// Add a user to a group or channel.
     AddMember { chat_id: i64, user_id: i64 },
+    /// Make a member an admin or remove the role.
+    SetAdmin {
+        chat_id: i64,
+        user_id: i64,
+        admin: bool,
+    },
     /// Remove a user from a group or channel.
     RemoveMember { chat_id: i64, user_id: i64 },
     /// Load a page of the chat's members.
@@ -432,6 +438,7 @@ impl UiCommand {
             UiCommand::FindPhone { .. } => "find_phone",
             UiCommand::JumpToMessage { .. } => "jump_to_message",
             UiCommand::AddMember { .. } => "add_member",
+            UiCommand::SetAdmin { .. } => "set_admin",
             UiCommand::RemoveMember { .. } => "remove_member",
             UiCommand::LoadMembers { .. } => "load_members",
             UiCommand::LoadInviteLinks { .. } => "load_invite_links",
@@ -989,6 +996,7 @@ async fn demo_flow(
             UiCommand::FindPhone { .. } => {}
             UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
+            UiCommand::SetAdmin { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::LoadInviteLinks { .. } => {}
@@ -1143,6 +1151,7 @@ async fn demo_flow(
             UiCommand::FindPhone { .. } => {}
             UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
+            UiCommand::SetAdmin { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::LoadInviteLinks { .. } => {}
@@ -2665,6 +2674,39 @@ async fn run_logged_in(
                                 },
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось добавить участника: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::SetAdmin {
+                        chat_id,
+                        user_id,
+                        admin,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    match max_core::chats::set_admin(
+                                        &t, chat_id, user_id, admin,
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => {
+                                            max_core::chats::members(&t, chat_id, 50).await
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(members) => UiEvent::Members {
+                                    chat_id,
+                                    members: member_rows(members),
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось изменить права: {}",
                                     message(&e)
                                 )),
                             });

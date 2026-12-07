@@ -124,7 +124,7 @@ Release (ADR-006): **v1** messaging core, **v2** full chat features,
 |---|---|---|---|---|
 | F1 | Create group/channel | Q `NewChatDialog`, `SidebarChannelCreatePrivacyPanel` | v2 | create a group with a title («+» in Chats, `MSG_SEND` with a `CONTROL` `new` attachment); members are added from the profile; channels, photo and privacy open |
 | F2 | Members: list, add, remove, update | O 59, 77; Q `ChatParticipantsPage`, `AddParticipantsPage` | v2 | first 50 members loaded; add from known contacts and remove from the profile panel (`CHAT_MEMBERS_UPDATE` `add`/`remove`, list reloads after); search, paging, admin actions and join requests open |
-| F3 | Admins and permissions | Q `AdminPermissionsPage`, `ChatPermissionsPage`, `ChannelPermissionsPage` | v2 | open |
+| F3 | Admins and permissions | Q `AdminPermissionsPage`, `ChatPermissionsPage`, `ChannelPermissionsPage` | v2 | add/remove admin done from the member list (`CHAT_MEMBERS_UPDATE` type `ADMIN`, full mask 2047); per-permission editing and an admin list open |
 | F4 | Invite links: list, create, delete; join by link | O 221-223, 56, 57; Q `SidebarInviteByLinkPage` | v2 | done: profile panel lists `CHAT_LINKS_LIST` 221, creates `CHAT_LINK_CREATE` 222 and deletes `CHAT_LINK_DELETE` 223 with `ChatId` type 1/2; joining by a public or invite link works from public search (`CHAT_JOIN` 57) |
 | F5 | Join requests | Q `JoinRequestsPage`, `PinnedChannelJoinRequest` | v2 | open |
 | F6 | Leave, delete, clear chat | O 52, 58 | v1 | leave a group or channel (`CHAT_LEAVE`) and delete a dialog for us (`CHAT_DELETE` `forAll` false) from the chat's right-click menu, with confirmation; the row leaves the list. Clear history open. Unverified on the real server |

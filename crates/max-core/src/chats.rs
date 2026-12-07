@@ -279,6 +279,30 @@ pub async fn remove_members(
     Ok(r.chat)
 }
 
+/// Admin bits granted by [`set_admin`]: edit/delete, members, admins, info, pin, read all,
+/// calls, links, posts and message management (Komet `ChatPermission`).
+pub const FULL_ADMIN_PERMISSIONS: i32 = 2047;
+
+/// Make a member an admin or take the role away (`CHAT_MEMBERS_UPDATE`, type `ADMIN`).
+pub async fn set_admin(
+    transport: &Transport,
+    chat_id: i64,
+    user_id: i64,
+    admin: bool,
+) -> Result<Option<Chat>> {
+    let params = chat_members_update::Parameters {
+        chat_id,
+        operation: if admin { "add" } else { "remove" }.to_string(),
+        user_ids: Some(vec![user_id]),
+        type_: Some("ADMIN".to_string()),
+        permissions: admin.then_some(FULL_ADMIN_PERMISSIONS),
+        ..chat_members_update::Parameters::default()
+    };
+    let r: chat_members_update::Response =
+        transport.call(Opcode::ChatMembersUpdate, &params).await?;
+    Ok(r.chat)
+}
+
 /// One page of a chat's members (`CHAT_MEMBERS`), up to `count`.
 pub async fn members(transport: &Transport, chat_id: i64, count: i32) -> Result<Vec<ChatMember>> {
     let params = chat_members::Parameters {

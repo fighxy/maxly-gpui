@@ -5359,6 +5359,34 @@ impl AppView {
                                                     .child(member.name.clone()),
                                             )
                                             .child(
+                                                Button::new(("member-admin", member_id as u64))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("A+")
+                                                    .tooltip("Сделать админом")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.set_admin(
+                                                                chat_id, member_id, true, cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("member-unadmin", member_id as u64))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("A−")
+                                                    .tooltip("Снять админа")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.set_admin(
+                                                                chat_id, member_id, false, cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
                                                 Button::new(("member-remove", member_id as u64))
                                                     .ghost()
                                                     .xsmall()
@@ -6607,6 +6635,27 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Удаляется…".into());
+            cx.notify();
+        }
+    }
+
+    /// Give a member the full admin mask or take the admin role away.
+    fn set_admin(&mut self, chat_id: i64, user_id: i64, admin: bool, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::SetAdmin {
+                chat_id,
+                user_id,
+                admin,
+            })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some(if admin {
+                "Назначается админом…".into()
+            } else {
+                "Права снимаются…".into()
+            });
             cx.notify();
         }
     }

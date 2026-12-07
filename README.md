@@ -51,7 +51,7 @@
 
 Анимация: `thorvg` 0.6.
 
-Служебные: `thiserror` 2.0.21, `tracing` 0.1.44.
+Служебные: `thiserror` 2.0.21, `tracing` 0.1.44, `tracing-subscriber` 0.3.23, `tracing-appender` 0.2.5.
 
 ## Запуск
 

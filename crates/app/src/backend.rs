@@ -147,6 +147,16 @@ pub enum UiEvent {
     ContactBlocked { contact_id: i64, blocked: bool },
     /// A group was created; the row is ready for the chat list.
     ChatCreated(ChatRow),
+    /// Server-side message search results for `query`.
+    SearchHits {
+        query: String,
+        hits: Vec<SearchHitRow>,
+    },
+    /// A search hit was opened; the loaded history ends at that message.
+    Jumped {
+        chat_id: i64,
+        messages: Vec<MessageRow>,
+    },
     /// A page of a group/channel member list.
     Members {
         chat_id: i64,
@@ -204,6 +214,8 @@ impl UiEvent {
             UiEvent::BlockedContacts(_) => "blocked_contacts",
             UiEvent::ContactBlocked { .. } => "contact_blocked",
             UiEvent::ChatCreated(_) => "chat_created",
+            UiEvent::SearchHits { .. } => "search_hits",
+            UiEvent::Jumped { .. } => "jumped",
             UiEvent::Members { .. } => "members",
             UiEvent::Folders(_) => "folders",
             UiEvent::Error(_) => "error",
@@ -287,6 +299,10 @@ pub enum UiCommand {
     RenameChat { chat_id: i64, title: String },
     /// Create a group with a title and no members yet.
     CreateGroup { title: String },
+    /// Search messages on the server in every chat.
+    SearchServer { query: String },
+    /// Open history ending at the found message, at `time`.
+    JumpToMessage { chat_id: i64, time: i64 },
     /// Add a user to a group or channel.
     AddMember { chat_id: i64, user_id: i64 },
     /// Remove a user from a group or channel.
@@ -356,6 +372,8 @@ impl UiCommand {
             UiCommand::SetContactBlocked { .. } => "set_contact_blocked",
             UiCommand::RenameChat { .. } => "rename_chat",
             UiCommand::CreateGroup { .. } => "create_group",
+            UiCommand::SearchServer { .. } => "search_server",
+            UiCommand::JumpToMessage { .. } => "jump_to_message",
             UiCommand::AddMember { .. } => "add_member",
             UiCommand::RemoveMember { .. } => "remove_member",
             UiCommand::LoadMembers { .. } => "load_members",
@@ -567,6 +585,17 @@ pub struct MemberRow {
     pub name: String,
     /// Profile photo address.
     pub avatar: Option<String>,
+}
+
+/// One server search hit: the chat it belongs to and the message row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHitRow {
+    /// The chat the message belongs to.
+    pub chat_id: i64,
+    /// The chat's title, when the server sent the chat.
+    pub chat_title: String,
+    /// The message itself.
+    pub message: MessageRow,
 }
 
 /// A dialog's title and photo, learned after the chat list was shown.
@@ -853,6 +882,8 @@ async fn demo_flow(
             UiCommand::SetContactBlocked { .. } => {}
             UiCommand::RenameChat { .. } => {}
             UiCommand::CreateGroup { .. } => {}
+            UiCommand::SearchServer { .. } => {}
+            UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
@@ -996,6 +1027,8 @@ async fn demo_flow(
             UiCommand::SetContactBlocked { .. } => {}
             UiCommand::RenameChat { .. } => {}
             UiCommand::CreateGroup { .. } => {}
+            UiCommand::SearchServer { .. } => {}
+            UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
@@ -2241,6 +2274,65 @@ async fn run_logged_in(
                                 ),
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось создать группу: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::SearchServer { query } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::search::messages(&t, &query, 20).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(hits) => {
+                                    let names =
+                                        names.read().unwrap_or_else(PoisonError::into_inner);
+                                    let hits = hits
+                                        .into_iter()
+                                        .map(|hit| SearchHitRow {
+                                            chat_id: hit.chat_id,
+                                            chat_title: hit
+                                                .chat
+                                                .as_ref()
+                                                .and_then(|c| c.title.clone())
+                                                .unwrap_or_default(),
+                                            message: names.row(&hit.message),
+                                        })
+                                        .collect();
+                                    UiEvent::SearchHits { query, hits }
+                                }
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Поиск на сервере не удался: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::JumpToMessage { chat_id, time } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::messages::history(
+                                        &t,
+                                        chat_id,
+                                        time.saturating_add(1),
+                                        40,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(messages) => {
+                                    let names =
+                                        names.read().unwrap_or_else(PoisonError::into_inner);
+                                    let messages = messages.iter().map(|m| names.row(m)).collect();
+                                    UiEvent::Jumped { chat_id, messages }
+                                }
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось открыть сообщение: {}",
                                     message(&e)
                                 )),
                             });

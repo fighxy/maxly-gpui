@@ -22,7 +22,8 @@ use max_core::media::Attachment;
 use crate::album;
 use crate::backend::{
     ChatKind, ChatRow, ContactRow, Delivery, MemberRow, MessageRow, Quote, ReactionCount,
-    SessionRow, UiCommand, UiEvent, element_marks, one_line, place_row, reaction_counts,
+    SearchHitRow, SessionRow, UiCommand, UiEvent, element_marks, one_line, place_row,
+    reaction_counts,
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
@@ -463,6 +464,10 @@ pub struct AppView {
     /// Search over the loaded chats and messages.
     search: Entity<InputState>,
     search_open: bool,
+    /// Server search results for the query they were found for.
+    server_search: Option<(String, Vec<SearchHitRow>)>,
+    /// A server search request is running.
+    server_search_loading: bool,
     /// Virtual transcript of the open chat. Only the rows on screen are built.
     history_list: ListState,
     /// Chat the transcript belongs to. `None` until a chat is open.
@@ -678,6 +683,8 @@ impl AppView {
             composer,
             search,
             search_open: false,
+            server_search: None,
+            server_search_loading: false,
             history_list,
             history_for: None,
             history_glide: 0.,
@@ -1102,6 +1109,36 @@ impl AppView {
                     upsert_chat(chats, row.clone());
                 }
                 self.open_chat(row.id, cx);
+            }
+            UiEvent::SearchHits { query, hits } => {
+                self.server_search = Some((query, hits));
+                self.server_search_loading = false;
+            }
+            UiEvent::Jumped { chat_id, messages } => {
+                if let Screen::Main {
+                    selected, chats, ..
+                } = &mut self.screen
+                {
+                    *selected = Some(chat_id);
+                    if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
+                        row.unread = 0;
+                    }
+                }
+                self.profile_open = false;
+                self.server_search = None;
+                self.server_search_loading = false;
+                let h = self.histories.entry(chat_id).or_default();
+                h.messages = messages;
+                h.loading = false;
+                h.error = None;
+                h.has_more = true;
+                let urls: Vec<String> = h.messages.iter().flat_map(image_urls).collect();
+                let links: Vec<String> = h.messages.iter().flat_map(uncovered_max_links).collect();
+                let lotties: Vec<String> = h.messages.iter().flat_map(lottie_urls).collect();
+                self.request_images(urls);
+                self.request_link_previews(links);
+                self.request_lotties(lotties);
+                self.stick_history(chat_id);
             }
             UiEvent::Members { chat_id, members } => {
                 self.members = members;
@@ -1781,6 +1818,8 @@ impl AppView {
     /// Show or hide the local search field above the chat list.
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = !self.search_open;
+        self.server_search = None;
+        self.server_search_loading = false;
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         if self.search_open {
@@ -1790,9 +1829,10 @@ impl AppView {
         cx.notify();
     }
 
-    /// Local search over loaded chats and their loaded history. Server search is a later step.
+    /// Local search over loaded chats and their loaded history, with an optional server search.
     fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        let raw = self.search.read(cx).value().trim().to_string();
+        let query = raw.to_lowercase();
         if query.is_empty() {
             return v_flex()
                 .p_4()
@@ -1804,6 +1844,7 @@ impl AppView {
         let Screen::Main { chats, .. } = &self.screen else {
             return div().into_any_element();
         };
+        let muted = cx.theme().muted_foreground;
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut hits = 0;
         for chat in chats {
@@ -1862,21 +1903,87 @@ impl AppView {
                 hits += 1;
             }
         }
-        if rows.is_empty() {
-            return v_flex()
-                .p_4()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Ничего не найдено.")
-                .into_any_element();
-        }
-        v_flex()
+        let mut list = v_flex()
             .id("search-results")
             .p_2()
             .gap_1()
-            .overflow_y_scroll()
-            .children(rows)
-            .into_any_element()
+            .overflow_y_scroll();
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .p_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("В загруженных чатах ничего не найдено."),
+            );
+        } else {
+            list = list
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("В загруженных чатах"),
+                )
+                .children(rows);
+        }
+        list = list.child(div().text_xs().text_color(muted).child("На сервере"));
+        if self.server_search_loading {
+            list = list.child(div().p_2().text_sm().text_color(muted).child("Ищем…"));
+        } else if let Some((found_query, found)) = &self.server_search
+            && found_query.eq_ignore_ascii_case(&raw)
+        {
+            if found.is_empty() {
+                list = list.child(
+                    div()
+                        .p_2()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Ничего не найдено."),
+                );
+            }
+            for (ix, hit) in found.iter().enumerate() {
+                let chat_title = if hit.chat_title.is_empty() {
+                    chats
+                        .iter()
+                        .find(|c| c.id == hit.chat_id)
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| format!("Чат {}", hit.chat_id))
+                } else {
+                    hit.chat_title.clone()
+                };
+                let mut text = one_line(&hit.message.text);
+                if text.chars().count() > 70 {
+                    text = text.chars().take(69).collect::<String>() + "…";
+                }
+                let sender = if hit.message.sender.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}: ", hit.message.sender)
+                };
+                let label = format!("{chat_title} — {sender}{text}");
+                let chat_id = hit.chat_id;
+                let time = hit.message.time;
+                let message_id = hit.message.id;
+                list = list.child(
+                    Button::new(("search-server-hit", ix as u64))
+                        .ghost()
+                        .w_full()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_search_hit(chat_id, time, message_id, cx)
+                        })),
+                );
+            }
+        }
+        let ask = raw.clone();
+        list.child(
+            Button::new("search-server")
+                .ghost()
+                .small()
+                .label("Искать на сервере")
+                .on_click(cx.listener(move |this, _, _, cx| this.search_server(ask.clone(), cx))),
+        )
+        .into_any_element()
     }
 
     fn open_search_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
@@ -1894,6 +2001,45 @@ impl AppView {
             self.history_list.scroll_to_reveal_item(ix);
         }
         cx.notify();
+    }
+
+    /// Open a server hit: reload a history page ending at its message time.
+    fn open_search_hit(
+        &mut self,
+        chat_id: i64,
+        time: i64,
+        message_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_open = false;
+        if time > 0 {
+            if self
+                .commands
+                .send(UiCommand::JumpToMessage { chat_id, time })
+                .is_ok()
+                && let Screen::Main { status, .. } = &mut self.screen
+            {
+                *status = Some("Открывается…".into());
+            }
+        } else {
+            self.open_search_message(chat_id, message_id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ask the server for messages matching `query` in every chat.
+    fn search_server(&mut self, query: String, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::SearchServer { query })
+            .is_ok()
+        {
+            self.server_search_loading = true;
+            if let Screen::Main { status, .. } = &mut self.screen {
+                *status = Some("Ищем на сервере…".into());
+            }
+            cx.notify();
+        }
     }
 
     fn set_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {

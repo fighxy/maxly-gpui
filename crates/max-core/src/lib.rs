@@ -22,6 +22,7 @@ pub mod events;
 pub mod folders;
 pub mod media;
 pub mod messages;
+pub mod search;
 mod session;
 mod supervisor;
 

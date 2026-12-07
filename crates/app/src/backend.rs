@@ -1504,6 +1504,7 @@ async fn run_logged_in(
                         *names.write().unwrap_or_else(PoisonError::into_inner) = Names::from_login(&login);
                         let (me, chats) = rows_from_login(&login);
                         let peers = dialog_peers(&login);
+                        let (folders_handle, folders_ui) = (handle.clone(), ui.clone());
                         let (handle, names, ui) = (handle.clone(), names.clone(), ui.clone());
                         tokio::spawn(async move {
                             if let Ok(t) = handle.transport() {
@@ -1518,7 +1519,6 @@ async fn run_logged_in(
                                 let _ = ui.send(UiEvent::Contacts(contacts));
                             }
                         });
-                        let (folders_handle, folders_ui) = (handle.clone(), ui.clone());
                         tokio::spawn(async move {
                             if let Ok(t) = folders_handle.transport()
                                 && let Ok(folders) = max_core::folders::list(&t).await

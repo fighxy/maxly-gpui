@@ -127,6 +127,10 @@ own, after `--demo-walk` screenshots look the same.
 Consequences: Rust 1.97 builds it on Windows (MSVC) with no extra tools. GPUI's `test`
 attribute macro shadows `#[test]` under `use gpui_kit::*`: test modules import only what they
 need.
+Amendment (2026-12-07): gpui-kit updated to 0.12.0, which brings `gpui-pre =0.3.15` and
+`gpui-component 0.12.0`. The minimum Rust is 1.91 because gpui-component 0.12 depends on
+`notify 9`. `WindowBounds::centered` now takes an optional display id; the main window passes
+`None`, which means the primary display.
 
 ## ADR-011: Trust the Russian Trusted Root CA for MAX hosts only
 Status: accepted (2026-11-19)

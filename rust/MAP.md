@@ -20,7 +20,7 @@ Read first: `DECISIONS.md`, `GLOSSARY.md`, `research/protocol-and-telemetry.md`,
 | 007 | UI: gpui + longbridge/gpui-kit; official QML screens as reference |
 | 008 | Random deviceId and device name instead of a hardware fingerprint |
 | 009 | SQLCipher database per profile; DB key and login token in the DPAPI-protected store |
-| 010 | UI stack pinned: gpui-kit =0.10.0 (gpui-pre 0.3.12); core on its own tokio runtime |
+| 010 | UI stack pinned: gpui-kit =0.12.0 (gpui-pre 0.3.15); core on its own tokio runtime |
 | 011 | MAX hosts (*.oneme.ru) trust only the Russian Trusted Root CA bundled by the official client |
 
 ## Feature parity table

@@ -78,7 +78,7 @@ fn main() {
             // display still waits for its own vsync, so this does not draw faster than the screen.
             let frame = std::time::Duration::from_micros(8_333);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1100.), px(720.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(720.)), cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(title.clone()),
                     ..Default::default()

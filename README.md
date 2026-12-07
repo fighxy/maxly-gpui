@@ -8,8 +8,8 @@
 
 ## Стек
 
-- Rust 1.85, edition 2024
-- Интерфейс: [GPUI](https://github.com/zed-industries/zed) и [gpui-kit](https://github.com/longbridge/gpui-kit) 0.10.0. Ядро крутится на своём runtime Tokio
+- Rust 1.91, edition 2024
+- Интерфейс: [GPUI](https://github.com/zed-industries/zed) и [gpui-kit](https://github.com/longbridge/gpui-kit) 0.12.0. Ядро крутится на своём runtime Tokio
 - Протокол: кадры с 10-байтным заголовком, MessagePack, сжатие LZ4
 - TLS: rustls. Хосты `*.oneme.ru` доверяют приложенному Russian Trusted Root CA либо корню Mozilla
 - Загрузка и скачивание файлов: HTTP через reqwest
@@ -31,7 +31,7 @@
 
 Версии — прямые зависимости.
 
-Интерфейс: `gpui-kit` 0.10.0, `image` 0.25.9, `qrcode` 0.15.0, `tray-icon` 0.26.1 (на Linux через StatusNotifier, без `libappindicator`), `winsafe` 0.0.29 (только Windows), `jiff` 1.0.1, `dirs` 7.0.0.
+Интерфейс: `gpui-kit` 0.12.0, `image` 0.25.9, `qrcode` 0.15.0, `tray-icon` 0.26.1 (на Linux через StatusNotifier, без `libappindicator`), `winsafe` 0.0.29 (только Windows), `jiff` 1.0.1, `dirs` 7.0.0.
 
 Протокол и данные: `lz4_flex` 0.14.2, `rmpv` 1.3.1, `serde` 1.0, `serde_json` 1.0, `serde_bytes` 0.11.19, `bytes` 1.12.2.
 

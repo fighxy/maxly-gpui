@@ -1786,6 +1786,7 @@ impl AppView {
                 .into_any_element();
         }
         v_flex()
+            .id("search-results")
             .p_2()
             .gap_1()
             .overflow_y_scroll()
@@ -4222,7 +4223,11 @@ impl AppView {
         };
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let mut list = v_flex().gap_1().max_h(px(420.)).overflow_y_scroll();
+            let mut list = v_flex()
+                .id("dialog-chat-list")
+                .gap_1()
+                .max_h(px(420.))
+                .overflow_y_scroll();
             if chats.is_empty() {
                 list = list.child(
                     div()
@@ -4325,7 +4330,11 @@ impl AppView {
         let chats = self.archived.clone();
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let mut list = v_flex().gap_1().max_h(px(420.)).overflow_y_scroll();
+            let mut list = v_flex()
+                .id("dialog-chat-list")
+                .gap_1()
+                .max_h(px(420.))
+                .overflow_y_scroll();
             if chats.is_empty() {
                 list = list.child(
                     div()

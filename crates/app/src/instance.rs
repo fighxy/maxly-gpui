@@ -35,6 +35,7 @@ impl Drop for Instance {
 /// `\\.\pipe\maxly-gpui-<user>-<hash>`: the user name cut to ASCII letters, digits, `-` and `_`, and
 /// an FNV-1a hash of the whole name, so names that differ only in other letters (Cyrillic ones)
 /// stay apart. FNV is fixed, unlike std's hasher, so every build finds the same pipe.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn pipe_name(user: &str) -> String {
     let short: String = user
         .chars()

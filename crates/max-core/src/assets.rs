@@ -657,10 +657,10 @@ fn take_emoji_list(value: &Value, found: &mut Found) {
                     lottie_url,
                 });
             }
-        } else if field_str(entries, "type").is_some_and(|type_| type_.contains("ANIMOJI")) {
-            if let Some(id) = field_i64(entries, "id") {
-                push_face(&mut found.face_ids, id, set_id);
-            }
+        } else if field_str(entries, "type").is_some_and(|type_| type_.contains("ANIMOJI"))
+            && let Some(id) = field_i64(entries, "id")
+        {
+            push_face(&mut found.face_ids, id, set_id);
         }
     }
 }

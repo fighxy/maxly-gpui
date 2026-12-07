@@ -216,6 +216,12 @@ pub enum UiCommand {
         message_id: i64,
         text: String,
     },
+    /// Forward one message to another chat.
+    Forward {
+        from_chat_id: i64,
+        message_id: i64,
+        to_chat_id: i64,
+    },
     /// Delete messages, for everyone or only for us.
     Delete {
         chat_id: i64,
@@ -293,6 +299,7 @@ impl UiCommand {
             UiCommand::OpenChat(_) => "open_chat",
             UiCommand::SendText { .. } => "send_text",
             UiCommand::EditText { .. } => "edit_text",
+            UiCommand::Forward { .. } => "forward",
             UiCommand::Delete { .. } => "delete",
             UiCommand::FetchImage(_) => "fetch_image",
             UiCommand::DownloadFile { .. } => "download_file",
@@ -760,6 +767,7 @@ async fn demo_flow(
             UiCommand::Code(_) | UiCommand::Password(_) => break,
             UiCommand::OpenChat(_) | UiCommand::SendText { .. } => {}
             UiCommand::EditText { .. } | UiCommand::Delete { .. } => {}
+            UiCommand::Forward { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
             UiCommand::Typing { .. } => {}
@@ -893,6 +901,7 @@ async fn demo_flow(
                     has_more,
                 });
             }
+            UiCommand::Forward { .. } => {}
             UiCommand::EditText {
                 chat_id,
                 message_id,
@@ -1918,6 +1927,44 @@ async fn run_logged_in(
                                     UiEvent::MessageAdded { chat_id, message: row }
                                 }
                                 Err(e) => UiEvent::SendFailed { chat_id, cid, error: message(&e) },
+                            });
+                        });
+                    }
+                    UiCommand::Forward {
+                        from_chat_id,
+                        message_id,
+                        to_chat_id,
+                    } => {
+                        tokio::spawn(async move {
+                            let cid = now_ms();
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    messages::forward_message(
+                                        &t,
+                                        from_chat_id,
+                                        message_id,
+                                        to_chat_id,
+                                        cid,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(sent) => {
+                                    let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                    UiEvent::MessageAdded {
+                                        chat_id: to_chat_id,
+                                        message: names.row(&sent.message),
+                                    }
+                                }
+                                Err(e) => {
+                                    crate::trace::note(&format!("forward failed: {e}"));
+                                    UiEvent::Notice(format!(
+                                        "Не удалось переслать сообщение: {}",
+                                        message(&e)
+                                    ))
+                                }
                             });
                         });
                     }

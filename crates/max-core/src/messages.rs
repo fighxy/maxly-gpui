@@ -104,6 +104,35 @@ pub async fn send_composed(
     Ok(transport.call(Opcode::MessagingSend, &params).await?)
 }
 
+/// Forward one message into `to_chat_id` (`MSG_SEND` with a `FORWARD` link).
+///
+/// `from_chat_id` is the chat the message belongs to. A channel post may also need `postId`;
+/// the current transcript does not keep that id, so this path is for dialogs and groups.
+pub async fn forward_message(
+    transport: &Transport,
+    from_chat_id: i64,
+    message_id: i64,
+    to_chat_id: i64,
+    cid: i64,
+) -> Result<SendResponse> {
+    let params = send::Parameters {
+        chat_id: Some(to_chat_id),
+        notify: Some(true),
+        message: OutgoingMessage {
+            cid: Some(cid),
+            link: Some(OutgoingMessageLink {
+                type_: LINK_FORWARD.to_string(),
+                chat_id: Some(from_chat_id),
+                message_id,
+                ..OutgoingMessageLink::default()
+            }),
+            ..OutgoingMessage::default()
+        },
+        ..send::Parameters::default()
+    };
+    Ok(transport.call(Opcode::MessagingSend, &params).await?)
+}
+
 /// Replace the text of our message (`MSG_EDIT`); the answer is the stored message. Only `text`
 /// is sent: leaving out `elements` and `attachments` is meant to keep them as they are
 /// (unverified on the real server).

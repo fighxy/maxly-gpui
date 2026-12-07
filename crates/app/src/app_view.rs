@@ -459,6 +459,9 @@ pub struct AppView {
     code: Entity<InputState>,
     password: Entity<InputState>,
     composer: Entity<InputState>,
+    /// Search over the loaded chats and messages.
+    search: Entity<InputState>,
+    search_open: bool,
     /// Virtual transcript of the open chat. Only the rows on screen are built.
     history_list: ListState,
     /// Chat the transcript belongs to. `None` until a chat is open.
@@ -546,6 +549,8 @@ impl AppView {
                 .placeholder("Пароль")
         });
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по чатам и сообщениям"));
         let history_list = ListState::new(0, ListAlignment::Top, px(HISTORY_OVERDRAW));
         history_list.set_follow_mode(FollowMode::Tail);
         // Loading the previous page has to wait until this scroll borrow ends.
@@ -574,6 +579,11 @@ impl AppView {
                     _ => {}
                 },
             ),
+            cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             // "Как в системе" follows the system switching between light and dark.
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.ui.theme == ThemeChoice::System {
@@ -655,6 +665,8 @@ impl AppView {
             code,
             password,
             composer,
+            search,
+            search_open: false,
             history_list,
             history_for: None,
             history_glide: 0.,
@@ -892,6 +904,7 @@ impl AppView {
                 self.account = None;
                 self.section = Section::Chats;
                 self.settings_page = SettingsPage::Account;
+                self.search_open = false;
                 self.contacts.clear();
                 self.contact_selected = None;
                 self.profile_open = false;
@@ -1674,6 +1687,123 @@ impl AppView {
             }
             cx.notify();
         }
+    }
+
+    /// Show or hide the local search field above the chat list.
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = !self.search_open;
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if self.search_open {
+            let handle = self.search.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Local search over loaded chats and their loaded history. Server search is a later step.
+    fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        if query.is_empty() {
+            return v_flex()
+                .p_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Введите имя чата или текст сообщения.")
+                .into_any_element();
+        }
+        let Screen::Main { chats, .. } = &self.screen else {
+            return div().into_any_element();
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut hits = 0;
+        for chat in chats {
+            if hits >= 40 {
+                break;
+            }
+            if chat.title.to_lowercase().contains(&query)
+                || chat.preview.to_lowercase().contains(&query)
+            {
+                let id = chat.id;
+                let title = chat.title.clone();
+                rows.push(
+                    Button::new(("search-chat", id as u64))
+                        .ghost()
+                        .w_full()
+                        .label(title)
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_search_chat(id, cx)))
+                        .into_any_element(),
+                );
+                hits += 1;
+            }
+            let Some(history) = self.histories.get(&chat.id) else {
+                continue;
+            };
+            for message in history.messages.iter().rev() {
+                if hits >= 40 {
+                    break;
+                }
+                if !message.text.to_lowercase().contains(&query)
+                    && !message.sender.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                let id = chat.id;
+                let message_id = message.id;
+                let key = (id as u64).wrapping_mul(31).wrapping_add(message_id as u64);
+                let mut label = one_line(&message.text);
+                if label.chars().count() > 80 {
+                    label = label.chars().take(79).collect::<String>() + "…";
+                }
+                let label = if message.sender.is_empty() {
+                    format!("{} — {label}", chat.title)
+                } else {
+                    format!("{} — {}: {label}", chat.title, message.sender)
+                };
+                rows.push(
+                    Button::new(("search-message", key))
+                        .ghost()
+                        .w_full()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_search_message(id, message_id, cx)
+                        }))
+                        .into_any_element(),
+                );
+                hits += 1;
+            }
+        }
+        if rows.is_empty() {
+            return v_flex()
+                .p_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Ничего не найдено.")
+                .into_any_element();
+        }
+        v_flex()
+            .p_2()
+            .gap_1()
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn open_search_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.open_chat(chat_id, cx);
+        cx.notify();
+    }
+
+    fn open_search_message(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.open_chat(chat_id, cx);
+        if let Some(history) = self.histories.get(&chat_id)
+            && let Some(ix) = history.messages.iter().position(|m| m.id == message_id)
+        {
+            self.history_list.scroll_to_reveal_item(ix);
+        }
+        cx.notify();
     }
 
     fn open_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
@@ -3964,6 +4094,17 @@ impl AppView {
                         }),
                 );
             }
+            if on_server {
+                let (view, id) = (view.clone(), row.id);
+                menu = menu.item(
+                    PopupMenuItem::new("Переслать")
+                        .icon(Icon::new(Lucide::ChevronRight))
+                        .on_click(move |_, window, cx| {
+                            let _ = view
+                                .update(cx, |this, cx| this.ask_forward(chat_id, id, window, cx));
+                        }),
+                );
+            }
             if can_edit {
                 let (view, row) = (view.clone(), row.clone());
                 menu = menu.item(
@@ -4056,6 +4197,85 @@ impl AppView {
                         }),
                 )
         });
+    }
+
+    /// Choose a chat to forward `message_id` from `from_chat_id` into.
+    fn ask_forward(
+        &mut self,
+        from_chat_id: i64,
+        message_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu_row = None;
+        let chats = match &self.screen {
+            Screen::Main { chats, .. } => chats.clone(),
+            _ => Vec::new(),
+        };
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let mut list = v_flex().gap_1().max_h(px(420.)).overflow_y_scroll();
+            if chats.is_empty() {
+                list = list.child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Нет чатов, куда можно переслать."),
+                );
+            }
+            for chat in &chats {
+                let (view, target) = (view.clone(), chat.id);
+                let title = chat.title.clone();
+                list = list.child(
+                    Button::new(("forward-to", target as u64))
+                        .ghost()
+                        .w_full()
+                        .label(title)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.forward_to(from_chat_id, message_id, target, cx)
+                            });
+                            window.close_dialog(cx);
+                        }),
+                );
+            }
+            dialog
+                .w(px(440.))
+                .title("Переслать сообщение")
+                .child(list)
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("forward-cancel")
+                            .ghost()
+                            .label("Отмена")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
+    /// Send the forward command; the transcript updates when the server answers.
+    fn forward_to(
+        &mut self,
+        from_chat_id: i64,
+        message_id: i64,
+        to_chat_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .commands
+            .send(UiCommand::Forward {
+                from_chat_id,
+                message_id,
+                to_chat_id,
+            })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Пересылается…".into());
+            cx.notify();
+        }
     }
 
     /// One transcript row. A day header rides on the first message of that day,
@@ -4563,6 +4783,7 @@ impl AppView {
     ) -> Div {
         let unread: i32 = chats.iter().map(|c| c.unread.max(0)).sum();
         let (title, list): (&str, AnyElement) = match self.section {
+            Section::Chats if self.search_open => ("Поиск", self.search_results(cx)),
             Section::Chats => ("Чаты", self.chat_list(cx)),
             Section::Contacts => ("Контакты", self.contact_list(cx).into_any_element()),
             Section::Calls => (
@@ -4590,7 +4811,32 @@ impl AppView {
                     .gap_1()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(div().text_lg().font_semibold().child(title))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_lg().font_semibold().child(title))
+                            .child(div().flex_1())
+                            .when(self.section == Section::Chats, |this| {
+                                this.child(
+                                    Button::new("search-toggle")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(if self.search_open {
+                                            Lucide::X
+                                        } else {
+                                            Lucide::Search
+                                        }))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_search(window, cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(self.section == Section::Chats && self.search_open, |this| {
+                        this.child(Input::new(&self.search))
+                    })
                     .child(
                         div()
                             .text_xs()

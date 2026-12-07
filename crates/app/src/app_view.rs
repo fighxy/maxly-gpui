@@ -524,6 +524,8 @@ pub struct AppView {
     ui: UiSettings,
     /// People for the contacts section.
     contacts: Vec<ContactRow>,
+    /// Chats hidden into the local archive.
+    archived: Vec<ChatRow>,
     /// The contact whose card is shown.
     contact_selected: Option<i64>,
     /// The profile panel is shown beside the open chat.
@@ -705,6 +707,7 @@ impl AppView {
             settings_page: SettingsPage::Account,
             ui,
             contacts: Vec::new(),
+            archived: Vec::new(),
             contact_selected: None,
             profile_open: false,
             _subscriptions: subscriptions,
@@ -906,6 +909,7 @@ impl AppView {
                 self.settings_page = SettingsPage::Account;
                 self.search_open = false;
                 self.contacts.clear();
+                self.archived.clear();
                 self.contact_selected = None;
                 self.profile_open = false;
                 self.compose = None;
@@ -2648,6 +2652,10 @@ impl AppView {
                     },
                 ));
             }
+            let view_archive = view.clone();
+            menu = menu.item(PopupMenuItem::new("В архив").on_click(move |_, _, cx| {
+                let _ = view_archive.update(cx, |this, cx| this.archive_chat(chat_id, cx));
+            }));
             if !matches!(kind, ChatKind::Saved) {
                 let view_remove = view.clone();
                 let leave = matches!(kind, ChatKind::Group | ChatKind::Channel);
@@ -4278,6 +4286,90 @@ impl AppView {
         }
     }
 
+    /// Hide a chat into the local archive. The archive is local, like in the mobile clients.
+    fn archive_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        let mut archived = None;
+        if let Screen::Main {
+            chats, selected, ..
+        } = &mut self.screen
+            && let Some(pos) = chats.iter().position(|c| c.id == chat_id)
+        {
+            archived = Some(chats.remove(pos));
+            if *selected == Some(chat_id) {
+                *selected = None;
+            }
+        }
+        if let Some(row) = archived {
+            self.archived.push(row);
+            if self.history_for == Some(chat_id) {
+                self.history_for = None;
+                self.history_list.reset(0);
+            }
+            cx.notify();
+        }
+    }
+
+    fn unarchive_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        let Some(pos) = self.archived.iter().position(|c| c.id == chat_id) else {
+            return;
+        };
+        let row = self.archived.remove(pos);
+        if let Screen::Main { chats, .. } = &mut self.screen {
+            place_row(chats, row);
+        }
+        cx.notify();
+    }
+
+    /// The local archive: restore a chat or close the list.
+    fn ask_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chats = self.archived.clone();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let mut list = v_flex().gap_1().max_h(px(420.)).overflow_y_scroll();
+            if chats.is_empty() {
+                list = list.child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Архив пуст."),
+                );
+            }
+            for chat in &chats {
+                let (view, id) = (view.clone(), chat.id);
+                let title = chat.title.clone();
+                list = list.child(
+                    Button::new(("unarchive", id as u64))
+                        .ghost()
+                        .w_full()
+                        .label(format!("Вернуть: {title}"))
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.unarchive_chat(id, cx));
+                            window.close_dialog(cx);
+                        }),
+                );
+            }
+            dialog
+                .w(px(440.))
+                .title("Архив")
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Чаты в локальном архиве; на сервере они не удалены."),
+                )
+                .child(list)
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("archive-close")
+                            .ghost()
+                            .label("Закрыть")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
     /// One transcript row. A day header rides on the first message of that day,
     /// so the virtual list stays one row per message.
     fn history_item(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -4832,7 +4924,21 @@ impl AppView {
                                             this.toggle_search(window, cx)
                                         })),
                                 )
-                            }),
+                            })
+                            .when(
+                                self.section == Section::Chats && !self.archived.is_empty(),
+                                |this| {
+                                    this.child(
+                                        Button::new("archive-open")
+                                            .ghost()
+                                            .small()
+                                            .label(format!("Архив ({})", self.archived.len()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.ask_archive(window, cx)
+                                            })),
+                                    )
+                                },
+                            ),
                     )
                     .when(self.section == Section::Chats && self.search_open, |this| {
                         this.child(Input::new(&self.search))

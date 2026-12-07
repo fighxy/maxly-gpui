@@ -74,7 +74,7 @@ Release (ADR-006): **v1** messaging core, **v2** full chat features,
 | C4 | Search: chats, messages, public, by phone | O 60, 68, 73, 46; Q `SearchPanel`, `SearchByPhoneDialog` | v1 | local search done: chats and loaded messages from the sidebar, result opens the chat (message result scrolls to it); server search (public, messages, phone) open |
 | C5 | Local search | K `local-search-ranker`, `recent-search-enabled` | v2 | open |
 | C6 | Folders: list, edit, reorder, delete, filters | O 272-277; K `folder-*`, `choose-default-folder`; Q `SettingsFolders*` | v2 | open |
-| C7 | Archive | K `folder-archive`; Q `ArchiveListView`, `LeadingArchiveBar` | v2 | open |
+| C7 | Archive | K `folder-archive`; Q `ArchiveListView`, `LeadingArchiveBar` | v2 | local archive done: right-click a chat → «В архив», header button lists archived chats and restores them; not persisted across restarts, server `folder-archive` open |
 | C8 | Chat personal config (mute, pin chat) | O 61 | v1 | pin and mute from the account `CONFIG` (`ChatSettings.favIndex`, `dontDisturbUntil`; 0 / a time, 0 / -1 or a future time), shown on the row («закреп», «тихо») and changed from the chat's right-click menu; a pinned chat stays above newer ones; a muted chat does not raise a toast. Opcode 61 (`hideNonContactBar`) is still open. Unverified on the real server |
 | C9 | Separate chat windows | K `chat-windows`; Q `ChatWindow`, `ChatWindowsManager` | v2 | open |
 | C10 | Chat suggestions | O 300; Q `ChatSuggestHeader` | no (recommendations) | open |

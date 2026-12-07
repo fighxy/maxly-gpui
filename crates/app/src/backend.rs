@@ -140,6 +140,8 @@ pub enum UiEvent {
         chat_id: i64,
         members: Vec<MemberRow>,
     },
+    /// Server chat folders, after login.
+    Folders(Vec<max_core::folders::Folder>),
     /// Something failed; shown with a way to start over.
     Error(String),
 }
@@ -187,6 +189,7 @@ impl UiEvent {
             UiEvent::Contacts(_) => "contacts",
             UiEvent::ContactRenamed { .. } => "contact_renamed",
             UiEvent::Members { .. } => "members",
+            UiEvent::Folders(_) => "folders",
             UiEvent::Error(_) => "error",
         }
     }
@@ -1513,6 +1516,14 @@ async fn run_logged_in(
                                     let _ = ui.send(UiEvent::ChatTitles(titles));
                                 }
                                 let _ = ui.send(UiEvent::Contacts(contacts));
+                            }
+                        });
+                        let (folders_handle, folders_ui) = (handle.clone(), ui.clone());
+                        tokio::spawn(async move {
+                            if let Ok(t) = folders_handle.transport()
+                                && let Ok(folders) = max_core::folders::list(&t).await
+                            {
+                                let _ = folders_ui.send(UiEvent::Folders(folders));
                             }
                         });
                         UiEvent::LoggedIn { me, chats }

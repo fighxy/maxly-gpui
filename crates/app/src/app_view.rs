@@ -31,6 +31,7 @@ use crate::rich;
 use crate::settings::{FONT_SIZES, ThemeChoice, UiSettings};
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
 use gpui_kit::assets::IconName as Lucide;
+use max_core::folders::Folder;
 use max_core::messages;
 
 enum Screen {
@@ -528,6 +529,10 @@ pub struct AppView {
     members: Vec<MemberRow>,
     /// The chat `members` belong to.
     members_chat: Option<i64>,
+    /// Server chat folders.
+    folders: Vec<Folder>,
+    /// The selected folder id; `None` is all chats.
+    folder: Option<String>,
     /// Chats hidden into the local archive.
     archived: Vec<ChatRow>,
     /// The contact whose card is shown.
@@ -713,6 +718,8 @@ impl AppView {
             contacts: Vec::new(),
             members: Vec::new(),
             members_chat: None,
+            folders: Vec::new(),
+            folder: None,
             archived: Vec::new(),
             contact_selected: None,
             profile_open: false,
@@ -917,6 +924,8 @@ impl AppView {
                 self.contacts.clear();
                 self.members.clear();
                 self.members_chat = None;
+                self.folders.clear();
+                self.folder = None;
                 self.archived.clear();
                 self.contact_selected = None;
                 self.profile_open = false;
@@ -1059,6 +1068,16 @@ impl AppView {
             UiEvent::Members { chat_id, members } => {
                 self.members = members;
                 self.members_chat = Some(chat_id);
+            }
+            UiEvent::Folders(folders) => {
+                self.folders = folders;
+                if self
+                    .folder
+                    .as_deref()
+                    .is_some_and(|id| !self.folders.iter().any(|f| f.id == id))
+                {
+                    self.folder = None;
+                }
             }
             UiEvent::ChatTitles(titles) => {
                 if let Screen::Main { chats, .. } = &mut self.screen {
@@ -1837,6 +1856,75 @@ impl AppView {
             self.history_list.scroll_to_reveal_item(ix);
         }
         cx.notify();
+    }
+
+    fn set_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        self.folder = folder;
+        self.chats_list.reset(0);
+        cx.notify();
+    }
+
+    /// Chat indices shown for the selected folder. Folders with only undecoded filters stay
+    /// unfiltered; explicit `include`/`favorites` ids are applied.
+    fn visible_chat_indices(&self, chats: &[ChatRow]) -> Vec<usize> {
+        let Some(id) = self.folder.as_deref() else {
+            return (0..chats.len()).collect();
+        };
+        if id == "all.chat.folder" {
+            return (0..chats.len()).collect();
+        }
+        let Some(folder) = self.folders.iter().find(|f| f.id == id) else {
+            return (0..chats.len()).collect();
+        };
+        let include = folder.include.as_deref().unwrap_or(&[]);
+        let favorites = folder.favorites.as_deref().unwrap_or(&[]);
+        if include.is_empty() && favorites.is_empty() {
+            return (0..chats.len()).collect();
+        }
+        chats
+            .iter()
+            .enumerate()
+            .filter(|(_, chat)| include.contains(&chat.id) || favorites.contains(&chat.id))
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
+    fn folder_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let all = self.folder.is_none();
+        let mut row = h_flex()
+            .id("folder-tabs")
+            .w_full()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .overflow_x_scroll()
+            .child(
+                Button::new("folder-all")
+                    .small()
+                    .when(all, |this| this.primary())
+                    .when(!all, |this| this.ghost())
+                    .label("Все")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_folder(None, cx))),
+            );
+        for folder in &self.folders {
+            if folder.id == "all.chat.folder" {
+                continue;
+            }
+            let active = self.folder.as_deref() == Some(folder.id.as_str());
+            let id = folder.id.clone();
+            let title = folder.title.clone();
+            row = row.child(
+                Button::new(id.clone())
+                    .small()
+                    .when(active, |this| this.primary())
+                    .when(!active, |this| this.ghost())
+                    .label(title)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_folder(Some(id.clone()), cx)),
+                    ),
+            );
+        }
+        row
     }
 
     fn open_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
@@ -5039,6 +5127,11 @@ impl AppView {
                         this.child(div().text_xs().text_color(cx.theme().warning).child(s))
                     }),
             )
+            .when(
+                self.section == Section::Chats
+                    && self.folders.iter().any(|f| f.id != "all.chat.folder"),
+                |this| this.child(self.folder_tabs(cx)),
+            )
             .child(div().flex_1().min_h_0().overflow_hidden().child(list));
         let content = match self.section {
             Section::Chats => match selected.and_then(|id| chats.iter().find(|c| c.id == id)) {
@@ -5298,9 +5391,10 @@ impl AppView {
     /// badge change a row's height, so each row is measured on its own.
     fn chat_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Screen::Main { chats, .. } = &self.screen {
+            let visible = self.visible_chat_indices(chats);
             let stamp = chat_rows_stamp(chats);
-            if self.chats_list.item_count() != chats.len() {
-                self.chats_list.reset(chats.len());
+            if self.chats_list.item_count() != visible.len() {
+                self.chats_list.reset(visible.len());
             } else if self.chats_stamp.get() != stamp {
                 self.chats_list.remeasure();
             }
@@ -5335,7 +5429,11 @@ impl AppView {
         else {
             return div().into_any_element();
         };
-        let Some(row) = chats.get(ix) else {
+        let Some(row) = self
+            .visible_chat_indices(chats)
+            .get(ix)
+            .and_then(|i| chats.get(*i))
+        else {
             return div().into_any_element();
         };
         let typing = self.typing_label(row);

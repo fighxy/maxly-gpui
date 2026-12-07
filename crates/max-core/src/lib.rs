@@ -19,6 +19,7 @@ mod config;
 pub mod contacts;
 mod error;
 pub mod events;
+pub mod folders;
 pub mod media;
 pub mod messages;
 mod session;

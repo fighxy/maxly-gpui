@@ -118,27 +118,25 @@ pub async fn connect(
         );
         TransportError::ConnectTimeout(endpoint.to_string())
     })?
-    .map_err(|e| {
+    .inspect_err(|e| {
         warn!(
             host = %endpoint.host,
             port = endpoint.port,
             error = %redact_urls(&e.to_string()),
             "tcp connect failed"
         );
-        e
     })?;
     tcp.set_nodelay(true)?;
     let stream = TlsConnector::from(tls)
         .connect(name, tcp)
         .await
-        .map_err(|e| {
+        .inspect_err(|e| {
             warn!(
                 host = %endpoint.host,
                 port = endpoint.port,
                 error = %redact_urls(&e.to_string()),
                 "tls handshake failed"
             );
-            e
         })?;
     debug!(
         host = %endpoint.host,

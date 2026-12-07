@@ -2034,7 +2034,7 @@ impl AppView {
             target: "ui",
             chat = chat_id,
             chars = text.chars().count(),
-            editing = matches!(self.compose, Some(Compose::Edit { .. })),
+            editing = matches!(&self.compose, Some(Compose::Edit { .. })),
             "send message"
         );
         let elements = max_core::assets::animoji_elements(&text, &self.animoji_picks);

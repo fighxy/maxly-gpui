@@ -14,13 +14,14 @@ use std::collections::BTreeMap;
 use max_proto::Opcode;
 use max_proto::schema::Any;
 use max_proto::schema::packets::chat::{
-    chat_delete, chat_leave, chat_members, chat_members_update, chat_update,
+    chat_delete, chat_join, chat_leave, chat_members, chat_members_update, chat_update,
 };
 use max_proto::schema::packets::config;
 use max_proto::schema::packets::messaging::send;
 use max_proto::schema::types::{Chat, ChatMember, ChatSettings, Configuration, OutgoingMessage};
 use max_transport::Transport;
 use rmpv::Value;
+use serde::Deserialize;
 
 use crate::Result;
 use crate::messages::now_ms;
@@ -125,6 +126,21 @@ pub async fn leave(transport: &Transport, chat_id: i64) -> Result<()> {
     let params = chat_leave::Parameters { chat_id };
     let _: chat_leave::Response = transport.call(Opcode::ChatLeave, &params).await?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct JoinResponse {
+    chat: Option<Chat>,
+}
+
+/// Join a chat by its invite or public link (`CHAT_JOIN` 57).
+pub async fn join(transport: &Transport, link: &str) -> Result<Option<Chat>> {
+    let params = chat_join::Parameters {
+        link: Some(link.to_string()),
+        ..chat_join::Parameters::default()
+    };
+    let r: JoinResponse = transport.call(Opcode::ChatJoin, &params).await?;
+    Ok(r.chat)
 }
 
 /// Create a group (`MSG_SEND` with a `CONTROL` `new` attachment, as MAX and PyMax do).

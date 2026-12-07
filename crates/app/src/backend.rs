@@ -156,6 +156,11 @@ pub enum UiEvent {
         query: String,
         hits: Vec<SearchHitRow>,
     },
+    /// Public chat/person search results for `query`.
+    PublicHits {
+        query: String,
+        hits: Vec<PublicHitRow>,
+    },
     /// A search hit was opened; the loaded history ends at that message.
     Jumped {
         chat_id: i64,
@@ -221,6 +226,7 @@ impl UiEvent {
             UiEvent::ContactBlocked { .. } => "contact_blocked",
             UiEvent::ChatCreated(_) => "chat_created",
             UiEvent::SearchHits { .. } => "search_hits",
+            UiEvent::PublicHits { .. } => "public_hits",
             UiEvent::Jumped { .. } => "jumped",
             UiEvent::Members { .. } => "members",
             UiEvent::Folders(_) => "folders",
@@ -307,6 +313,12 @@ pub enum UiCommand {
     CreateGroup { title: String },
     /// Search messages on the server in every chat.
     SearchServer { query: String },
+    /// Search public chats and people on the server.
+    SearchPublic { query: String },
+    /// Join a chat by its public or invite link.
+    JoinChat { link: String },
+    /// Add an existing user to contacts.
+    AddContact { contact_id: i64 },
     /// Open history ending at the found message, at `time`.
     JumpToMessage { chat_id: i64, time: i64 },
     /// Add a user to a group or channel.
@@ -383,6 +395,9 @@ impl UiCommand {
             UiCommand::RenameChat { .. } => "rename_chat",
             UiCommand::CreateGroup { .. } => "create_group",
             UiCommand::SearchServer { .. } => "search_server",
+            UiCommand::SearchPublic { .. } => "search_public",
+            UiCommand::JoinChat { .. } => "join_chat",
+            UiCommand::AddContact { .. } => "add_contact",
             UiCommand::JumpToMessage { .. } => "jump_to_message",
             UiCommand::AddMember { .. } => "add_member",
             UiCommand::RemoveMember { .. } => "remove_member",
@@ -608,6 +623,21 @@ pub struct SearchHitRow {
     pub chat_title: String,
     /// The message itself.
     pub message: MessageRow,
+}
+
+/// One public search hit: a chat to join or a person to add.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicHitRow {
+    /// Chat or person name.
+    pub title: String,
+    /// A short hint under the name.
+    pub subtitle: String,
+    /// Invite or public link of a chat.
+    pub link: Option<String>,
+    /// User id of a person.
+    pub contact_id: Option<i64>,
+    /// Profile photo of a person.
+    pub avatar: Option<String>,
 }
 
 /// A dialog's title and photo, learned after the chat list was shown.
@@ -895,6 +925,9 @@ async fn demo_flow(
             UiCommand::RenameChat { .. } => {}
             UiCommand::CreateGroup { .. } => {}
             UiCommand::SearchServer { .. } => {}
+            UiCommand::SearchPublic { .. } => {}
+            UiCommand::JoinChat { .. } => {}
+            UiCommand::AddContact { .. } => {}
             UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
@@ -1042,6 +1075,9 @@ async fn demo_flow(
             UiCommand::RenameChat { .. } => {}
             UiCommand::CreateGroup { .. } => {}
             UiCommand::SearchServer { .. } => {}
+            UiCommand::SearchPublic { .. } => {}
+            UiCommand::JoinChat { .. } => {}
+            UiCommand::AddContact { .. } => {}
             UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
@@ -2371,6 +2407,116 @@ async fn run_logged_in(
                                 }
                                 Err(e) => UiEvent::Notice(format!(
                                     "Поиск на сервере не удался: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::SearchPublic { query } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::search::public(&t, &query, 20).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(found) => {
+                                    let hits = found
+                                        .into_iter()
+                                        .filter_map(|hit| {
+                                            if let Some(chat) = hit.chat {
+                                                let title = chat
+                                                    .title
+                                                    .clone()
+                                                    .filter(|t| !t.is_empty())
+                                                    .unwrap_or_else(|| "Публичный чат".into());
+                                                let subtitle = match chat.type_.as_str() {
+                                                    "CHANNEL" => "Публичный канал",
+                                                    "CHAT" => "Публичная группа",
+                                                    _ => "Публичный чат",
+                                                };
+                                                return Some(PublicHitRow {
+                                                    title,
+                                                    subtitle: subtitle.into(),
+                                                    link: chat
+                                                        .link
+                                                        .clone()
+                                                        .filter(|link| !link.is_empty()),
+                                                    contact_id: None,
+                                                    avatar: chat
+                                                        .base_icon_url
+                                                        .clone()
+                                                        .filter(|url| !url.is_empty()),
+                                                });
+                                            }
+                                            let contact = hit.contact?;
+                                            Some(PublicHitRow {
+                                                title: contact_name(&contact),
+                                                subtitle: "Человек".into(),
+                                                link: None,
+                                                contact_id: Some(contact.id),
+                                                avatar: contact_avatar(&contact),
+                                            })
+                                        })
+                                        .collect();
+                                    UiEvent::PublicHits { query, hits }
+                                }
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Публичный поиск не удался: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::JoinChat { link } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::chats::join(&t, &link).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(Some(chat)) => {
+                                    let mut row = names
+                                        .read()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .chat_row(&chat);
+                                    if row.time == 0 {
+                                        row.time = max_core::messages::now_ms();
+                                    }
+                                    UiEvent::ChatCreated(row)
+                                }
+                                Ok(None) => UiEvent::Notice(
+                                    "Сервер не вернул чат после вступления.".into(),
+                                ),
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось вступить в чат: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::AddContact { contact_id } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::contacts::add(&t, contact_id).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(Some(contact)) => {
+                                    names
+                                        .write()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .add(std::slice::from_ref(&contact));
+                                    UiEvent::ContactAdded {
+                                        contact_id: contact.id,
+                                        name: contact_name(&contact),
+                                        avatar: contact_avatar(&contact),
+                                    }
+                                }
+                                Ok(None) => UiEvent::Notice(
+                                    "Сервер не вернул контакт после добавления.".into(),
+                                ),
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось добавить контакт: {}",
                                     message(&e)
                                 )),
                             });

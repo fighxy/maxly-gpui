@@ -66,6 +66,18 @@ pub async fn create(transport: &Transport, phone: &str, name: &str) -> Result<Op
     Ok(r.contact)
 }
 
+/// Add an existing user to contacts (`CONTACT_UPDATE`, action `ADD`).
+pub async fn add(transport: &Transport, contact_id: i64) -> Result<Option<Contact>> {
+    let params = contact_update::Parameters {
+        contact_id,
+        action: "ADD".to_string(),
+        first_name: None,
+        last_name: None,
+    };
+    let r: contact_update::Response = transport.call(Opcode::ContactUpdate, &params).await?;
+    Ok(r.contact)
+}
+
 /// Block or unblock a user (`CONTACT_UPDATE`, actions `BLOCK` / `UNBLOCK`).
 pub async fn set_blocked(
     transport: &Transport,

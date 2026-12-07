@@ -21,9 +21,9 @@ use max_core::media::Attachment;
 
 use crate::album;
 use crate::backend::{
-    ChatKind, ChatRow, ContactRow, Delivery, MemberRow, MessageRow, Quote, ReactionCount,
-    SearchHitRow, SessionRow, UiCommand, UiEvent, element_marks, one_line, place_row,
-    reaction_counts,
+    ChatKind, ChatRow, ContactRow, Delivery, MemberRow, MessageRow, PublicHitRow, Quote,
+    ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent, element_marks, one_line,
+    place_row, reaction_counts,
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
@@ -478,6 +478,10 @@ pub struct AppView {
     server_search: Option<(String, Vec<SearchHitRow>)>,
     /// A server search request is running.
     server_search_loading: bool,
+    /// Public chat/person results for the query they were found for.
+    public_search: Option<(String, Vec<PublicHitRow>)>,
+    /// A public search request is running.
+    public_search_loading: bool,
     /// Virtual transcript of the open chat. Only the rows on screen are built.
     history_list: ListState,
     /// Chat the transcript belongs to. `None` until a chat is open.
@@ -695,6 +699,8 @@ impl AppView {
             search_open: false,
             server_search: None,
             server_search_loading: false,
+            public_search: None,
+            public_search_loading: false,
             history_list,
             history_for: None,
             history_glide: 0.,
@@ -990,6 +996,8 @@ impl AppView {
                 self.sticker_catalog = None;
                 self.sticker_loading = false;
                 self.sticker_note = None;
+                self.public_search = None;
+                self.public_search_loading = false;
                 self.animoji_picks.clear();
                 self.screen = Screen::Status("Вы вышли из аккаунта".into());
             }
@@ -1154,6 +1162,10 @@ impl AppView {
             UiEvent::SearchHits { query, hits } => {
                 self.server_search = Some((query, hits));
                 self.server_search_loading = false;
+            }
+            UiEvent::PublicHits { query, hits } => {
+                self.public_search = Some((query, hits));
+                self.public_search_loading = false;
             }
             UiEvent::Jumped { chat_id, messages } => {
                 if let Screen::Main {
@@ -1861,6 +1873,8 @@ impl AppView {
         self.search_open = !self.search_open;
         self.server_search = None;
         self.server_search_loading = false;
+        self.public_search = None;
+        self.public_search_loading = false;
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         if self.search_open {
@@ -2017,12 +2031,50 @@ impl AppView {
             }
         }
         let ask = raw.clone();
-        list.child(
+        list = list.child(
             Button::new("search-server")
                 .ghost()
                 .small()
                 .label("Искать на сервере")
                 .on_click(cx.listener(move |this, _, _, cx| this.search_server(ask.clone(), cx))),
+        );
+        list = list.child(div().text_xs().text_color(muted).child("Публичный поиск"));
+        if self.public_search_loading {
+            list = list.child(div().p_2().text_sm().text_color(muted).child("Ищем…"));
+        } else if let Some((found_query, found)) = &self.public_search
+            && found_query.eq_ignore_ascii_case(&raw)
+        {
+            if found.is_empty() {
+                list = list.child(
+                    div()
+                        .p_2()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Ничего не найдено."),
+                );
+            }
+            for (ix, hit) in found.iter().enumerate() {
+                let label = format!("{} — {}", hit.title, hit.subtitle);
+                let link = hit.link.clone();
+                let contact_id = hit.contact_id;
+                list = list.child(
+                    Button::new(("search-public-hit", ix as u64))
+                        .ghost()
+                        .w_full()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_public_hit(link.clone(), contact_id, cx)
+                        })),
+                );
+            }
+        }
+        let ask = raw.clone();
+        list.child(
+            Button::new("search-public")
+                .ghost()
+                .small()
+                .label("Искать людей и каналы")
+                .on_click(cx.listener(move |this, _, _, cx| this.search_public(ask.clone(), cx))),
         )
         .into_any_element()
     }
@@ -2081,6 +2133,47 @@ impl AppView {
             }
             cx.notify();
         }
+    }
+
+    /// Ask the server for public chats and people matching `query`.
+    fn search_public(&mut self, query: String, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::SearchPublic { query })
+            .is_ok()
+        {
+            self.public_search_loading = true;
+            if let Screen::Main { status, .. } = &mut self.screen {
+                *status = Some("Ищем людей и каналы…".into());
+            }
+            cx.notify();
+        }
+    }
+
+    /// Join a found chat or add a found person.
+    fn open_public_hit(
+        &mut self,
+        link: Option<String>,
+        contact_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(link) = link {
+            self.search_open = false;
+            if self.commands.send(UiCommand::JoinChat { link }).is_ok()
+                && let Screen::Main { status, .. } = &mut self.screen
+            {
+                *status = Some("Вступаем…".into());
+            }
+        } else if let Some(contact_id) = contact_id
+            && self
+                .commands
+                .send(UiCommand::AddContact { contact_id })
+                .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Добавляем контакт…".into());
+        }
+        cx.notify();
     }
 
     fn set_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {

@@ -5692,7 +5692,8 @@ impl AppView {
             let phone_for_save = phone.clone();
             let name_for_save = name.clone();
             let save = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let Some(phone) = normalize_phone(&phone_for_save.read(cx).value()) else {
+                let raw = phone_for_save.read(cx).value().to_string();
+                let Some(phone) = normalize_phone(&raw) else {
                     return;
                 };
                 let name = name_for_save.read(cx).value().trim().to_string();

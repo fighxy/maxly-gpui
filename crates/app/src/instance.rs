@@ -172,13 +172,6 @@ fn claim_socket(path: std::path::PathBuf) -> Claim {
     {
         return Claim::Alone;
     }
-    let Ok(listener) = UnixListener::bind(&path) else {
-        return if poke(&path) {
-            Claim::Running
-        } else {
-            Claim::Alone
-        };
-    };
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("maxly-gpui-instance")
@@ -187,6 +180,14 @@ fn claim_socket(path: std::path::PathBuf) -> Claim {
     else {
         let _ = std::fs::remove_file(&path);
         return Claim::Alone;
+    };
+    // Tokio's Unix listener registers with the runtime's I/O driver on bind.
+    let Ok(listener) = runtime.block_on(async { UnixListener::bind(&path) }) else {
+        return if poke(&path) {
+            Claim::Running
+        } else {
+            Claim::Alone
+        };
     };
     let (tx, wakeups) = std::sync::mpsc::channel();
     runtime.spawn(async move {

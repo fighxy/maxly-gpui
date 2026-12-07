@@ -1896,8 +1896,8 @@ impl AppView {
         cx.notify();
     }
 
-    /// Chat indices shown for the selected folder. Folders with only undecoded filters stay
-    /// unfiltered; explicit `include`/`favorites` ids are applied.
+    /// Chat indices shown for the selected folder. Explicit `include`/`favorites` ids are always
+    /// kept; the folder's `filters` bit codes narrow the result further.
     fn visible_chat_indices(&self, chats: &[ChatRow]) -> Vec<usize> {
         let Some(id) = self.folder.as_deref() else {
             return (0..chats.len()).collect();
@@ -1910,15 +1910,49 @@ impl AppView {
         };
         let include = folder.include.as_deref().unwrap_or(&[]);
         let favorites = folder.favorites.as_deref().unwrap_or(&[]);
-        if include.is_empty() && favorites.is_empty() {
+        let filters = folder.filters.as_deref().unwrap_or(&[]);
+        if include.is_empty() && favorites.is_empty() && filters.is_empty() {
             return (0..chats.len()).collect();
         }
         chats
             .iter()
             .enumerate()
-            .filter(|(_, chat)| include.contains(&chat.id) || favorites.contains(&chat.id))
+            .filter(|(_, chat)| {
+                include.contains(&chat.id)
+                    || favorites.contains(&chat.id)
+                    || (!filters.is_empty() && Self::chat_matches_filters(chat, filters))
+            })
             .map(|(ix, _)| ix)
             .collect()
+    }
+
+    /// Folder filter codes from MAX: 0 unread, 1 read, 2 channel, 3 group, 4 dialog,
+    /// 7 muted, 8/9 contact/not contact (both dialogs), 10 bot (treated as a dialog here),
+    /// 11 not muted, 12 marked unread. Owner/admin/organization codes carry no data here
+    /// and are ignored.
+    fn chat_matches_filters(chat: &ChatRow, filters: &[i8]) -> bool {
+        let has_type = filters.iter().any(|f| matches!(f, 2 | 3 | 4 | 8 | 9 | 10));
+        if has_type {
+            let type_ok = filters.iter().any(|f| match f {
+                2 => chat.kind == ChatKind::Channel,
+                3 => chat.kind == ChatKind::Group,
+                4 | 8 | 9 | 10 => chat.kind == ChatKind::Dialog,
+                _ => false,
+            });
+            if !type_ok {
+                return false;
+            }
+        }
+        for f in filters {
+            match f {
+                0 | 12 if chat.unread <= 0 => return false,
+                1 if chat.unread > 0 => return false,
+                7 if !chat.muted => return false,
+                11 if chat.muted => return false,
+                _ => {}
+            }
+        }
+        true
     }
 
     fn folder_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -6841,6 +6875,58 @@ mod duration_tests {
         assert_eq!(media_duration(42_000), "0:42");
         assert_eq!(media_duration(725_400), "12:05");
         assert_eq!(media_duration(3_723_000), "1:02:03");
+    }
+}
+
+#[cfg(test)]
+mod folder_filter_tests {
+    use super::{AppView, ChatKind, ChatRow};
+
+    fn chat(kind: ChatKind, unread: i32, muted: bool) -> ChatRow {
+        ChatRow {
+            id: 1,
+            kind,
+            unread,
+            muted,
+            ..ChatRow::default()
+        }
+    }
+
+    #[test]
+    fn filter_codes_match_kind_and_state() {
+        assert!(AppView::chat_matches_filters(
+            &chat(ChatKind::Group, 0, false),
+            &[3]
+        ));
+        assert!(!AppView::chat_matches_filters(
+            &chat(ChatKind::Dialog, 0, false),
+            &[3]
+        ));
+        assert!(AppView::chat_matches_filters(
+            &chat(ChatKind::Dialog, 2, false),
+            &[0]
+        ));
+        assert!(!AppView::chat_matches_filters(
+            &chat(ChatKind::Dialog, 0, false),
+            &[0]
+        ));
+        assert!(AppView::chat_matches_filters(
+            &chat(ChatKind::Dialog, 0, true),
+            &[4, 7]
+        ));
+        assert!(!AppView::chat_matches_filters(
+            &chat(ChatKind::Dialog, 0, true),
+            &[4, 11]
+        ));
+        assert!(AppView::chat_matches_filters(
+            &chat(ChatKind::Channel, 0, false),
+            &[1, 2]
+        ));
+        // Owner/admin codes carry no data here and do not exclude the chat.
+        assert!(AppView::chat_matches_filters(
+            &chat(ChatKind::Group, 0, false),
+            &[5, 6]
+        ));
     }
 }
 

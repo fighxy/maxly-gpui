@@ -8,8 +8,11 @@
 //! file upload with `Content-Disposition` / `Content-Range`, and waiting for `NOTIF_ATTACH`
 //! follow PyMax and are unverified until a logged-in test.
 
+use std::time::Instant;
+
 use bytes::Bytes;
 use max_proto::Opcode;
+use max_proto::redact::redact_urls;
 use max_proto::schema::Any;
 use max_proto::schema::packets::attachments::{file_download, file_upload, photo_upload};
 use max_proto::schema::packets::events::notification_attach_data;
@@ -17,6 +20,7 @@ use max_proto::schema::packets::messaging::send;
 use max_proto::schema::types::OutgoingMessage;
 use max_transport::{Response, Transport, http_tls_config};
 use rmpv::Value;
+use tracing::{debug, info, warn};
 
 use crate::messages::{Message, SendResponse};
 use crate::{CoreError, Result};
@@ -196,6 +200,14 @@ fn http_error(e: reqwest::Error) -> CoreError {
     CoreError::Http(text)
 }
 
+/// The host of `url`, without its path or query, for a log line.
+fn host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "?".into())
+}
+
 /// HTTPS for media and uploads, with the certificate rules of ADR-011 and the desktop user agent.
 #[derive(Clone)]
 pub struct Http {
@@ -215,20 +227,44 @@ impl Http {
 
     /// GET `url`, at most `max` bytes.
     pub async fn download(&self, url: &str, max: usize) -> Result<Bytes> {
+        let started = Instant::now();
+        let host = host(url);
         let resp = self
             .client
             .get(url)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(http_error)?;
+            .map_err(|e| {
+                warn!(
+                    host = %host,
+                    error = %redact_urls(&e.to_string()),
+                    "download failed"
+                );
+                http_error(e)
+            })?;
         if resp.content_length().is_some_and(|n| n > max as u64) {
+            warn!(host = %host, max, "download is too large");
             return Err(CoreError::Http(format!("{url}: larger than {max} bytes")));
         }
-        let body = resp.bytes().await.map_err(http_error)?;
+        let body = resp.bytes().await.map_err(|e| {
+            warn!(
+                host = %host,
+                error = %redact_urls(&e.to_string()),
+                "download body failed"
+            );
+            http_error(e)
+        })?;
         if body.len() > max {
+            warn!(host = %host, bytes = body.len(), max, "download is too large");
             return Err(CoreError::Http(format!("{url}: larger than {max} bytes")));
         }
+        debug!(
+            host = %host,
+            bytes = body.len(),
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "downloaded"
+        );
         Ok(body)
     }
 }
@@ -258,6 +294,8 @@ pub async fn upload_photo(
     file_name: &str,
     mime: &str,
 ) -> Result<String> {
+    let started = Instant::now();
+    let size = data.len();
     let r: photo_upload::Response = transport
         .call(
             Opcode::PhotoUpload,
@@ -267,22 +305,44 @@ pub async fn upload_photo(
             },
         )
         .await?;
+    let host = host(&r.url);
     let part = reqwest::multipart::Part::stream(data)
         .file_name(file_name.to_string())
         .mime_str(mime)
         .map_err(http_error)?;
     let form = reqwest::multipart::Form::new().part("file", part);
-    let body: serde_json::Value = http
+    info!(host = %host, bytes = size, mime, "photo upload");
+    let response = http
         .client
         .post(&r.url)
         .multipart(form)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(http_error)?
-        .json()
-        .await
-        .map_err(http_error)?;
+        .map_err(|e| {
+            warn!(
+                host = %host,
+                bytes = size,
+                error = %redact_urls(&e.to_string()),
+                "photo upload failed"
+            );
+            http_error(e)
+        })?;
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        warn!(
+            host = %host,
+            bytes = size,
+            error = %redact_urls(&e.to_string()),
+            "photo upload answer failed"
+        );
+        http_error(e)
+    })?;
+    debug!(
+        host = %host,
+        bytes = size,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "photo uploaded"
+    );
     photo_token(&body)
 }
 
@@ -305,6 +365,8 @@ pub async fn upload_file(
     data: Bytes,
     file_name: &str,
 ) -> Result<i64> {
+    let started = Instant::now();
+    let size = data.len();
     let r: file_upload::Response = transport
         .call(Opcode::FileUpload, &file_upload::Parameters { count: 1 })
         .await?;
@@ -313,8 +375,9 @@ pub async fn upload_file(
         .into_iter()
         .next()
         .ok_or_else(|| CoreError::Http("FILE_UPLOAD answer without upload info".into()))?;
-    let size = data.len();
+    let host = host(&info.url);
     let last = size.saturating_sub(1);
+    info!(host = %host, bytes = size, "file upload");
     http.client
         .post(&info.url)
         .header(
@@ -327,7 +390,21 @@ pub async fn upload_file(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(http_error)?;
+        .map_err(|e| {
+            warn!(
+                host = %host,
+                bytes = size,
+                error = %redact_urls(&e.to_string()),
+                "file upload failed"
+            );
+            http_error(e)
+        })?;
+    debug!(
+        host = %host,
+        bytes = size,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "file uploaded"
+    );
     Ok(info.file_id)
 }
 

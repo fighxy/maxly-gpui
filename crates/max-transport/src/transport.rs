@@ -188,6 +188,7 @@ impl Transport {
 
     /// Send a request with a ready msgpack payload and wait for its response.
     pub async fn request(&self, opcode: u16, payload: impl Into<Bytes>) -> Result<Response> {
+        let started = Instant::now();
         let (tx, rx) = oneshot::channel();
         let seq = {
             let mut st = lock(&self.inner.state);
@@ -214,16 +215,26 @@ impl Transport {
         };
         if let Err(e) = sent {
             lock(&self.inner.state).pending.remove(&seq);
+            debug!(opcode, seq, "request write failed");
             return Err(e);
         }
-        match tokio::time::timeout(self.inner.config.request_timeout, rx).await {
+        let result = match tokio::time::timeout(self.inner.config.request_timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(TransportError::Closed),
             Err(_) => {
                 lock(&self.inner.state).pending.remove(&seq);
                 Err(TransportError::Timeout { opcode, seq })
             }
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &result {
+            Ok(_) => debug!(opcode, seq, elapsed_ms, "response"),
+            Err(TransportError::Timeout { .. }) => {
+                warn!(opcode, seq, elapsed_ms, "request timed out");
+            }
+            Err(_) => warn!(opcode, seq, elapsed_ms, "request failed"),
         }
+        result
     }
 
     /// Send a typed request and decode its response.

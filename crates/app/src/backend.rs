@@ -137,6 +137,52 @@ pub enum UiEvent {
     Error(String),
 }
 
+impl UiEvent {
+    /// A stable name for diagnostics; it never includes message text or names.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            UiEvent::Status(_) => "status",
+            UiEvent::Qr(_) => "qr",
+            UiEvent::AskPhone { .. } => "ask_phone",
+            UiEvent::AskCode { .. } => "ask_code",
+            UiEvent::NeedPassword { .. } => "need_password",
+            UiEvent::LoggedIn { .. } => "logged_in",
+            UiEvent::History { .. } => "history",
+            UiEvent::Older { .. } => "older",
+            UiEvent::HistoryFailed { .. } => "history_failed",
+            UiEvent::MessageAdded { .. } => "message_added",
+            UiEvent::SendFailed { .. } => "send_failed",
+            UiEvent::Image { .. } => "image",
+            UiEvent::ImageFailed { .. } => "image_failed",
+            UiEvent::Notice(_) => "notice",
+            UiEvent::ChatTitles(_) => "chat_titles",
+            UiEvent::Sessions(_) => "sessions",
+            UiEvent::SessionsFailed(_) => "sessions_failed",
+            UiEvent::LoggedOut => "logged_out",
+            UiEvent::MessageEdited { .. } => "message_edited",
+            UiEvent::MessagesDeleted { .. } => "messages_deleted",
+            UiEvent::MessagesDeletedRange { .. } => "messages_deleted_range",
+            UiEvent::Typing { .. } => "typing",
+            UiEvent::ReadElsewhere { .. } => "read_elsewhere",
+            UiEvent::PeerRead { .. } => "peer_read",
+            UiEvent::ChatChanged(_) => "chat_changed",
+            UiEvent::ChatPref { .. } => "chat_pref",
+            UiEvent::ChatRemoved(_) => "chat_removed",
+            UiEvent::MarkedUnread { .. } => "marked_unread",
+            UiEvent::LinkCard { .. } => "link_card",
+            UiEvent::Reactions { .. } => "reactions",
+            UiEvent::ReactionChoices { .. } => "reaction_choices",
+            UiEvent::ReactionPeople { .. } => "reaction_people",
+            UiEvent::Lottie { .. } => "lottie",
+            UiEvent::LottieFailed { .. } => "lottie_failed",
+            UiEvent::AnimojiCatalog(_) => "animoji_catalog",
+            UiEvent::AnimojiFailed(_) => "animoji_failed",
+            UiEvent::Contacts(_) => "contacts",
+            UiEvent::Error(_) => "error",
+        }
+    }
+}
+
 /// What the UI asks the backend to do.
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -232,6 +278,44 @@ pub enum UiCommand {
     LeaveChat(i64),
     /// Delete a dialog for ourselves.
     DeleteChat(i64),
+}
+
+impl UiCommand {
+    /// A stable name for diagnostics; it never includes the text, phone or file path.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            UiCommand::UsePhone => "use_phone",
+            UiCommand::UseQr => "use_qr",
+            UiCommand::Phone(_) => "phone",
+            UiCommand::Code(_) => "code",
+            UiCommand::Resend => "resend",
+            UiCommand::Password(_) => "password",
+            UiCommand::OpenChat(_) => "open_chat",
+            UiCommand::SendText { .. } => "send_text",
+            UiCommand::EditText { .. } => "edit_text",
+            UiCommand::Delete { .. } => "delete",
+            UiCommand::FetchImage(_) => "fetch_image",
+            UiCommand::DownloadFile { .. } => "download_file",
+            UiCommand::SendFile { .. } => "send_file",
+            UiCommand::LoadOlder { .. } => "load_older",
+            UiCommand::MarkRead { .. } => "mark_read",
+            UiCommand::LoadSessions => "load_sessions",
+            UiCommand::CloseOtherSessions => "close_other_sessions",
+            UiCommand::Logout => "logout",
+            UiCommand::Typing { .. } => "typing",
+            UiCommand::LinkInfo(_) => "link_info",
+            UiCommand::React { .. } => "react",
+            UiCommand::CancelReaction { .. } => "cancel_reaction",
+            UiCommand::ReactionDetails { .. } => "reaction_details",
+            UiCommand::FetchLottie(_) => "fetch_lottie",
+            UiCommand::LoadAnimoji => "load_animoji",
+            UiCommand::SetPinned { .. } => "set_pinned",
+            UiCommand::SetMuted { .. } => "set_muted",
+            UiCommand::MarkUnread { .. } => "mark_unread",
+            UiCommand::LeaveChat(_) => "leave_chat",
+            UiCommand::DeleteChat(_) => "delete_chat",
+        }
+    }
 }
 
 /// One active session of the account, for the account panel.
@@ -540,6 +624,11 @@ impl Backend {
         } else {
             runtime.spawn(async move {
                 if let Err(e) = real_flow(ui_tx.clone(), cmd_rx).await {
+                    tracing::error!(
+                        target: "app",
+                        error = %crate::logging::redact(&e),
+                        "client flow failed"
+                    );
                     let _ = ui_tx.send(UiEvent::Error(e));
                 }
             });
@@ -1364,9 +1453,11 @@ async fn run_logged_in(
         tokio::select! {
             event = events.recv() => {
                 let Some(event) = event else { break };
+                tracing::debug!(target: "net", "core event");
                 let msg = match event {
                     CoreEvent::Connected => UiEvent::Status("Вход…".into()),
                     CoreEvent::LoggedIn(login) => {
+                        tracing::info!(target: "net", chats = login.chats.len(), "logged in");
                         *settings_hash
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = login.config.hash.clone();
@@ -1414,6 +1505,7 @@ async fn run_logged_in(
             }
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break };
+                tracing::debug!(target: "ui", command = cmd.kind(), "ui command");
                 let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
                 let (http, waiters) = (http.clone(), waiters.clone());
                 match cmd {

@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use max_proto::Opcode;
 use max_proto::payload::decode_value;
-use max_proto::redact::redacted;
+use max_proto::redact::{redact_urls, redacted};
 use max_transport::{Trace, TraceFrame};
 
 struct TraceLog {
@@ -57,7 +57,7 @@ fn write_line(line: &str) {
 /// Record a step that is not a frame (HTTP results, failures). URLs are cut to their host.
 pub fn note(text: &str) {
     if LOG.get().is_some() {
-        write_line(&format!("--  {}", strip_urls(text)));
+        write_line(&format!("--  {}", redact_urls(text)));
     }
 }
 
@@ -83,51 +83,4 @@ fn frame_line(f: &TraceFrame<'_>) -> String {
         h.seq,
         h.opcode
     )
-}
-
-/// Replace every `http(s)://host/rest` with `http(s)://host/…`.
-fn strip_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("http") {
-        let (before, tail) = rest.split_at(at);
-        out.push_str(before);
-        let scheme = ["https://", "http://"]
-            .into_iter()
-            .find(|s| tail.starts_with(s));
-        let Some(scheme) = scheme else {
-            out.push_str("http");
-            rest = &tail[4..];
-            continue;
-        };
-        let after = &tail[scheme.len()..];
-        let host_end = after.find(['/', '?', '#', ' ', ')']).unwrap_or(after.len());
-        out.push_str(scheme);
-        out.push_str(&after[..host_end]);
-        let url_end = after.find([' ', ')']).unwrap_or(after.len());
-        if url_end > host_end {
-            out.push_str("/…");
-        }
-        rest = &after[url_end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_urls;
-
-    #[test]
-    fn urls_keep_only_the_host() {
-        assert_eq!(
-            strip_urls("error sending request for url (https://fu.oneme.ru/api/upload.do?sig=x)"),
-            "error sending request for url (https://fu.oneme.ru/…)"
-        );
-        assert_eq!(
-            strip_urls("http status 403 from http://a.b"),
-            "http status 403 from http://a.b"
-        );
-        assert_eq!(strip_urls("no urls, just httpd"), "no urls, just httpd");
-    }
 }

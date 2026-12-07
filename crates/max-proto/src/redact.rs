@@ -37,6 +37,42 @@ pub fn redacted(value: &Value) -> String {
     out
 }
 
+/// Replace every `http(s)://host/path?query` with `http(s)://host/...`, keeping only the host.
+///
+/// Used by the local diagnostics log and the protocol trace: an error string may carry a signed
+/// media URL, and the signature is a secret even when the host is not.
+pub fn redact_urls(text: &str) -> String {
+    const END: &[char] = &[' ', ')', ']', '}', '"', '\'', '<', '>'];
+    const HOST_END: &[char] = &['/', '?', '#', ' ', ')', ']', '}', '"', '\'', '<', '>'];
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("http") {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        let scheme = ["https://", "http://"]
+            .into_iter()
+            .find(|s| tail.starts_with(s));
+        let Some(scheme) = scheme else {
+            out.push_str("http");
+            rest = &tail[4..];
+            continue;
+        };
+        let after = &tail[scheme.len()..];
+        let host_end = after.find(HOST_END).unwrap_or(after.len());
+        let url_end = after.find(END).unwrap_or(after.len());
+        out.push_str(scheme);
+        out.push_str(&after[..host_end]);
+        if url_end > host_end {
+            out.push_str("/...");
+        }
+        out.push_str(&after[url_end..]);
+        rest = &after[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn is_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     // `errorCode` carries a server code and `authTokenType` an enum name, not secrets.
@@ -202,5 +238,18 @@ mod tests {
     fn long_arrays_are_cut() {
         let v = Value::Array((0..8).map(Value::from).collect());
         assert_eq!(redacted(&v), "[0, 1, 2, 3, 4, …+3]");
+    }
+
+    #[test]
+    fn urls_in_text_keep_only_the_host() {
+        assert_eq!(
+            redact_urls("error sending request for url (https://fu.oneme.ru/api/upload.do?sig=x)"),
+            "error sending request for url (https://fu.oneme.ru/...)"
+        );
+        assert_eq!(
+            redact_urls("http status 403 from http://a.b"),
+            "http status 403 from http://a.b"
+        );
+        assert_eq!(redact_urls("no urls, just httpd"), "no urls, just httpd");
     }
 }

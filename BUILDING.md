@@ -45,6 +45,14 @@ cargo run -p maxly-gpui -- --trace       # same, with a local protocol trace (ru
 `tools/window-click.ps1 -ProcessName maxly-gpui -X 289 -Y 25` posts a click to it without moving the cursor;
 `tools/window-type.ps1 -ProcessName maxly-gpui -Text "Hi" -Enter` posts text the same way.
 
+## Logs
+
+The client writes `logs/maxly-gpui.<date>.log` under the local data folder, seven daily files.
+`MAXLY_LOG=debug` or `--log-level=debug` adds UI events and per-request protocol lines. Settings →
+Data → "Открыть журнал" opens the folder. The log covers network, UI, performance and panics; it
+does not contain message text, names, phone numbers, tokens or URL paths. `--trace` is a separate
+protocol trace and keeps only redacted payloads.
+
 ## Linux
 
 The same commands. The client still tells the server it is MAX Desktop for Windows (ADR-003).

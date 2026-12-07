@@ -61,6 +61,20 @@ enum Screen {
     Error(String),
 }
 
+impl Screen {
+    fn kind(&self) -> &'static str {
+        match self {
+            Screen::Status(_) => "status",
+            Screen::Qr(_) => "qr",
+            Screen::Phone { .. } => "phone",
+            Screen::Code { .. } => "code",
+            Screen::Password { .. } => "password",
+            Screen::Main { .. } => "main",
+            Screen::Error(_) => "error",
+        }
+    }
+}
+
 /// Extra message rows laid out above and below the viewport, so a fast scroll
 /// does not paint empty space while the next rows are measured.
 /// Kept to a few rows: a 120 Hz frame has about 8 ms.
@@ -686,6 +700,12 @@ impl AppView {
     }
 
     fn apply(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        tracing::debug!(
+            target: "ui",
+            event = event.kind(),
+            screen = self.screen.kind(),
+            "ui event"
+        );
         match event {
             UiEvent::History {
                 chat_id,
@@ -750,6 +770,12 @@ impl AppView {
                 self.request_lotties(lotties);
             }
             UiEvent::HistoryFailed { chat_id, error } => {
+                tracing::warn!(
+                    target: "ui",
+                    chat = chat_id,
+                    error = %crate::logging::redact(&error),
+                    "history failed"
+                );
                 let h = self.histories.entry(chat_id).or_default();
                 h.loading = false;
                 h.error = Some(error);
@@ -778,6 +804,7 @@ impl AppView {
                 self.remeasure_open_image(&url);
             }
             UiEvent::ImageFailed { url } => {
+                tracing::debug!(target: "net", "image failed");
                 self.images.insert(url.clone(), ImageState::Failed);
                 self.remeasure_open_image(&url);
             }
@@ -822,6 +849,7 @@ impl AppView {
                 .detach();
             }
             UiEvent::LottieFailed { url } => {
+                tracing::debug!(target: "net", "lottie failed");
                 self.lotties.insert(url, LottieState::Failed);
             }
             UiEvent::AnimojiCatalog(faces) => {
@@ -832,6 +860,11 @@ impl AppView {
                 self.animoji_note = None;
             }
             UiEvent::AnimojiFailed(note) => {
+                tracing::warn!(
+                    target: "ui",
+                    error = %crate::logging::redact(&note),
+                    "animoji catalog failed"
+                );
                 self.animoji = Some(Vec::new());
                 self.animoji_loading = false;
                 self.animoji_note = Some(note);
@@ -844,6 +877,11 @@ impl AppView {
                 }
             }
             UiEvent::SessionsFailed(error) => {
+                tracing::warn!(
+                    target: "net",
+                    error = %crate::logging::redact(&error),
+                    "sessions failed"
+                );
                 if let Some(panel) = &mut self.account {
                     panel.error = Some(error);
                     panel.busy = false;
@@ -1003,6 +1041,13 @@ impl AppView {
                 cid,
                 error,
             } => {
+                tracing::warn!(
+                    target: "net",
+                    chat = chat_id,
+                    cid,
+                    error = %crate::logging::redact(&error),
+                    "send failed"
+                );
                 if let Some(h) = self.histories.get_mut(&chat_id)
                     && let Some(ix) = h.messages.iter().position(|m| m.cid == Some(cid))
                 {
@@ -1521,6 +1566,13 @@ impl AppView {
 
     fn send_file(&mut self, chat_id: i64, path: std::path::PathBuf, cx: &mut Context<Self>) {
         let cid = jiff::Timestamp::now().as_millisecond();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("?")
+            .to_ascii_lowercase();
+        tracing::info!(target: "ui", chat = chat_id, bytes = size, ext = %ext, "send file");
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1599,9 +1651,17 @@ impl AppView {
                     status: None,
                 }
             }
-            (UiEvent::Error(e), _) => Screen::Error(e),
+            (UiEvent::Error(e), _) => {
+                tracing::error!(
+                    target: "ui",
+                    error = %crate::logging::redact(&e),
+                    "fatal ui error"
+                );
+                Screen::Error(e)
+            }
             (_, old) => old,
         };
+        tracing::debug!(target: "ui", screen = self.screen.kind(), "screen changed");
     }
 
     fn send(&mut self, command: UiCommand, cx: &mut Context<Self>) {
@@ -1617,6 +1677,7 @@ impl AppView {
     }
 
     fn open_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        tracing::debug!(target: "ui", chat = chat_id, "open chat");
         let Screen::Main {
             chats, selected, ..
         } = &mut self.screen
@@ -1729,6 +1790,12 @@ impl AppView {
 
     /// Change and save the interface settings.
     fn set_ui(&mut self, ui: UiSettings, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::info!(
+            target: "ui",
+            theme = ?ui.theme,
+            font_size = ui.font_size,
+            "settings changed"
+        );
         self.ui = ui;
         apply_ui(&self.ui, window, cx);
         self.history_list.remeasure();
@@ -1736,6 +1803,7 @@ impl AppView {
         if let Err(e) = self.ui.save()
             && let Screen::Main { status, .. } = &mut self.screen
         {
+            tracing::warn!(target: "ui", error = %e, "cannot save ui settings");
             *status = Some(format!("Настройки не сохранились: {e}"));
         }
         cx.notify();
@@ -1962,6 +2030,13 @@ impl AppView {
         if text.is_empty() {
             return;
         }
+        tracing::info!(
+            target: "ui",
+            chat = chat_id,
+            chars = text.chars().count(),
+            editing = matches!(self.compose, Some(Compose::Edit { .. })),
+            "send message"
+        );
         let elements = max_core::assets::animoji_elements(&text, &self.animoji_picks);
         if let Some(Compose::Edit {
             message_id,
@@ -2068,6 +2143,7 @@ impl AppView {
 
     /// Delete a message after the choice under it.
     fn delete_message(&mut self, chat_id: i64, id: i64, for_me: bool, cx: &mut Context<Self>) {
+        tracing::info!(target: "ui", chat = chat_id, message = id, for_me, "delete message");
         if self
             .commands
             .send(UiCommand::Delete {
@@ -5157,6 +5233,35 @@ impl AppView {
                 cx,
             ));
         }
+        if let Some(logs) = crate::logging::dir() {
+            local.push(Self::info_row(
+                "Журнал диагностики",
+                logs.display().to_string(),
+                cx,
+            ));
+            let open = logs;
+            local.push(
+                h_flex()
+                    .child(
+                        Button::new("open-logs")
+                            .outline()
+                            .small()
+                            .label("Открыть журнал")
+                            .on_click(move |_, _, cx| cx.open_with_system(&open)),
+                    )
+                    .into_any_element(),
+            );
+            local.push(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Журнал хранит сеть, экраны, медленные кадры и ошибки. \
+                         Текст сообщений, имена, номера и токены в него не пишутся.",
+                    )
+                    .into_any_element(),
+            );
+        }
         Self::page(
             "data",
             SettingsPage::Data.title(),
@@ -5383,6 +5488,11 @@ fn day_label_in(ms: i64, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> Strin
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame = crate::logging::FrameTimer::new(
+            self.screen.kind(),
+            self.history_list.item_count(),
+            self.chats_list.item_count(),
+        );
         self.history_origin = list_scroll_px(&self.history_list);
         self.chats_origin.set(list_scroll_px(&self.chats_list));
         self.history_glide_base = self.history_glide;

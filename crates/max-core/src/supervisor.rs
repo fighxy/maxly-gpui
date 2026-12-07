@@ -1,17 +1,19 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use bytes::Bytes;
 use max_identity::Environment;
 use max_proto::Opcode;
+use max_proto::redact::redact_urls;
 use max_proto::schema::packets::sessions_close;
 use max_store::{Profile, TokenStore};
 use max_transport::{Incoming, Response, Transport, connect, tls_config_for};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::account::NoParams;
 use crate::{CoreConfig, CoreError, LoginResponse, Result, Session, SyncState};
@@ -203,6 +205,7 @@ async fn run(
         if handle.stop.is_cancelled() {
             return;
         }
+        warn!(reason = %redact_urls(&reason), "disconnected");
         let _ = events.send(CoreEvent::Disconnected(reason));
         let delay = backoff.next_delay();
         debug!(?delay, "reconnecting");
@@ -230,13 +233,25 @@ async fn one_connection(
     let Some(token) = profile.auth_token()? else {
         return Ok(Outcome::NoToken);
     };
+    let started = Instant::now();
     let stream = connector.connect().await?;
+    debug!(
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "transport connected"
+    );
     let session = Session::start(stream, config, profile, env).await?;
+    debug!(
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "session ready"
+    );
     let _ = events.send(CoreEvent::Connected);
     let login = session
         .login(&token, sync, config.transport.interactive)
         .await?;
-    info!("logged in");
+    info!(
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "logged in"
+    );
     let _ = events.send(CoreEvent::LoggedIn(Box::new(login)));
     let (transport, mut pushes) = session.into_parts();
     *handle

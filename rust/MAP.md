@@ -23,6 +23,7 @@ Read first: `DECISIONS.md`, `GLOSSARY.md`, `research/protocol-and-telemetry.md`,
 | 009 | SQLCipher database per profile; DB key and login token in the DPAPI-protected store |
 | 010 | UI stack pinned: gpui-kit =0.12.0 (gpui-pre 0.3.15); core on its own tokio runtime |
 | 011 | MAX hosts (*.oneme.ru) trust only the Russian Trusted Root CA bundled by the official client |
+| 012 | Local diagnostics logs: network, UI, performance and panics; redacted, seven daily files, never uploaded |
 
 ## Feature parity table
 
@@ -201,6 +202,7 @@ Release (ADR-006): **v1** messaging core, **v2** full chat features,
 | M3 | Single instance, `max://` deep links, local pipe | config `single_instance_id`, `internal_url_scheme`, `local_server_pipe_name` | v1 | single instance done: Windows named pipe `\\.\pipe\maxly-gpui-<user>-<fnv hash>` (first instance only; tokio refuses remote clients); Linux socket `$XDG_RUNTIME_DIR/maxly-gpui.sock`. A second start, before it connects to the server, asks the first to show its window and exits; the demo skips it; `max://` links open |
 | M4 | Drag and drop, paste files | Q `HistoryDropArea` | v1 | open |
 | M5 | Window state, title bar | S `window_state` | v1 | open |
+| M6 | Local diagnostics: rolling log, panic hook, slow frames, startup timing | S `diagnostics`; ADR-012 | v1 | done 2026-12-07: `tracing` to seven daily files under `logs`; `net`, `ui`, `perf`, `panic`; `MAXLY_LOG` / `--log-level`; Settings → Data opens the folder; no message text, names, phones, tokens or URL paths; `--trace` stays the separate protocol trace |
 
 ### N. Organizations and safety
 

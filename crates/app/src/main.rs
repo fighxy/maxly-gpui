@@ -11,6 +11,7 @@ mod app_view;
 mod backend;
 mod desktop;
 mod instance;
+mod logging;
 mod qr;
 mod rich;
 mod settings;
@@ -26,12 +27,35 @@ use crate::app_view::AppView;
 use crate::backend::Backend;
 
 fn main() {
-    let walk = std::env::args().any(|a| a == "--demo-walk");
-    let demo = walk || std::env::args().any(|a| a == "--demo");
-    if !demo && std::env::args().any(|a| a == "--trace") {
+    let args: Vec<String> = std::env::args().collect();
+    let log_level = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--log-level="))
+        .map(str::to_string);
+    let _logs = logging::init(log_level.as_deref());
+    if let Err(e) = &_logs {
+        eprintln!("cannot start the diagnostics log: {e}");
+    }
+    let started = std::time::Instant::now();
+    let walk = args.iter().any(|a| a == "--demo-walk");
+    let demo = walk || args.iter().any(|a| a == "--demo");
+    tracing::info!(
+        target: "app",
+        version = env!("CARGO_PKG_VERSION"),
+        demo,
+        walk,
+        "starting"
+    );
+    if !demo && args.iter().any(|a| a == "--trace") {
         match trace::enable() {
-            Ok(path) => eprintln!("protocol trace: {}", path.display()),
-            Err(e) => eprintln!("cannot start the protocol trace: {e}"),
+            Ok(path) => {
+                eprintln!("protocol trace: {}", path.display());
+                tracing::info!(target: "trace", path = %path.display(), "protocol trace started");
+            }
+            Err(e) => {
+                eprintln!("cannot start the protocol trace: {e}");
+                tracing::warn!(target: "trace", error = %e, "cannot start the protocol trace");
+            }
         }
     }
     // One client per user: a second start raises the running one and leaves before it connects.
@@ -42,17 +66,27 @@ fn main() {
         instance::claim()
     };
     let instance = match instance {
-        instance::Claim::Running => return,
+        instance::Claim::Running => {
+            tracing::info!(target: "app", "another instance is running");
+            return;
+        }
         instance::Claim::First(i) => Some(i),
         instance::Claim::Alone => None,
     };
+    let backend_started = std::time::Instant::now();
     let backend = match Backend::start(demo, walk) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("cannot start the client runtime: {e}");
+            tracing::error!(target: "app", error = %e, "cannot start the client runtime");
             std::process::exit(1);
         }
     };
+    tracing::info!(
+        target: "perf",
+        elapsed_ms = backend_started.elapsed().as_secs_f64() * 1000.0,
+        "backend started"
+    );
     let Backend {
         _runtime: runtime,
         events,
@@ -92,11 +126,24 @@ fn main() {
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| AppView::new(events, commands, instance, title, window, cx))
             });
-            if let Err(e) = opened {
-                eprintln!("cannot open the main window: {e}");
-                cx.quit();
+            match opened {
+                Ok(_) => tracing::info!(
+                    target: "perf",
+                    elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    "window opened"
+                ),
+                Err(e) => {
+                    eprintln!("cannot open the main window: {e}");
+                    tracing::error!(target: "ui", error = %e, "cannot open the main window");
+                    cx.quit();
+                }
             }
         });
+    tracing::info!(
+        target: "app",
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "exit"
+    );
     drop(runtime);
 }
 

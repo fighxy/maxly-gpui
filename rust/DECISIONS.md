@@ -153,3 +153,22 @@ under the Russian root alone: media hosts use certificates from other CAs. MAX h
 a chain to the Russian root or to a Mozilla root (`webpki-roots`), which the official client
 evidently allows too (it shows the same photos). Hosts outside `*.oneme.ru` still get the
 Mozilla roots only, so the Russian root is never trusted for them.
+
+## ADR-012: Local diagnostics logs
+Status: accepted (2026-12-07)
+Context: ADR-005 forbids telemetry, but support still needs to diagnose a failed connection,
+a slow frame, a broken screen or a panic. The official client writes local logs and crash
+reports; this client needs the same evidence without sending anything anywhere.
+Decision: the app writes one rolling text log under the local data folder (`logs`), seven daily
+files, through `tracing`. The log has four targets: `net` (connections, requests, uploads and
+downloads), `ui` (screen changes, commands and actions), `perf` (startup and slow frames) and
+`panic` (payload, location and backtrace). The default level is `info`, with `debug` for the
+client and protocol crates; `MAXLY_LOG` or `--log-level` changes it. Message text, names, phone
+numbers, tokens, URL paths and query strings are never written; error strings pass through
+`redact_urls`. The protocol trace (`--trace`) stays a separate opt-in file with the stricter
+`max_proto::redact` payload formatter. Logs are local only; Settings → Data shows the folder and
+opens it. The panic hook chains to the previous hook so the platform still gets the panic.
+Consequences: logs contain chat and message ids, opcodes, byte counts, timings and stack traces,
+so they are personal metadata and must be handled like the profile. They are not encrypted;
+redaction is the boundary. The last seven files are kept; support asks the user to attach the
+newest file, never uploads it automatically.

@@ -66,7 +66,6 @@ pub fn redact_urls(text: &str) -> String {
         if url_end > host_end {
             out.push_str("/...");
         }
-        out.push_str(&after[url_end..]);
         rest = &after[url_end..];
     }
     out.push_str(rest);

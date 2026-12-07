@@ -1032,6 +1032,22 @@ impl AppView {
             UiEvent::Contacts(rows) => {
                 self.contacts = rows;
             }
+            UiEvent::ContactRenamed { contact_id, name } => {
+                let chat_id = self
+                    .contacts
+                    .iter()
+                    .find(|c| c.id == contact_id)
+                    .and_then(|c| c.chat_id);
+                if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == contact_id) {
+                    contact.name = name.clone();
+                }
+                if let Some(chat_id) = chat_id
+                    && let Screen::Main { chats, .. } = &mut self.screen
+                    && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
+                {
+                    row.title = name;
+                }
+            }
             UiEvent::ChatTitles(titles) => {
                 if let Screen::Main { chats, .. } = &mut self.screen {
                     for t in titles {
@@ -5376,6 +5392,9 @@ impl AppView {
             return Self::placeholder("Выберите контакт", None, cx);
         };
         let chat_id = c.chat_id;
+        let contact_id = c.id;
+        let name = c.name.clone();
+        let rename = name.clone();
         v_flex()
             .flex_1()
             .h_full()
@@ -5383,19 +5402,92 @@ impl AppView {
             .items_center()
             .justify_center()
             .child(self.avatar(&c.name, c.avatar.as_ref(), 96., cx))
-            .child(div().text_xl().font_semibold().child(c.name.clone()))
-            .child(match chat_id {
-                Some(chat_id) => Button::new("contact-write")
-                    .primary()
-                    .label("Написать")
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_chat(chat_id, cx)))
-                    .into_any_element(),
-                None => div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Переписки с этим контактом в списке чатов нет")
-                    .into_any_element(),
-            })
+            .child(div().text_xl().font_semibold().child(name))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(match chat_id {
+                        Some(chat_id) => Button::new("contact-write")
+                            .primary()
+                            .label("Написать")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_chat(chat_id, cx)),
+                            )
+                            .into_any_element(),
+                        None => div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Переписки с этим контактом в списке чатов нет")
+                            .into_any_element(),
+                    })
+                    .child(
+                        Button::new("contact-rename")
+                            .outline()
+                            .label("Переименовать")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.ask_rename_contact(contact_id, rename.clone(), window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    /// Rename a contact on the server; the dialog is prefilled with the current name.
+    fn ask_rename_contact(
+        &mut self,
+        contact_id: i64,
+        current: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
+        input.update(cx, |input, cx| input.set_value(current, window, cx));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let view = view.clone();
+            let input = input.clone();
+            let save = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let name = input.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                let _ = view.update(cx, |this, cx| this.rename_contact(contact_id, name, cx));
+                window.close_dialog(cx);
+            };
+            dialog
+                .w(px(440.))
+                .title("Переименовать контакт")
+                .child(Input::new(&input))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("contact-rename-cancel")
+                                .ghost()
+                                .label("Отмена")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("contact-rename-save")
+                                .primary()
+                                .label("Сохранить")
+                                .on_click(save),
+                        ),
+                )
+        });
+    }
+
+    fn rename_contact(&mut self, contact_id: i64, name: String, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::RenameContact { contact_id, name })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Переименовывается…".into());
+            cx.notify();
+        }
     }
 
     fn render_notifications(&self, cx: &mut Context<Self>) -> Div {

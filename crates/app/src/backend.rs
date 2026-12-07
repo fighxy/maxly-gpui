@@ -133,6 +133,8 @@ pub enum UiEvent {
     AnimojiFailed(String),
     /// The people we know, for the contacts section.
     Contacts(Vec<ContactRow>),
+    /// A contact was renamed on the server.
+    ContactRenamed { contact_id: i64, name: String },
     /// Something failed; shown with a way to start over.
     Error(String),
 }
@@ -178,6 +180,7 @@ impl UiEvent {
             UiEvent::AnimojiCatalog(_) => "animoji_catalog",
             UiEvent::AnimojiFailed(_) => "animoji_failed",
             UiEvent::Contacts(_) => "contacts",
+            UiEvent::ContactRenamed { .. } => "contact_renamed",
             UiEvent::Error(_) => "error",
         }
     }
@@ -249,6 +252,8 @@ pub enum UiCommand {
     MarkRead { chat_id: i64, message_id: i64 },
     /// Load the account's active sessions.
     LoadSessions,
+    /// Rename a contact for this account.
+    RenameContact { contact_id: i64, name: String },
     /// End every session but this one.
     CloseOtherSessions,
     /// End this session and forget the token.
@@ -307,6 +312,7 @@ impl UiCommand {
             UiCommand::LoadOlder { .. } => "load_older",
             UiCommand::MarkRead { .. } => "mark_read",
             UiCommand::LoadSessions => "load_sessions",
+            UiCommand::RenameContact { .. } => "rename_contact",
             UiCommand::CloseOtherSessions => "close_other_sessions",
             UiCommand::Logout => "logout",
             UiCommand::Typing { .. } => "typing",
@@ -768,6 +774,7 @@ async fn demo_flow(
             UiCommand::OpenChat(_) | UiCommand::SendText { .. } => {}
             UiCommand::EditText { .. } | UiCommand::Delete { .. } => {}
             UiCommand::Forward { .. } => {}
+            UiCommand::RenameContact { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
             UiCommand::Typing { .. } => {}
@@ -902,6 +909,7 @@ async fn demo_flow(
                 });
             }
             UiCommand::Forward { .. } => {}
+            UiCommand::RenameContact { .. } => {}
             UiCommand::EditText {
                 chat_id,
                 message_id,
@@ -2005,6 +2013,32 @@ async fn run_logged_in(
                             }
                         });
                     }
+                    UiCommand::RenameContact { contact_id, name } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::contacts::rename(&t, contact_id, &name).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(Some(contact)) => {
+                                    let display = contact_name(&contact);
+                                    names
+                                        .write()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .rename(contact_id, display.clone());
+                                    UiEvent::ContactRenamed {
+                                        contact_id,
+                                        name: display,
+                                    }
+                                }
+                                Ok(None) => UiEvent::Notice("Сервер не вернул контакт после переименования.".into()),
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось переименовать контакт: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
                     UiCommand::LoadSessions => {
                         tokio::spawn(async move {
                             let result = match handle.transport() {
@@ -2207,6 +2241,11 @@ impl Names {
                 self.avatars.insert(c.id, url);
             }
         }
+    }
+
+    /// Replace the display name of a contact after a rename.
+    pub fn rename(&mut self, contact_id: i64, name: String) {
+        self.contacts.insert(contact_id, name);
     }
 
     /// Everyone we know a name for except ourselves, by name; `peers` (chat id, peer id) gives

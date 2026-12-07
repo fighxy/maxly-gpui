@@ -5,7 +5,7 @@
 //! does); the desktop layout also has `contactType` and `chatId`, whose values are not decoded.
 
 use max_proto::Opcode;
-use max_proto::schema::packets::contact::contact_info;
+use max_proto::schema::packets::contact::{contact_info, contact_update};
 use max_transport::Transport;
 use serde::Serialize;
 
@@ -26,4 +26,23 @@ pub async fn contact_info(transport: &Transport, ids: &[i64]) -> Result<Vec<Cont
         .call(Opcode::ContactInfo, &Params { contact_ids: ids })
         .await?;
     Ok(r.contacts)
+}
+
+/// Rename a contact for this account (`CONTACT_UPDATE`, action `UPDATE`).
+///
+/// The first word becomes `firstName`, the rest `lastName`; the server's contact is returned
+/// when the answer carries one.
+pub async fn rename(transport: &Transport, contact_id: i64, name: &str) -> Result<Option<Contact>> {
+    let name = name.trim();
+    let mut parts = name.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or(name);
+    let last = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let params = contact_update::Parameters {
+        contact_id,
+        action: "UPDATE".to_string(),
+        first_name: Some(first.to_string()),
+        last_name: last.map(str::to_string),
+    };
+    let r: contact_update::Response = transport.call(Opcode::ContactUpdate, &params).await?;
+    Ok(r.contact)
 }

@@ -507,8 +507,6 @@ pub struct ContactRow {
 /// A person in a group or channel member list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemberRow {
-    /// User id.
-    pub id: i64,
     /// Display name.
     pub name: String,
     /// Profile photo address.
@@ -2075,7 +2073,6 @@ async fn run_logged_in(
                                         .filter_map(|m| {
                                             let contact = m.contact.as_ref()?;
                                             Some(MemberRow {
-                                                id: contact.id,
                                                 name: contact_name(contact),
                                                 avatar: contact_avatar(contact),
                                             })

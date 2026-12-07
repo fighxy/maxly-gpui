@@ -12,12 +12,15 @@
 use std::collections::BTreeMap;
 
 use max_proto::Opcode;
+use max_proto::schema::Any;
 use max_proto::schema::packets::chat::{
     chat_delete, chat_leave, chat_members, chat_members_update, chat_update,
 };
 use max_proto::schema::packets::config;
-use max_proto::schema::types::{Chat, ChatMember, ChatSettings, Configuration};
+use max_proto::schema::packets::messaging::send;
+use max_proto::schema::types::{Chat, ChatMember, ChatSettings, Configuration, OutgoingMessage};
 use max_transport::Transport;
+use rmpv::Value;
 
 use crate::Result;
 use crate::messages::now_ms;
@@ -122,6 +125,39 @@ pub async fn leave(transport: &Transport, chat_id: i64) -> Result<()> {
     let params = chat_leave::Parameters { chat_id };
     let _: chat_leave::Response = transport.call(Opcode::ChatLeave, &params).await?;
     Ok(())
+}
+
+/// Create a group (`MSG_SEND` with a `CONTROL` `new` attachment, as MAX and PyMax do).
+///
+/// Returns the new chat from the reply, if the server sent one. `user_ids` may be empty; members
+/// can be added later with [`add_members`].
+pub async fn create_group(
+    transport: &Transport,
+    title: &str,
+    user_ids: &[i64],
+    cid: i64,
+) -> Result<Option<Chat>> {
+    let attach = Value::Map(vec![
+        ("_type".into(), "CONTROL".into()),
+        ("event".into(), "new".into()),
+        ("chatType".into(), "CHAT".into()),
+        ("title".into(), title.trim().into()),
+        (
+            "userIds".into(),
+            Value::Array(user_ids.iter().map(|id| Value::from(*id)).collect()),
+        ),
+    ]);
+    let params = send::Parameters {
+        notify: Some(true),
+        message: OutgoingMessage {
+            cid: Some(cid),
+            attaches: Some(vec![Any(attach)]),
+            ..OutgoingMessage::default()
+        },
+        ..send::Parameters::default()
+    };
+    let r: send::Response = transport.call(Opcode::MessagingSend, &params).await?;
+    Ok(r.chat)
 }
 
 /// Rename a group or channel (`CHAT_UPDATE`). The protocol keeps the title in `theme`.

@@ -145,6 +145,8 @@ pub enum UiEvent {
     BlockedContacts(Vec<i64>),
     /// A contact was blocked or unblocked on the server.
     ContactBlocked { contact_id: i64, blocked: bool },
+    /// A group was created; the row is ready for the chat list.
+    ChatCreated(ChatRow),
     /// A page of a group/channel member list.
     Members {
         chat_id: i64,
@@ -201,6 +203,7 @@ impl UiEvent {
             UiEvent::ContactAdded { .. } => "contact_added",
             UiEvent::BlockedContacts(_) => "blocked_contacts",
             UiEvent::ContactBlocked { .. } => "contact_blocked",
+            UiEvent::ChatCreated(_) => "chat_created",
             UiEvent::Members { .. } => "members",
             UiEvent::Folders(_) => "folders",
             UiEvent::Error(_) => "error",
@@ -282,6 +285,8 @@ pub enum UiCommand {
     SetContactBlocked { contact_id: i64, blocked: bool },
     /// Rename a group or channel.
     RenameChat { chat_id: i64, title: String },
+    /// Create a group with a title and no members yet.
+    CreateGroup { title: String },
     /// Add a user to a group or channel.
     AddMember { chat_id: i64, user_id: i64 },
     /// Remove a user from a group or channel.
@@ -350,6 +355,7 @@ impl UiCommand {
             UiCommand::CreateContact { .. } => "create_contact",
             UiCommand::SetContactBlocked { .. } => "set_contact_blocked",
             UiCommand::RenameChat { .. } => "rename_chat",
+            UiCommand::CreateGroup { .. } => "create_group",
             UiCommand::AddMember { .. } => "add_member",
             UiCommand::RemoveMember { .. } => "remove_member",
             UiCommand::LoadMembers { .. } => "load_members",
@@ -846,6 +852,7 @@ async fn demo_flow(
             UiCommand::CreateContact { .. } => {}
             UiCommand::SetContactBlocked { .. } => {}
             UiCommand::RenameChat { .. } => {}
+            UiCommand::CreateGroup { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
@@ -988,6 +995,7 @@ async fn demo_flow(
             UiCommand::CreateContact { .. } => {}
             UiCommand::SetContactBlocked { .. } => {}
             UiCommand::RenameChat { .. } => {}
+            UiCommand::CreateGroup { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::RemoveMember { .. } => {}
             UiCommand::LoadMembers { .. } => {}
@@ -2198,6 +2206,41 @@ async fn run_logged_in(
                                 }]),
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось переименовать чат: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::CreateGroup { title } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::chats::create_group(
+                                        &t,
+                                        &title,
+                                        &[],
+                                        max_core::messages::now_ms(),
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(Some(chat)) => {
+                                    let mut row = names
+                                        .read()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .chat_row(&chat);
+                                    if row.time == 0 {
+                                        row.time = max_core::messages::now_ms();
+                                    }
+                                    UiEvent::ChatCreated(row)
+                                }
+                                Ok(None) => UiEvent::Notice(
+                                    "Сервер не вернул созданный чат.".into(),
+                                ),
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось создать группу: {}",
                                     message(&e)
                                 )),
                             });

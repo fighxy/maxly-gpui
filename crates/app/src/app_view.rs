@@ -1097,6 +1097,12 @@ impl AppView {
                     contact.blocked = blocked;
                 }
             }
+            UiEvent::ChatCreated(row) => {
+                if let Screen::Main { chats, .. } = &mut self.screen {
+                    upsert_chat(chats, row.clone());
+                }
+                self.open_chat(row.id, cx);
+            }
             UiEvent::Members { chat_id, members } => {
                 self.members = members;
                 self.members_chat = Some(chat_id);
@@ -5216,6 +5222,16 @@ impl AppView {
                                             this.toggle_search(window, cx)
                                         })),
                                 )
+                                .child(
+                                    Button::new("new-group")
+                                        .ghost()
+                                        .small()
+                                        .label("+")
+                                        .tooltip("Создать группу")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.ask_new_group(window, cx)
+                                        })),
+                                )
                             })
                             .when(self.section == Section::Contacts, |this| {
                                 this.child(
@@ -5849,6 +5865,56 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Переименовывается…".into());
+            cx.notify();
+        }
+    }
+
+    /// Create a group with a title; members are added from its profile afterwards.
+    fn ask_new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Название группы"));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let input = input.clone();
+            let save_input = input.clone();
+            let save = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let title = save_input.read(cx).value().trim().to_string();
+                if title.is_empty() {
+                    return;
+                }
+                let _ = view.update(cx, |this, cx| this.create_group(title, cx));
+                window.close_dialog(cx);
+            };
+            dialog
+                .w(px(440.))
+                .title("Новая группа")
+                .child(Input::new(&input))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("new-group-cancel")
+                                .ghost()
+                                .label("Отмена")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("new-group-save")
+                                .primary()
+                                .label("Создать")
+                                .on_click(save),
+                        ),
+                )
+        });
+    }
+
+    fn create_group(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.commands.send(UiCommand::CreateGroup { title }).is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Создаётся…".into());
             cx.notify();
         }
     }

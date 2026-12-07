@@ -122,7 +122,7 @@ Release (ADR-006): **v1** messaging core, **v2** full chat features,
 
 | # | Feature | Evidence | Release | State |
 |---|---|---|---|---|
-| F1 | Create group/channel | Q `NewChatDialog`, `SidebarChannelCreatePrivacyPanel` | v2 | open |
+| F1 | Create group/channel | Q `NewChatDialog`, `SidebarChannelCreatePrivacyPanel` | v2 | create a group with a title («+» in Chats, `MSG_SEND` with a `CONTROL` `new` attachment); members are added from the profile; channels, photo and privacy open |
 | F2 | Members: list, add, remove, update | O 59, 77; Q `ChatParticipantsPage`, `AddParticipantsPage` | v2 | first 50 members loaded; add from known contacts and remove from the profile panel (`CHAT_MEMBERS_UPDATE` `add`/`remove`, list reloads after); search, paging, admin actions and join requests open |
 | F3 | Admins and permissions | Q `AdminPermissionsPage`, `ChatPermissionsPage`, `ChannelPermissionsPage` | v2 | open |
 | F4 | Invite links: list, create, delete; join by link | O 221-223, 56, 57; Q `SidebarInviteByLinkPage` | v2 | open |

@@ -135,6 +135,12 @@ pub enum UiEvent {
     Contacts(Vec<ContactRow>),
     /// A contact was renamed on the server.
     ContactRenamed { contact_id: i64, name: String },
+    /// A contact was added by phone.
+    ContactAdded {
+        contact_id: i64,
+        name: String,
+        avatar: Option<String>,
+    },
     /// A page of a group/channel member list.
     Members {
         chat_id: i64,
@@ -188,6 +194,7 @@ impl UiEvent {
             UiEvent::AnimojiFailed(_) => "animoji_failed",
             UiEvent::Contacts(_) => "contacts",
             UiEvent::ContactRenamed { .. } => "contact_renamed",
+            UiEvent::ContactAdded { .. } => "contact_added",
             UiEvent::Members { .. } => "members",
             UiEvent::Folders(_) => "folders",
             UiEvent::Error(_) => "error",
@@ -263,6 +270,8 @@ pub enum UiCommand {
     LoadSessions,
     /// Rename a contact for this account.
     RenameContact { contact_id: i64, name: String },
+    /// Add a contact by phone.
+    CreateContact { phone: String, name: String },
     /// Load a page of the chat's members.
     LoadMembers { chat_id: i64 },
     /// End every session but this one.
@@ -324,6 +333,7 @@ impl UiCommand {
             UiCommand::MarkRead { .. } => "mark_read",
             UiCommand::LoadSessions => "load_sessions",
             UiCommand::RenameContact { .. } => "rename_contact",
+            UiCommand::CreateContact { .. } => "create_contact",
             UiCommand::LoadMembers { .. } => "load_members",
             UiCommand::CloseOtherSessions => "close_other_sessions",
             UiCommand::Logout => "logout",
@@ -796,6 +806,7 @@ async fn demo_flow(
             UiCommand::EditText { .. } | UiCommand::Delete { .. } => {}
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
+            UiCommand::CreateContact { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
@@ -932,6 +943,7 @@ async fn demo_flow(
             }
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
+            UiCommand::CreateContact { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::EditText {
                 chat_id,
@@ -2042,6 +2054,34 @@ async fn run_logged_in(
                                     let _ = ui.send(UiEvent::Notice(format!("Не удалось удалить: {}", message(&e))));
                                 }
                             }
+                        });
+                    }
+                    UiCommand::CreateContact { phone, name } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::contacts::create(&t, &phone, &name).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(Some(contact)) => {
+                                    names
+                                        .write()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .add(std::slice::from_ref(&contact));
+                                    UiEvent::ContactAdded {
+                                        contact_id: contact.id,
+                                        name: contact_name(&contact),
+                                        avatar: contact_avatar(&contact),
+                                    }
+                                }
+                                Ok(None) => UiEvent::Notice(
+                                    "Сервер не вернул контакт после добавления.".into(),
+                                ),
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось добавить контакт: {}",
+                                    message(&e)
+                                )),
+                            });
                         });
                     }
                     UiCommand::RenameContact { contact_id, name } => {

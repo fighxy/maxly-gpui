@@ -1049,6 +1049,24 @@ impl AppView {
             UiEvent::Contacts(rows) => {
                 self.contacts = rows;
             }
+            UiEvent::ContactAdded {
+                contact_id,
+                name,
+                avatar,
+            } => {
+                if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == contact_id) {
+                    contact.name = name;
+                    contact.avatar = avatar;
+                } else {
+                    self.contacts.push(ContactRow {
+                        id: contact_id,
+                        name,
+                        chat_id: None,
+                        avatar,
+                    });
+                    self.contacts.sort_by_key(|c| c.name.to_lowercase());
+                }
+            }
             UiEvent::ContactRenamed { contact_id, name } => {
                 let chat_id = self
                     .contacts
@@ -5099,6 +5117,18 @@ impl AppView {
                                         })),
                                 )
                             })
+                            .when(self.section == Section::Contacts, |this| {
+                                this.child(
+                                    Button::new("contact-add")
+                                        .ghost()
+                                        .small()
+                                        .label("+")
+                                        .tooltip("Добавить контакт")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.ask_add_contact(window, cx)
+                                        })),
+                                )
+                            })
                             .when(
                                 self.section == Section::Chats && !self.archived.is_empty(),
                                 |this| {
@@ -5646,6 +5676,69 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Переименовывается…".into());
+            cx.notify();
+        }
+    }
+
+    /// Add a contact by phone; the name is optional.
+    fn ask_add_contact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let phone = cx.new(|cx| InputState::new(window, cx).placeholder("+7 900 000-00-00"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Имя (необязательно)"));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let phone = phone.clone();
+            let name = name.clone();
+            let phone_for_save = phone.clone();
+            let name_for_save = name.clone();
+            let save = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let Some(phone) = normalize_phone(&phone_for_save.read(cx).value()) else {
+                    return;
+                };
+                let name = name_for_save.read(cx).value().trim().to_string();
+                let _ = view.update(cx, |this, cx| this.create_contact(phone, name, cx));
+                window.close_dialog(cx);
+            };
+            dialog
+                .w(px(440.))
+                .title("Добавить контакт")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_xs().child("Телефон"))
+                        .child(Input::new(&phone))
+                        .child(div().text_xs().child("Имя"))
+                        .child(Input::new(&name)),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("contact-add-cancel")
+                                .ghost()
+                                .label("Отмена")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("contact-add-save")
+                                .primary()
+                                .label("Добавить")
+                                .on_click(save),
+                        ),
+                )
+        });
+    }
+
+    fn create_contact(&mut self, phone: String, name: String, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::CreateContact { phone, name })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Добавляется…".into());
             cx.notify();
         }
     }

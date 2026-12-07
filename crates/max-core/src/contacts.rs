@@ -5,7 +5,7 @@
 //! does); the desktop layout also has `contactType` and `chatId`, whose values are not decoded.
 
 use max_proto::Opcode;
-use max_proto::schema::packets::contact::{contact_info, contact_update};
+use max_proto::schema::packets::contact::{contact_create, contact_info, contact_update};
 use max_transport::Transport;
 use serde::Serialize;
 
@@ -44,5 +44,22 @@ pub async fn rename(transport: &Transport, contact_id: i64, name: &str) -> Resul
         last_name: last.map(|s| s.to_string()),
     };
     let r: contact_update::Response = transport.call(Opcode::ContactUpdate, &params).await?;
+    Ok(r.contact)
+}
+
+/// Add a contact by phone (`CONTACT_CREATE` / `CONTACT_ADD_BY_PHONE`, opcode 41).
+///
+/// The server returns the contact it created or found.
+pub async fn create(transport: &Transport, phone: &str, name: &str) -> Result<Option<Contact>> {
+    let name = name.trim();
+    let mut parts = name.splitn(2, char::is_whitespace);
+    let first = parts.next().filter(|s| !s.is_empty());
+    let last = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let params = contact_create::Parameters {
+        phone: phone.trim().to_string(),
+        first_name: first.map(|s| s.to_string()),
+        last_name: last.map(|s| s.to_string()),
+    };
+    let r: contact_create::Response = transport.call(Opcode::ContactCreate, &params).await?;
     Ok(r.contact)
 }

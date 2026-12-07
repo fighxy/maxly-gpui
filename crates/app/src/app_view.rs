@@ -5377,6 +5377,7 @@ impl AppView {
                 };
                 grid = grid.child(
                     div()
+                        .id(("sticker", id as u64))
                         .size(px(56.))
                         .flex()
                         .items_center()

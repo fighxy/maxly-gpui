@@ -41,7 +41,7 @@ pub async fn rename(transport: &Transport, contact_id: i64, name: &str) -> Resul
         contact_id,
         action: "UPDATE".to_string(),
         first_name: Some(first.to_string()),
-        last_name: last.map(str::to_string),
+        last_name: last.map(|s| s.to_string()),
     };
     let r: contact_update::Response = transport.call(Opcode::ContactUpdate, &params).await?;
     Ok(r.contact)

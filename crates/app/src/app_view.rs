@@ -5442,11 +5442,12 @@ impl AppView {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
         input.update(cx, |input, cx| input.set_value(current, window, cx));
         let view = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, _, _| {
             let view = view.clone();
             let input = input.clone();
+            let save_input = input.clone();
             let save = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let name = input.read(cx).value().trim().to_string();
+                let name = save_input.read(cx).value().trim().to_string();
                 if name.is_empty() {
                     return;
                 }

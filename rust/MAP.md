@@ -142,9 +142,9 @@ Release (ADR-006): **v1** messaging core, **v2** full chat features,
 | # | Feature | Evidence | Release | State |
 |---|---|---|---|---|
 | G1 | Contact list, info, presence | O 32, 35, 36; Q `ContactListView` | v1 | contacts section on the navigation rail: everyone the client knows a name for, card with "Написать" when a dialog is in the chat list; full contact list sync and presence open |
-| G2 | Add (create), update, rename | O 34, 41; Q `CreateContactDialog`; K `contact-add-bottom-sheet` | v1 | rename done: «Переименовать» on the contact card, `CONTACT_UPDATE` action `UPDATE`; add by phone done: «+» in Contacts, `CONTACT_CREATE` 41; block/unblock and other updates open |
+| G2 | Add (create), update, rename | O 34, 41; Q `CreateContactDialog`; K `contact-add-bottom-sheet` | v1 | rename done: «Переименовать» on the contact card, `CONTACT_UPDATE` action `UPDATE`; add by phone done: «+» in Contacts, `CONTACT_CREATE` 41; block/unblock done: button on the card, `CONTACT_UPDATE` `BLOCK`/`UNBLOCK`, blocked list from `CONTACT_LIST`; other updates open |
 | G3 | Contact photos | O 39, 43 | v2 | open |
-| G4 | Block / unblock, blocked list | Q `SettingsPrivacyBlockedContactsList`, `BlockedPlaceholder` | v1 | open |
+| G4 | Block / unblock, blocked list | Q `SettingsPrivacyBlockedContactsList`, `BlockedPlaceholder` | v1 | block/unblock done on the contact card (`CONTACT_UPDATE` `BLOCK`/`UNBLOCK`); blocked ids are fetched with `CONTACT_LIST` and shown on the card; a separate blocked-contacts screen is open |
 | G5 | Unknown-contact warnings | K `enable-unknown-contact-bottom-sheet`; Q `NonContactPlaceholder` | v2 | open |
 
 ### H. Profile and settings

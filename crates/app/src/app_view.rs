@@ -1063,6 +1063,7 @@ impl AppView {
                         name,
                         chat_id: None,
                         avatar,
+                        blocked: false,
                     });
                     self.contacts.sort_by_key(|c| c.name.to_lowercase());
                 }
@@ -1081,6 +1082,19 @@ impl AppView {
                     && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
                 {
                     row.title = name;
+                }
+            }
+            UiEvent::BlockedContacts(ids) => {
+                for contact in &mut self.contacts {
+                    contact.blocked = ids.contains(&contact.id);
+                }
+            }
+            UiEvent::ContactBlocked {
+                contact_id,
+                blocked,
+            } => {
+                if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == contact_id) {
+                    contact.blocked = blocked;
                 }
             }
             UiEvent::Members { chat_id, members } => {
@@ -5584,6 +5598,7 @@ impl AppView {
         let contact_id = c.id;
         let name = c.name.clone();
         let rename = name.clone();
+        let blocked = c.blocked;
         v_flex()
             .flex_1()
             .h_full()
@@ -5615,6 +5630,18 @@ impl AppView {
                             .label("Переименовать")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.ask_rename_contact(contact_id, rename.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("contact-block")
+                            .outline()
+                            .label(if blocked {
+                                "Разблокировать"
+                            } else {
+                                "Заблокировать"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_contact_blocked(contact_id, !blocked, cx)
                             })),
                     ),
             )
@@ -5740,6 +5767,26 @@ impl AppView {
             && let Screen::Main { status, .. } = &mut self.screen
         {
             *status = Some("Добавляется…".into());
+            cx.notify();
+        }
+    }
+
+    /// Block or unblock a contact on the server.
+    fn set_contact_blocked(&mut self, contact_id: i64, blocked: bool, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::SetContactBlocked {
+                contact_id,
+                blocked,
+            })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some(if blocked {
+                "Блокируется…".into()
+            } else {
+                "Разблокируется…".into()
+            });
             cx.notify();
         }
     }

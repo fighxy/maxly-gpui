@@ -141,6 +141,10 @@ pub enum UiEvent {
         name: String,
         avatar: Option<String>,
     },
+    /// The account's blocked users, after login.
+    BlockedContacts(Vec<i64>),
+    /// A contact was blocked or unblocked on the server.
+    ContactBlocked { contact_id: i64, blocked: bool },
     /// A page of a group/channel member list.
     Members {
         chat_id: i64,
@@ -195,6 +199,8 @@ impl UiEvent {
             UiEvent::Contacts(_) => "contacts",
             UiEvent::ContactRenamed { .. } => "contact_renamed",
             UiEvent::ContactAdded { .. } => "contact_added",
+            UiEvent::BlockedContacts(_) => "blocked_contacts",
+            UiEvent::ContactBlocked { .. } => "contact_blocked",
             UiEvent::Members { .. } => "members",
             UiEvent::Folders(_) => "folders",
             UiEvent::Error(_) => "error",
@@ -272,6 +278,8 @@ pub enum UiCommand {
     RenameContact { contact_id: i64, name: String },
     /// Add a contact by phone.
     CreateContact { phone: String, name: String },
+    /// Block or unblock a user.
+    SetContactBlocked { contact_id: i64, blocked: bool },
     /// Load a page of the chat's members.
     LoadMembers { chat_id: i64 },
     /// End every session but this one.
@@ -334,6 +342,7 @@ impl UiCommand {
             UiCommand::LoadSessions => "load_sessions",
             UiCommand::RenameContact { .. } => "rename_contact",
             UiCommand::CreateContact { .. } => "create_contact",
+            UiCommand::SetContactBlocked { .. } => "set_contact_blocked",
             UiCommand::LoadMembers { .. } => "load_members",
             UiCommand::CloseOtherSessions => "close_other_sessions",
             UiCommand::Logout => "logout",
@@ -515,6 +524,8 @@ pub struct ContactRow {
     pub chat_id: Option<i64>,
     /// Profile photo address.
     pub avatar: Option<String>,
+    /// Whether the account has blocked this user.
+    pub blocked: bool,
 }
 
 /// A person in a group or channel member list.
@@ -807,6 +818,7 @@ async fn demo_flow(
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
             UiCommand::CreateContact { .. } => {}
+            UiCommand::SetContactBlocked { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
@@ -898,6 +910,7 @@ async fn demo_flow(
                 name: (*name).into(),
                 chat_id: *chat_id,
                 avatar: (i == 0).then(|| "demo://avatar/0".to_string()),
+                blocked: false,
             })
             .collect(),
     ));
@@ -944,6 +957,7 @@ async fn demo_flow(
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
             UiCommand::CreateContact { .. } => {}
+            UiCommand::SetContactBlocked { .. } => {}
             UiCommand::LoadMembers { .. } => {}
             UiCommand::EditText {
                 chat_id,
@@ -1517,6 +1531,7 @@ async fn run_logged_in(
                         let (me, chats) = rows_from_login(&login);
                         let peers = dialog_peers(&login);
                         let (folders_handle, folders_ui) = (handle.clone(), ui.clone());
+                        let (blocked_handle, blocked_ui) = (handle.clone(), ui.clone());
                         let (handle, names, ui) = (handle.clone(), names.clone(), ui.clone());
                         tokio::spawn(async move {
                             if let Ok(t) = handle.transport() {
@@ -1536,6 +1551,13 @@ async fn run_logged_in(
                                 && let Ok(folders) = max_core::folders::list(&t).await
                             {
                                 let _ = folders_ui.send(UiEvent::Folders(folders));
+                            }
+                        });
+                        tokio::spawn(async move {
+                            if let Ok(t) = blocked_handle.transport()
+                                && let Ok(ids) = max_core::contacts::blocked(&t).await
+                            {
+                                let _ = blocked_ui.send(UiEvent::BlockedContacts(ids));
                             }
                         });
                         UiEvent::LoggedIn { me, chats }
@@ -2110,6 +2132,26 @@ async fn run_logged_in(
                             });
                         });
                     }
+                    UiCommand::SetContactBlocked { contact_id, blocked } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::contacts::set_blocked(&t, contact_id, blocked).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(_) => UiEvent::ContactBlocked {
+                                    contact_id,
+                                    blocked,
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось изменить блокировку: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
                     UiCommand::LoadMembers { chat_id } => {
                         tokio::spawn(async move {
                             let result = match handle.transport() {
@@ -2358,6 +2400,7 @@ impl Names {
                 name: name.clone(),
                 chat_id: peers.iter().find(|(_, p)| p == id).map(|(c, _)| *c),
                 avatar: self.avatars.get(id).cloned(),
+                blocked: false,
             })
             .collect();
         rows.sort_by_key(|r| r.name.to_lowercase());

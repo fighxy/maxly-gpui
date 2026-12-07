@@ -5,7 +5,9 @@
 //! does); the desktop layout also has `contactType` and `chatId`, whose values are not decoded.
 
 use max_proto::Opcode;
-use max_proto::schema::packets::contact::{contact_create, contact_info, contact_update};
+use max_proto::schema::packets::contact::{
+    contact_create, contact_info, contact_list, contact_update,
+};
 use max_transport::Transport;
 use serde::Serialize;
 
@@ -62,4 +64,31 @@ pub async fn create(transport: &Transport, phone: &str, name: &str) -> Result<Op
     };
     let r: contact_create::Response = transport.call(Opcode::ContactCreate, &params).await?;
     Ok(r.contact)
+}
+
+/// Block or unblock a user (`CONTACT_UPDATE`, actions `BLOCK` / `UNBLOCK`).
+pub async fn set_blocked(
+    transport: &Transport,
+    contact_id: i64,
+    blocked: bool,
+) -> Result<Option<Contact>> {
+    let params = contact_update::Parameters {
+        contact_id,
+        action: if blocked { "BLOCK" } else { "UNBLOCK" }.to_string(),
+        first_name: None,
+        last_name: None,
+    };
+    let r: contact_update::Response = transport.call(Opcode::ContactUpdate, &params).await?;
+    Ok(r.contact)
+}
+
+/// Ids of the users blocked for this account (`CONTACT_LIST`, status `BLOCKED`).
+pub async fn blocked(transport: &Transport) -> Result<Vec<i64>> {
+    let params = contact_list::Parameters {
+        status: "BLOCKED".to_string(),
+        from: Some(0),
+        count: Some(100),
+    };
+    let r: contact_list::Response = transport.call(Opcode::ContactList, &params).await?;
+    Ok(r.contacts.into_iter().map(|c| c.id).collect())
 }

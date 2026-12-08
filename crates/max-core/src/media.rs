@@ -15,10 +15,11 @@ use max_proto::Opcode;
 use max_proto::redact::redact_urls;
 use max_proto::schema::Any;
 use max_proto::schema::packets::attachments::{
-    audio_play, file_download, file_upload, photo_upload, transcribe_media, video_upload,
+    audio_play, file_download, file_upload, photo_upload, video_upload,
 };
 use max_proto::schema::packets::events::notification_attach_data;
 use max_proto::schema::packets::messaging::send;
+use max_proto::schema::packets::transcribe_media;
 use max_proto::schema::types::OutgoingMessage;
 use max_transport::{Response, Transport, http_tls_config};
 use rmpv::Value;

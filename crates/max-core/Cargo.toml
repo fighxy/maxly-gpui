@@ -1,6 +1,6 @@
 [package]
 name = "max-core"
-version = "0.2.0"
+version = "0.2.1"
 description = "MAX client core: session setup, login flows (QR, SMS code, 2FA password), sync and reconnect"
 edition.workspace = true
 rust-version.workspace = true

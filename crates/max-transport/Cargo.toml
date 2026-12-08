@@ -1,6 +1,6 @@
 [package]
 name = "max-transport"
-version = "0.2.0"
+version = "0.2.1"
 description = "TLS connection to the MAX API: request/response matching by seq, server pushes, ping"
 edition.workspace = true
 rust-version.workspace = true

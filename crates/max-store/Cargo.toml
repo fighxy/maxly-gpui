@@ -1,6 +1,6 @@
 [package]
 name = "max-store"
-version = "0.2.0"
+version = "0.2.1"
 description = "Encrypted local storage (SQLCipher) with keys in the OS protected store (ADR-009)"
 edition.workspace = true
 rust-version.workspace = true

@@ -3687,15 +3687,9 @@ impl AppView {
         chat_id: i64,
         m: &MessageRow,
         key: u64,
-        who: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.reaction_picker == Some((chat_id, m.id));
-        let people = self
-            .reaction_people
-            .as_ref()
-            .filter(|(id, _)| *id == m.id)
-            .map(|(_, lines)| lines.clone());
         let message_id = m.id;
         v_flex()
             .w_full()
@@ -3716,64 +3710,89 @@ impl AppView {
                     }),
                 ))
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .gap_1()
-                    .items_center()
-                    .children(m.reactions.iter().enumerate().map(|(i, chip)| {
-                        let emoji = chip.emoji.clone();
-                        let label = format!("{} {}", chip.emoji, chip.count);
-                        let mine = chip.mine;
-                        Button::new(("chip", key.wrapping_add(20 + i as u64)))
-                            .xsmall()
-                            .when(mine, |this| this.selected(true))
-                            .ghost()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_reaction(chat_id, message_id, &emoji);
-                                cx.notify();
-                            }))
-                    }))
-                    .when(who && !m.reactions.is_empty(), |this| {
-                        this.child(
-                            Button::new(("who", key))
+            .when(!m.reactions.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1()
+                        .items_center()
+                        .children(m.reactions.iter().enumerate().map(|(i, chip)| {
+                            let emoji = chip.emoji.clone();
+                            let label = format!("{} {}", chip.emoji, chip.count);
+                            let mine = chip.mine;
+                            Button::new(("chip", key.wrapping_add(20 + i as u64)))
                                 .xsmall()
+                                .when(mine, |this| this.selected(true))
                                 .ghost()
-                                .label("кто")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let _ = this.commands.send(UiCommand::ReactionDetails {
-                                        chat_id,
-                                        message_id,
-                                    });
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(("add-react", key))
-                            .xsmall()
-                            .ghost()
-                            .label(if open { "×" } else { "+" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.reaction_picker = if open {
-                                    None
-                                } else {
-                                    Some((chat_id, message_id))
-                                };
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when_some(people, |this, lines| {
-                this.child(v_flex().children(lines.into_iter().map(|(who, emoji)| {
-                    div()
-                        .text_xs()
-                        .child(format!("{who} {emoji}"))
-                        .into_any_element()
-                })))
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_reaction(chat_id, message_id, &emoji);
+                                    cx.notify();
+                                }))
+                        })),
+                )
             })
             .into_any_element()
+    }
+
+    /// A centered card with the people who reacted, shown from the message menu.
+    fn reaction_people_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, people) = self.reaction_people.as_ref()?;
+        let mut rows = v_flex().gap_1();
+        for (name, emoji) in people {
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_sm().truncate().child(name.clone()))
+                    .child(div().text_sm().child(emoji.clone())),
+            );
+        }
+        Some(
+            div()
+                .id("reaction-people-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::black().opacity(0.35))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reaction_people = None;
+                    cx.notify();
+                }))
+                .child(
+                    v_flex()
+                        .id("reaction-people-card")
+                        .w(px(360.))
+                        .max_h(px(420.))
+                        .overflow_y_scroll()
+                        .p_5()
+                        .gap_3()
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().foreground)
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().text_lg().font_semibold().child("Кто реагировал"))
+                        .child(rows)
+                        .child(
+                            h_flex().w_full().justify_end().child(
+                                Button::new("reaction-people-close")
+                                    .ghost()
+                                    .label("Закрыть")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reaction_people = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn rich_text(&self, m: &MessageRow, key: u64, cx: &mut Context<Self>) -> AnyElement {
@@ -4707,7 +4726,7 @@ impl AppView {
                 clock(m.time)
             )))
             .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
-                this.child(self.reaction_row(chat_id, m, message_key, who, cx))
+                this.child(self.reaction_row(chat_id, m, message_key, cx))
             });
         let key =
             u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes());
@@ -4730,7 +4749,7 @@ impl AppView {
                 }),
             )
             .child(bubble)
-            .context_menu(self.message_menu(chat_id, m, chat_title, cx))
+            .context_menu(self.message_menu(chat_id, m, chat_title, who, cx))
             .into_any_element()
     }
 
@@ -4741,6 +4760,7 @@ impl AppView {
         chat_id: i64,
         m: &MessageRow,
         chat_title: &str,
+        who: bool,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let view = cx.entity().downgrade();
@@ -4776,6 +4796,33 @@ impl AppView {
                                 cx.notify();
                             });
                         }),
+                );
+            }
+            if on_server {
+                let (view, id) = (view.clone(), row.id);
+                menu = menu.item(PopupMenuItem::new("Добавить реакцию").on_click(
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.reaction_picker = Some((chat_id, id));
+                            this.menu_row = None;
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            if on_server && who && !row.reactions.is_empty() {
+                let (view, id) = (view.clone(), row.id);
+                menu = menu.item(
+                    PopupMenuItem::new("Кто реагировал").on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.menu_row = None;
+                            let _ = this.commands.send(UiCommand::ReactionDetails {
+                                chat_id,
+                                message_id: id,
+                            });
+                            cx.notify();
+                        });
+                    }),
                 );
             }
             if on_server {
@@ -7557,11 +7604,13 @@ impl Render for AppView {
                 let (me, chats, selected, status) =
                     (me.clone(), chats.clone(), *selected, status.clone());
                 let viewer = self.render_viewer(window, cx);
+                let people = self.reaction_people_overlay(cx);
                 div()
                     .size_full()
                     .relative()
                     .child(self.render_main(&me, &chats, selected, &status, cx))
                     .children(viewer)
+                    .children(people)
             }
             Screen::Error(e) => Self::centered(
                 v_flex()

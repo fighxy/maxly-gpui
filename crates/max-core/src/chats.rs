@@ -333,6 +333,8 @@ pub async fn set_admin(
 pub async fn members(transport: &Transport, chat_id: i64, count: i32) -> Result<Vec<ChatMember>> {
     let params = chat_members::Parameters {
         chat_id,
+        type_: Some("MEMBER".to_string()),
+        marker: Some(0),
         count: Some(count),
         ..chat_members::Parameters::default()
     };

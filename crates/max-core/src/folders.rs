@@ -17,7 +17,12 @@ pub type Folder = ChatFolder;
 /// The full folder list as the server knows it.
 pub async fn list(transport: &Transport) -> Result<Vec<Folder>> {
     let r: get::Response = transport
-        .call(Opcode::FoldersGet, &get::Parameters { folder_sync: None })
+        .call(
+            Opcode::FoldersGet,
+            &get::Parameters {
+                folder_sync: Some(0),
+            },
+        )
         .await?;
     Ok(r.folders.unwrap_or_default())
 }

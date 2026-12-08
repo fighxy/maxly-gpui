@@ -6088,7 +6088,7 @@ impl AppView {
 
     fn render_main(
         &self,
-        _me: &str,
+        me: &str,
         chats: &[ChatRow],
         selected: Option<i64>,
         status: &Option<String>,

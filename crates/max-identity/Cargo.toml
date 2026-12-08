@@ -1,6 +1,6 @@
 [package]
 name = "max-identity"
-version = "0.1.0"
+version = "0.2.0"
 description = "Client identity for MAX SESSION_INIT: version table, device id, user agent, session counter"
 edition.workspace = true
 rust-version.workspace = true

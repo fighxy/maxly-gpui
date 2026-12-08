@@ -39,7 +39,7 @@
 
 Версии — прямые зависимости.
 
-Интерфейс: `gpui-kit` 0.12.0, `image` 0.25.9, `qrcode` 0.15.0, `tray-icon` 0.26.1 (на Linux через StatusNotifier, без `libappindicator`), `winsafe` 0.0.29 (только Windows), `jiff` 1.0.1, `dirs` 7.0.0.
+Интерфейс: `gpui-kit` 0.12.0, `image` 0.25.9, `qrcode` 0.15.0, `tray-icon` 0.26.1 (на Linux через StatusNotifier, без `libappindicator`), `winsafe` 0.0.29 (только Windows), `jiff` 1.0.1, `dirs` 7.0.0, `rodio` 0.23.0 (голосовые).
 
 Протокол и данные: `lz4_flex` 0.14.2, `rmpv` 1.3.1, `serde` 1.0, `serde_json` 1.0, `serde_bytes` 0.11.19, `bytes` 1.12.2.
 

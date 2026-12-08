@@ -1,6 +1,6 @@
 [package]
 name = "maxly-gpui"
-version = "0.1.0"
+version = "0.2.0"
 description = "Telemetry-free MAX desktop client (gpui + gpui-kit)"
 edition.workspace = true
 rust-version.workspace = true
@@ -25,7 +25,7 @@ max-lottie = { path = "../max-lottie" }
 max-identity = { path = "../max-identity" }
 max-proto = { path = "../max-proto" }
 max-store = { path = "../max-store" }
-max-transport = { version = "0.1.0", path = "../max-transport" }
+max-transport = { version = "0.2.0", path = "../max-transport" }
 qrcode = { version = "0.15.0", default-features = false }
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "mp4", "wav"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }

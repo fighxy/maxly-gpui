@@ -1,6 +1,6 @@
 [package]
 name = "max-proto"
-version = "0.1.0"
+version = "0.2.0"
 description = "Wire format of the MAX messenger desktop protocol: frames, lz4, msgpack, opcodes, packets"
 edition.workspace = true
 rust-version.workspace = true

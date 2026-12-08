@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use max_proto::Opcode;
 use max_proto::schema::Any;
 use max_proto::schema::packets::chat::{
-    chat_delete, chat_leave, chat_link_create, chat_link_delete, chat_links_list, chat_members,
-    chat_members_update, chat_update, join as chat_join,
+    chat_delete, chat_info, chat_leave, chat_link_create, chat_link_delete, chat_links_list,
+    chat_members, chat_members_update, chat_update, join as chat_join,
 };
 use max_proto::schema::packets::config;
 use max_proto::schema::packets::messaging::send;
@@ -240,6 +240,31 @@ pub async fn rename(transport: &Transport, chat_id: i64, title: &str) -> Result<
     };
     let r: chat_update::Response = transport.call(Opcode::ChatUpdate, &params).await?;
     Ok(r.chat)
+}
+
+/// One chat as `CHAT_INFO` returns it, including its `pinnedMessage`.
+pub async fn info(transport: &Transport, chat_id: i64) -> Result<Option<Chat>> {
+    let r: chat_info::Response = transport
+        .call(
+            Opcode::ChatInfo,
+            &chat_info::Parameters {
+                chat_ids: vec![chat_id],
+            },
+        )
+        .await?;
+    Ok(r.chats.into_iter().next())
+}
+
+/// Pin one message or remove the pin (`CHAT_UPDATE`, `pinMessageId`; 0 unpins).
+pub async fn pin(transport: &Transport, chat_id: i64, message_id: Option<i64>) -> Result<()> {
+    let params = chat_update::Parameters {
+        chat_id: Some(chat_id),
+        pin_message_id: Some(message_id.unwrap_or(0)),
+        notify_pin: Some(message_id.is_some()),
+        ..chat_update::Parameters::default()
+    };
+    let _: chat_update::Response = transport.call(Opcode::ChatUpdate, &params).await?;
+    Ok(())
 }
 
 /// Add members to a group or channel (`CHAT_MEMBERS_UPDATE`, `operation` `add`).

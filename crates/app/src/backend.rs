@@ -104,6 +104,11 @@ pub enum UiEvent {
     ChatRemoved(i64),
     /// The server's unread count after marking the chat unread.
     MarkedUnread { chat_id: i64, unread: i32 },
+    /// The chat's pinned message, or `None` after unpinning.
+    Pinned {
+        chat_id: i64,
+        message: Option<MessageRow>,
+    },
     /// What a `max.ru` link points at. `None` when the server has no card for it.
     LinkCard {
         url: String,
@@ -224,6 +229,7 @@ impl UiEvent {
             UiEvent::ChatPref { .. } => "chat_pref",
             UiEvent::ChatRemoved(_) => "chat_removed",
             UiEvent::MarkedUnread { .. } => "marked_unread",
+            UiEvent::Pinned { .. } => "pinned",
             UiEvent::LinkCard { .. } => "link_card",
             UiEvent::Reactions { .. } => "reactions",
             UiEvent::ReactionChoices { .. } => "reaction_choices",
@@ -406,6 +412,11 @@ pub enum UiCommand {
     SendSticker { chat_id: i64, sticker_id: i64 },
     /// Pin or unpin a chat in the account settings.
     SetPinned { chat_id: i64, pinned: bool },
+    /// Pin one message or remove its pin.
+    PinMessage {
+        chat_id: i64,
+        message: Option<MessageRow>,
+    },
     /// Mute or unmute a chat.
     SetMuted { chat_id: i64, muted: bool },
     /// Show the chat as unread.
@@ -472,6 +483,7 @@ impl UiCommand {
             UiCommand::LoadStickers => "load_stickers",
             UiCommand::SendSticker { .. } => "send_sticker",
             UiCommand::SetPinned { .. } => "set_pinned",
+            UiCommand::PinMessage { .. } => "pin_message",
             UiCommand::SetMuted { .. } => "set_muted",
             UiCommand::MarkUnread { .. } => "mark_unread",
             UiCommand::LeaveChat(_) => "leave_chat",
@@ -1036,6 +1048,7 @@ async fn demo_flow(
             | UiCommand::LoadStickers
             | UiCommand::SendSticker { .. }
             | UiCommand::SetPinned { .. }
+            | UiCommand::PinMessage { .. }
             | UiCommand::SetMuted { .. }
             | UiCommand::MarkUnread { .. }
             | UiCommand::LeaveChat(_)
@@ -1935,22 +1948,46 @@ async fn run_logged_in(
                                 let _ = ui_r.send(UiEvent::ReactionChoices { chat_id, emojis });
                             }
                         });
+                        let (handle_h, ui_h, names_h) =
+                            (handle.clone(), ui.clone(), names.clone());
                         tokio::spawn(async move {
                             let result = async {
-                                let t = handle.transport()?;
+                                let t = handle_h.transport()?;
                                 let list = messages::history(&t, chat_id, now_ms(), messages::HISTORY_PAGE).await?;
-                                resolve_names(&t, &names, list.iter().flat_map(sender_ids)).await;
+                                resolve_names(&t, &names_h, list.iter().flat_map(sender_ids)).await;
                                 Ok::<_, CoreError>(list)
                             }
                             .await;
-                            let _ = ui.send(match result {
+                            let _ = ui_h.send(match result {
                                 Ok(list) => {
-                                    let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                    let names = names_h.read().unwrap_or_else(PoisonError::into_inner);
                                     let has_more = list.len() >= usize::try_from(messages::HISTORY_PAGE).unwrap_or(40);
                                     UiEvent::History { chat_id, messages: list.iter().map(|m| names.row(m)).collect(), has_more }
                                 }
                                 Err(e) => UiEvent::HistoryFailed { chat_id, error: message(&e) },
                             });
+                        });
+                        let (handle, ui, names) =
+                            (handle.clone(), ui.clone(), names.clone());
+                        tokio::spawn(async move {
+                            let info = async {
+                                let t = handle.transport()?;
+                                max_core::chats::info(&t, chat_id).await
+                            }
+                            .await;
+                            if let Ok(Some(chat)) = info {
+                                let message = if chat.hide_pinned_message.unwrap_or(false) {
+                                    None
+                                } else {
+                                    chat.pinned_message.as_ref().map(|m| {
+                                        names
+                                            .read()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .row(m)
+                                    })
+                                };
+                                let _ = ui.send(UiEvent::Pinned { chat_id, message });
+                            }
                         });
                     }
                     UiCommand::LoadOlder { chat_id, before } => {
@@ -2123,6 +2160,27 @@ async fn run_logged_in(
                                         message(&e)
                                     ))
                                 }
+                            });
+                        });
+                    }
+                    UiCommand::PinMessage { chat_id, message: pinned } => {
+                        tokio::spawn(async move {
+                            let message_id = pinned.as_ref().map(|m| m.id);
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::chats::pin(&t, chat_id, message_id).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(()) => UiEvent::Pinned {
+                                    chat_id,
+                                    message: pinned,
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось изменить закрепление: {}",
+                                    message(&e)
+                                )),
                             });
                         });
                     }

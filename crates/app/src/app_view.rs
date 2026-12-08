@@ -470,6 +470,8 @@ pub struct AppView {
     /// Selected sticker set, an index into `sticker_catalog.packs`.
     sticker_pack: usize,
     screen: Screen,
+    /// The pinned message of the open chat, with its chat id.
+    pinned: Option<(i64, MessageRow)>,
     histories: HashMap<i64, History>,
     phone: Entity<InputState>,
     code: Entity<InputState>,
@@ -701,6 +703,7 @@ impl AppView {
             shown_unread: None,
             screen: Screen::Status("Запуск…".into()),
             histories: HashMap::new(),
+            pinned: None,
             phone,
             code,
             password,
@@ -998,6 +1001,7 @@ impl AppView {
                 self.contact_selected = None;
                 self.profile_open = false;
                 self.compose = None;
+                self.pinned = None;
                 self.histories.clear();
                 self.history_for = None;
                 self.history_list.reset(0);
@@ -1118,6 +1122,13 @@ impl AppView {
                     && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
                 {
                     row.unread = unread.max(1);
+                }
+            }
+            UiEvent::Pinned { chat_id, message } => {
+                if let Some(message) = message {
+                    self.pinned = Some((chat_id, message));
+                } else if self.pinned.as_ref().is_some_and(|(id, _)| *id == chat_id) {
+                    self.pinned = None;
                 }
             }
             UiEvent::Contacts(rows) => {
@@ -4768,6 +4779,12 @@ impl AppView {
         let title = chat_title.to_string();
         let on_server = m.id != 0 && m.delivery == Delivery::Sent;
         let can_edit = editable(m);
+        let pinned_id = self
+            .pinned
+            .as_ref()
+            .filter(|(id, _)| *id == chat_id)
+            .map(|(_, message)| message.id);
+        let is_pinned = pinned_id == Some(m.id);
         move |menu, _, _| {
             let mut menu = menu;
             if on_server {
@@ -4822,6 +4839,20 @@ impl AppView {
                             });
                             cx.notify();
                         });
+                    }),
+                );
+            }
+            if on_server {
+                let (view, message) = (view.clone(), row.clone());
+                menu = menu.item(
+                    PopupMenuItem::new(if is_pinned {
+                        "Открепить сообщение"
+                    } else {
+                        "Закрепить сообщение"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let message = (!is_pinned).then(|| message.clone());
+                        let _ = view.update(cx, |this, cx| this.pin_message(chat_id, message, cx));
                     }),
                 );
             }
@@ -5150,6 +5181,62 @@ impl AppView {
             .into_any_element()
     }
 
+    /// The pinned-message bar under the chat header.
+    fn pinned_bar(&self, chat_id: i64, message: &MessageRow, cx: &mut Context<Self>) -> AnyElement {
+        let message_id = message.id;
+        let time = message.time;
+        let mut label = one_line(&message.text);
+        if label.is_empty() {
+            label = message.preview();
+        }
+        if label.chars().count() > 120 {
+            label = label.chars().take(119).collect::<String>() + "…";
+        }
+        let sender = if message.sender.is_empty() {
+            String::new()
+        } else {
+            format!("{}: ", message.sender)
+        };
+        h_flex()
+            .id(("pinned-bar", chat_id as u64))
+            .w_full()
+            .px_4()
+            .py_2()
+            .gap_3()
+            .items_center()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_search_hit(chat_id, time, message_id, cx)
+            }))
+            .child(div().text_lg().child("📌"))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().primary)
+                            .child("Закреплённое сообщение"),
+                    )
+                    .child(div().text_sm().truncate().child(format!("{sender}{label}"))),
+            )
+            .child(
+                Button::new(("unpin", chat_id as u64))
+                    .ghost()
+                    .small()
+                    .label("✕")
+                    .tooltip("Открепить сообщение")
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.pin_message(chat_id, None, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_chat(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
         let history = self.histories.get(&chat.id);
         let count = history.map(|h| h.messages.len()).unwrap_or(0);
@@ -5180,6 +5267,13 @@ impl AppView {
             .min_w_0()
             .h_full()
             .child(self.chat_header(chat, cx))
+            .when_some(
+                self.pinned
+                    .as_ref()
+                    .filter(|(id, _)| *id == chat_id)
+                    .map(|(_, message)| message),
+                |this, message| this.child(self.pinned_bar(chat_id, message, cx)),
+            )
             .when(older_state.is_some() && at_top, |this| {
                 let loading = older_state == Some(true);
                 this.child(
@@ -6911,6 +7005,24 @@ impl AppView {
                 "Назначается админом…".into()
             } else {
                 "Права снимаются…".into()
+            });
+            cx.notify();
+        }
+    }
+
+    /// Pin one message in the chat, or remove the current pin.
+    fn pin_message(&mut self, chat_id: i64, message: Option<MessageRow>, cx: &mut Context<Self>) {
+        let pinning = message.is_some();
+        if self
+            .commands
+            .send(UiCommand::PinMessage { chat_id, message })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some(if pinning {
+                "Закрепляется…".into()
+            } else {
+                "Открепляется…".into()
             });
             cx.notify();
         }

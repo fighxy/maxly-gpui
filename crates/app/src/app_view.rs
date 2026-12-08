@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::MotionReveal;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
@@ -27,10 +28,9 @@ use crate::backend::{
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
-use crate::qr;
-use crate::rich;
 use crate::settings::{FONT_SIZES, ThemeChoice, UiSettings};
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
+use crate::{motion, palette, qr, rich};
 use gpui_kit::assets::IconName as Lucide;
 use max_core::folders::Folder;
 use max_core::messages;
@@ -90,6 +90,9 @@ const WHEEL_FRAME_PX: f32 = 16.;
 const TYPING_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
 /// The least time between two typing notices we send for one chat.
 const TYPING_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The profile panel's width beside the chat, in pixels.
+const PROFILE_W: f32 = 320.;
 
 /// The account panel: active sessions and logout.
 #[derive(Default)]
@@ -470,6 +473,18 @@ pub struct AppView {
     /// Selected sticker set, an index into `sticker_catalog.packs`.
     sticker_pack: usize,
     screen: Screen,
+    /// Bumped whenever the screen changes to another kind; keys the screen's
+    /// enter fade.
+    screen_gen: u64,
+    /// Bumped on every opening of the photo viewer; keys its enter fade and zoom.
+    viewer_gen: u64,
+    /// Bumped on every opening of the who-reacted card; keys its enter fade.
+    reaction_people_gen: u64,
+    /// Bumped whenever a reply or edit strip is set; keys its enter reveal.
+    compose_gen: u64,
+    /// Bumped whenever a chat's pinned bar appears or changes; keys its enter
+    /// reveal.
+    pinned_gen: u64,
     /// The pinned message of the open chat, with its chat id.
     pinned: Option<(i64, MessageRow)>,
     histories: HashMap<i64, History>,
@@ -702,6 +717,11 @@ impl AppView {
             window_active: true,
             shown_unread: None,
             screen: Screen::Status("Запуск…".into()),
+            screen_gen: 0,
+            viewer_gen: 0,
+            reaction_people_gen: 0,
+            compose_gen: 0,
+            pinned_gen: 0,
             histories: HashMap::new(),
             pinned: None,
             phone,
@@ -904,6 +924,7 @@ impl AppView {
                 self.reaction_choices.insert(chat_id, emojis);
             }
             UiEvent::ReactionPeople { message_id, people } => {
+                self.reaction_people_gen = self.reaction_people_gen.wrapping_add(1);
                 self.reaction_people = Some((message_id, people));
             }
             UiEvent::Lottie { url, bytes } => {
@@ -1126,6 +1147,14 @@ impl AppView {
             }
             UiEvent::Pinned { chat_id, message } => {
                 if let Some(message) = message {
+                    // A new pin (or another chat's pin) plays its reveal again.
+                    if self
+                        .pinned
+                        .as_ref()
+                        .is_none_or(|(id, shown)| *id != chat_id || shown.id != message.id)
+                    {
+                        self.pinned_gen = self.pinned_gen.wrapping_add(1);
+                    }
                     self.pinned = Some((chat_id, message));
                 } else if self.pinned.as_ref().is_some_and(|(id, _)| *id == chat_id) {
                     self.pinned = None;
@@ -1940,6 +1969,7 @@ impl AppView {
     }
 
     fn apply_screen(&mut self, event: UiEvent) {
+        let before = self.screen.kind();
         self.screen = match (
             event,
             std::mem::replace(&mut self.screen, Screen::Status(String::new())),
@@ -2003,6 +2033,10 @@ impl AppView {
             }
             (_, old) => old,
         };
+        // A new kind of screen fades in; an update inside the same screen does not.
+        if self.screen.kind() != before {
+            self.screen_gen = self.screen_gen.wrapping_add(1);
+        }
         tracing::debug!(target: "ui", screen = self.screen.kind(), "screen changed");
     }
 
@@ -2863,6 +2897,7 @@ impl AppView {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.menu_row = None;
+        self.compose_gen = self.compose_gen.wrapping_add(1);
         self.compose = Some(Compose::Reply {
             quote: quote_of(m, chat_title),
         });
@@ -2876,6 +2911,7 @@ impl AppView {
         self.composer
             .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
         self.menu_row = None;
+        self.compose_gen = self.compose_gen.wrapping_add(1);
         self.compose = Some(Compose::Edit {
             message_id: m.id,
             original: text,
@@ -3000,7 +3036,7 @@ impl AppView {
         Self::centered(
             h_flex().gap_12().items_center().child(text).child(
                 div()
-                    .rounded(px(12.))
+                    .rounded(cx.theme().radius)
                     .overflow_hidden()
                     .child(qr::view(link, 6.0)),
             ),
@@ -3107,7 +3143,7 @@ impl AppView {
             .items_center()
             .gap_3()
             .p_6()
-            .rounded(px(14.))
+            .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
@@ -3477,7 +3513,7 @@ impl AppView {
             .w_full()
             .max_w(px(320.))
             .gap_1()
-            .rounded(px(8.))
+            .rounded(cx.theme().radius_lg)
             .overflow_hidden()
             .bg(cx.theme().foreground.opacity(0.08))
             .when(show_image, |this| {
@@ -3594,13 +3630,13 @@ impl AppView {
                     Some(ImageState::Ready(image)) => img(image.clone())
                         .w(px(w))
                         .h(px(h))
-                        .rounded(px(8.))
+                        .rounded(cx.theme().radius_lg)
                         .object_fit(ObjectFit::Contain)
                         .into_any_element(),
                     state => div()
                         .w(px(w))
                         .h(px(h))
-                        .rounded(px(8.))
+                        .rounded(cx.theme().radius_lg)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -3725,27 +3761,38 @@ impl AppView {
         chat_id: i64,
         m: &MessageRow,
         key: u64,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.reaction_picker == Some((chat_id, m.id));
         let message_id = m.id;
+        // The plate belongs to this message and its palette never leaves the
+        // view, so the reveal plays in both directions.
+        let plate = motion::presence((key, "reaction-plate"), open, window, cx);
         v_flex()
             .w_full()
             .gap_1()
-            .when(open, |this| {
+            .when(plate.should_render(), |this| {
                 let palette = self.reaction_palette(chat_id);
-                this.child(h_flex().w_full().flex_wrap().gap_1().children(
-                    palette.into_iter().enumerate().map(|(i, emoji)| {
-                        let chosen = emoji.clone();
-                        Button::new(("plate", key.wrapping_add(i as u64)))
-                            .xsmall()
-                            .ghost()
-                            .label(emoji)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_reaction(chat_id, message_id, &chosen);
-                                cx.notify();
-                            }))
-                    }),
+                this.child(motion::reveal(
+                    ("reaction-plate", key),
+                    plate.progress,
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(palette.into_iter().enumerate().map(|(i, emoji)| {
+                            let chosen = emoji.clone();
+                            Button::new(("plate", key.wrapping_add(i as u64)))
+                                .xsmall()
+                                .ghost()
+                                .label(emoji)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_reaction(chat_id, message_id, &chosen);
+                                    cx.notify();
+                                }))
+                        }))
+                        .into_any_element(),
                 ))
             })
             .when(!m.reactions.is_empty(), |this| {
@@ -3775,7 +3822,11 @@ impl AppView {
     }
 
     /// A centered card with the people who reacted, shown from the message menu.
-    fn reaction_people_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn reaction_people_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let (_, people) = self.reaction_people.as_ref()?;
         let mut rows = v_flex().gap_1();
         for (name, emoji) in people {
@@ -3796,6 +3847,13 @@ impl AppView {
                 .flex()
                 .items_center()
                 .justify_center()
+                // The card arrives once and leaves the moment its data is gone,
+                // so only the entrance plays.
+                .opacity(motion::enter(
+                    (self.reaction_people_gen, "reaction-people-fade"),
+                    window,
+                    cx,
+                ))
                 .bg(gpui_kit::black().opacity(0.35))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.reaction_people = None;
@@ -3809,7 +3867,7 @@ impl AppView {
                         .overflow_y_scroll()
                         .p_5()
                         .gap_3()
-                        .rounded(px(14.))
+                        .rounded(cx.theme().radius)
                         .border_1()
                         .border_color(cx.theme().border)
                         .bg(cx.theme().popover)
@@ -3899,10 +3957,8 @@ impl AppView {
         let (_, fg, _) = Self::bubble_colors(out, cx);
         let link_color = if out {
             fg
-        } else if cx.theme().is_dark() {
-            rgb(0x6c_b4_ff).into()
         } else {
-            rgb(0x1a_6f_d6).into()
+            palette::link(cx.theme().is_dark())
         };
         let mono_bg = if out {
             fg.opacity(0.15)
@@ -4147,6 +4203,7 @@ impl AppView {
             })
             .collect();
         let index = photos.iter().position(|p| p.url == url).unwrap_or(0);
+        self.viewer_gen = self.viewer_gen.wrapping_add(1);
         self.viewer = Some(Viewer::new(photos, index));
         self.menu_row = None;
         self.viewer_focus.focus(window, cx);
@@ -4260,7 +4317,6 @@ impl AppView {
             .id(id)
             .p_2()
             .rounded_full()
-            .cursor_pointer()
             .hover(|this| this.bg(gpui_kit::white().opacity(0.14)))
             .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
@@ -4286,13 +4342,17 @@ impl AppView {
             (s.width.0 as f32, s.height.0 as f32)
         });
         let fit = fit_scale(image_size, area);
-        let shown = (image_size.0 * fit * v.zoom, image_size.1 * fit * v.zoom);
+        // The zoom the pointer asked for travels to its target on the theme's
+        // control spring, so steps taken in quick succession merge into one
+        // motion instead of restarting a curve.
+        let zoom = motion::zoom((self.viewer_gen, "viewer-zoom"), v.zoom, window, cx);
+        let shown = (image_size.0 * fit * zoom, image_size.1 * fit * zoom);
         v.pan = clamp_pan(v.pan, shown, area);
         let left = SIDE + (area.0 - shown.0) / 2. + v.pan.0;
         let top = BAR + (area.1 - shown.1) / 2. + v.pan.1;
         let rect = (left, top, shown.0, shown.1);
         let draggable = shown.0 > area.0 + 0.5 || shown.1 > area.1 + 0.5;
-        let percent = (fit * v.zoom * 100.).round();
+        let percent = (fit * zoom * 100.).round();
         let count = v.photos.len();
         let (index, notice) = (v.index, v.notice.clone());
         let title = v.current().map_or_else(String::new, |p| {
@@ -4338,7 +4398,6 @@ impl AppView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_pointer()
                 .hover(|this| this.bg(light.opacity(0.06)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(v) = &mut this.viewer {
@@ -4396,7 +4455,6 @@ impl AppView {
                             .text_center()
                             .text_sm()
                             .text_color(light)
-                            .cursor_pointer()
                             .tooltip(|window, cx| Tooltip::new("Вписать (0)").build(window, cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(v) = &mut this.viewer {
@@ -4449,6 +4507,9 @@ impl AppView {
                 .id("viewer")
                 .absolute()
                 .inset_0()
+                // The viewer arrives once, when its photos are ready; the whole
+                // surface fades in over the theme's normal duration.
+                .opacity(motion::enter((self.viewer_gen, "viewer-fade"), window, cx))
                 .bg(gpui_kit::black().opacity(0.96))
                 .track_focus(&self.viewer_focus)
                 .on_key_down(cx.listener(Self::viewer_key))
@@ -4583,10 +4644,9 @@ impl AppView {
                     .overflow_hidden()
                     .bg(muted_bg)
                     .when_some(photo_url, |this, url| {
-                        this.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_viewer(chat_id, &url, window, cx)
-                            }))
+                        this.on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_viewer(chat_id, &url, window, cx)
+                        }))
                     })
                     .child(content)
                     .when_some(duration, |this, ms| {
@@ -4616,7 +4676,7 @@ impl AppView {
                                     .top(px(6.))
                                     .left(px(6.))
                                     .px(px(6.))
-                                    .rounded(px(6.))
+                                    .rounded(cx.theme().radius_tokens().sm)
                                     .text_xs()
                                     .bg(gpui_kit::black().opacity(0.55))
                                     .text_color(gpui_kit::white())
@@ -4640,12 +4700,14 @@ impl AppView {
 
     /// Fill, text and the dimmer time colour of a message bubble.
     ///
-    /// Own messages are blue in both themes. The theme primary is a button:
-    /// near-black on a light window and white on a dark one.
+    /// Own messages keep MAX's blue in both themes; see [`palette`].
     fn bubble_colors(out: bool, cx: &App) -> (Hsla, Hsla, Hsla) {
         if out {
-            let fg: Hsla = rgb(0xffffff).into();
-            (rgb(0x2563eb).into(), fg, fg.opacity(0.72))
+            (
+                palette::own_bubble(),
+                palette::own_bubble_foreground(),
+                palette::own_bubble_foreground().opacity(0.72),
+            )
         } else {
             (
                 cx.theme().secondary,
@@ -4657,13 +4719,14 @@ impl AppView {
 
     fn bubble(
         &self,
-        chat_id: i64,
+        chat: &ChatRow,
         m: &MessageRow,
-        chat_title: &str,
-        peer_mark: i64,
-        who: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let chat_id = chat.id;
+        let chat_title = chat.title.as_str();
+        let peer_mark = chat.peer_mark;
         // Photos and videos go into one grid; files and stickers follow it one by one.
         let media: Vec<&Attachment> = m
             .attachments
@@ -4707,7 +4770,7 @@ impl AppView {
             .px_3()
             .py_2()
             .gap_1()
-            .rounded(px(12.))
+            .rounded(cx.theme().radius)
             .bg(bg)
             .text_color(fg)
             .when(m.delivery == Delivery::Failed, |this| {
@@ -4764,7 +4827,7 @@ impl AppView {
                 clock(m.time)
             )))
             .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
-                this.child(self.reaction_row(chat_id, m, message_key, cx))
+                this.child(self.reaction_row(chat_id, m, message_key, window, cx))
             });
         let key =
             u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes());
@@ -4787,7 +4850,7 @@ impl AppView {
                 }),
             )
             .child(bubble)
-            .context_menu(self.message_menu(chat_id, m, chat_title, who, cx))
+            .context_menu(self.message_menu(chat, m, cx))
             .into_any_element()
     }
 
@@ -4795,15 +4858,15 @@ impl AppView {
     /// still on its way or refused offers only copying.
     fn message_menu(
         &self,
-        chat_id: i64,
+        chat: &ChatRow,
         m: &MessageRow,
-        chat_title: &str,
-        who: bool,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let chat_id = chat.id;
+        let who = chat.kind != ChatKind::Channel;
         let view = cx.entity().downgrade();
         let row = m.clone();
-        let title = chat_title.to_string();
+        let title = chat.title.clone();
         let on_server = m.id != 0 && m.delivery == Delivery::Sent;
         let can_edit = editable(m);
         let pinned_id = self
@@ -5212,7 +5275,7 @@ impl AppView {
 
     /// One transcript row. A day header rides on the first message of that day,
     /// so the virtual list stays one row per message.
-    fn history_item(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn history_item(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(chat_id) = self.history_for else {
             return div().into_any_element();
         };
@@ -5234,14 +5297,7 @@ impl AppView {
                 .messages
                 .get(ix - 1)
                 .is_none_or(|prev| day_label(prev.time) != day);
-        let bubble = self.bubble(
-            chat.id,
-            message,
-            &chat.title,
-            chat.peer_mark,
-            chat.kind != ChatKind::Channel,
-            cx,
-        );
+        let bubble = self.bubble(chat, message, window, cx);
         if !new_day {
             return bubble;
         }
@@ -5285,11 +5341,10 @@ impl AppView {
             .bg(cx.theme().secondary)
             .border_b_1()
             .border_color(cx.theme().border)
-            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_search_hit(chat_id, time, message_id, cx)
             }))
-            .child(div().text_lg().child("📌"))
+            .child(Icon::new(Lucide::Pin))
             .child(
                 v_flex()
                     .flex_1()
@@ -5306,7 +5361,7 @@ impl AppView {
                 Button::new(("unpin", chat_id as u64))
                     .ghost()
                     .small()
-                    .label("✕")
+                    .icon(Lucide::X)
                     .tooltip("Открепить сообщение")
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.pin_message(chat_id, None, cx)),
@@ -5315,10 +5370,24 @@ impl AppView {
             .into_any_element()
     }
 
-    fn render_chat(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
+    fn render_chat(&self, chat: &ChatRow, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let history = self.histories.get(&chat.id);
         let count = history.map(|h| h.messages.len()).unwrap_or(0);
         let chat_id = chat.id;
+        // The pickers above the composer keep their content while closed, so
+        // both directions of the reveal play, and a toggle mid-flight reverses.
+        let emoji = motion::presence(
+            "emoji-panel",
+            self.emoji_open && chat.kind != ChatKind::Channel,
+            window,
+            cx,
+        );
+        let stickers = motion::presence(
+            "sticker-panel",
+            self.sticker_open && chat.kind != ChatKind::Channel,
+            window,
+            cx,
+        );
         // None: no older page; Some(loading) otherwise.
         let older_state = history
             .filter(|h| h.has_more && !h.messages.is_empty())
@@ -5337,7 +5406,7 @@ impl AppView {
         // does not lay out every bubble on each scroll step.
         let transcript = list(
             self.history_list.clone(),
-            cx.processor(|this, ix: usize, _, cx| this.history_item(ix, cx)),
+            cx.processor(|this, ix: usize, window, cx| this.history_item(ix, window, cx)),
         )
         .size_full();
         v_flex()
@@ -5350,7 +5419,16 @@ impl AppView {
                     .as_ref()
                     .filter(|(id, _)| *id == chat_id)
                     .map(|(_, message)| message),
-                |this, message| this.child(self.pinned_bar(chat_id, message, cx)),
+                |this, message| {
+                    // The bar drops in from nothing when the pin arrives; taking
+                    // the pin away removes its content, so only the arrival plays.
+                    let progress = motion::enter((self.pinned_gen, "pinned-reveal"), window, cx);
+                    this.child(motion::reveal(
+                        ("pinned-reveal", self.pinned_gen),
+                        progress,
+                        self.pinned_bar(chat_id, message, cx).into_any_element(),
+                    ))
+                },
             )
             .when(older_state.is_some() && at_top, |this| {
                 let loading = older_state == Some(true);
@@ -5411,14 +5489,21 @@ impl AppView {
                 v_flex()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .children(self.compose_bar(cx))
-                    .when(self.emoji_open && chat.kind != ChatKind::Channel, |this| {
-                        this.child(self.emoji_panel(cx))
+                    .children(self.compose_reveal(window, cx))
+                    .when(emoji.should_render(), |this| {
+                        this.child(motion::reveal(
+                            "emoji-panel",
+                            emoji.progress,
+                            self.emoji_panel(cx).into_any_element(),
+                        ))
                     })
-                    .when(
-                        self.sticker_open && chat.kind != ChatKind::Channel,
-                        |this| this.child(self.sticker_panel(cx)),
-                    )
+                    .when(stickers.should_render(), |this| {
+                        this.child(motion::reveal(
+                            "sticker-panel",
+                            stickers.progress,
+                            self.sticker_panel(cx).into_any_element(),
+                        ))
+                    })
                     .child(
                         h_flex()
                             .gap_2()
@@ -5427,7 +5512,8 @@ impl AppView {
                             .child(
                                 Button::new("attach")
                                     .ghost()
-                                    .label("📎")
+                                    .icon(Lucide::Paperclip)
+                                    .tooltip("Прикрепить файл")
                                     .disabled(matches!(self.compose, Some(Compose::Edit { .. })))
                                     .on_click(cx.listener(|this, _, _, cx| this.pick_file(cx))),
                             )
@@ -5435,7 +5521,7 @@ impl AppView {
                                 this.child(
                                     Button::new("voice")
                                         .ghost()
-                                        .label("🎤")
+                                        .icon(Lucide::Mic)
                                         .tooltip("Отправить голосовое из файла")
                                         .disabled(matches!(
                                             self.compose,
@@ -5452,7 +5538,8 @@ impl AppView {
                                     Button::new("emoji")
                                         .ghost()
                                         .selected(open)
-                                        .label("😊")
+                                        .icon(Lucide::FaceGrinning)
+                                        .tooltip("Смайлики")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.emoji_open = !this.emoji_open;
                                             if this.emoji_open {
@@ -5475,7 +5562,7 @@ impl AppView {
                                     Button::new("stickers")
                                         .ghost()
                                         .selected(self.sticker_open)
-                                        .label("🃏")
+                                        .icon(Lucide::Sticker)
                                         .tooltip("Стикеры")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.sticker_open = !this.sticker_open;
@@ -5500,6 +5587,7 @@ impl AppView {
                             .child(
                                 Button::new("send")
                                     .primary()
+                                    .icon(Lucide::Send)
                                     .label(if matches!(self.compose, Some(Compose::Edit { .. })) {
                                         "Сохранить"
                                     } else {
@@ -5531,7 +5619,6 @@ impl AppView {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .cursor_pointer()
             .hover(|this| this.bg(cx.theme().secondary_hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.profile_open = !this.profile_open;
@@ -5563,6 +5650,18 @@ impl AppView {
             )
     }
 
+    /// The profile panel traveling to its full width. Its content stays laid
+    /// out at that width, so nothing rewraps while the panel travels.
+    fn profile_panel(&self, chat: &ChatRow, progress: f32, cx: &mut Context<Self>) -> Div {
+        div()
+            .h_full()
+            .flex_shrink_0()
+            .w(px(PROFILE_W * progress.clamp(0., 1.)))
+            .overflow_hidden()
+            .opacity(progress.clamp(0., 1.))
+            .child(self.render_profile(chat, cx))
+    }
+
     /// The chat's profile beside the history: photo, title, members, description, link.
     fn render_profile(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
@@ -5576,7 +5675,7 @@ impl AppView {
         let subtitle = chat.members_line().unwrap_or_else(|| kind.to_string());
         let link = chat.link.clone();
         v_flex()
-            .w(px(320.))
+            .w(px(PROFILE_W))
             .h_full()
             .flex_shrink_0()
             .border_l_1()
@@ -5595,7 +5694,8 @@ impl AppView {
                         Button::new("profile-close")
                             .ghost()
                             .small()
-                            .label("✕")
+                            .icon(Lucide::X)
+                            .tooltip("Скрыть панель")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.profile_open = false;
                                 cx.notify();
@@ -5694,7 +5794,8 @@ impl AppView {
                                                 Button::new("member-add")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("＋ Добавить")
+                                                    .icon(Lucide::Plus)
+                                                    .label("Добавить")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.ask_add_member(chat_id, window, cx)
@@ -5753,7 +5854,7 @@ impl AppView {
                                                 Button::new(("member-remove", member_id as u64))
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("✕")
+                                                    .icon(Lucide::X)
                                                     .tooltip("Удалить из чата")
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -5960,8 +6061,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_pointer()
-                            .rounded(px(6.))
+                            .rounded(cx.theme().radius_tokens().sm)
                             .hover(|this| this.bg(cx.theme().secondary_hover))
                             .child(self.animoji_view(&face.lottie_url, &face.emoji))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -6051,8 +6151,7 @@ impl AppView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
+                        .rounded(cx.theme().radius_tokens().sm)
                         .hover(|this| this.bg(cx.theme().secondary_hover))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.send_sticker(chat_id, id, cx)),
@@ -6126,6 +6225,14 @@ impl AppView {
         self.focus_composer(window, cx);
     }
 
+    /// The reply/edit strip above the composer, expanding out of nothing on
+    /// arrival. Cancelling drops its content at once, so only the arrival plays.
+    fn compose_reveal(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<MotionReveal> {
+        let progress = motion::enter((self.compose_gen, "compose-reveal"), window, cx);
+        self.compose_bar(cx)
+            .map(|strip| motion::reveal("compose-reveal", progress, strip.into_any_element()))
+    }
+
     /// The line above the composer while replying or editing, with a button to drop it.
     fn compose_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (title, body) = match self.compose.as_ref()? {
@@ -6177,7 +6284,8 @@ impl AppView {
                     Button::new("compose-cancel")
                         .ghost()
                         .small()
-                        .label("✕")
+                        .icon(Lucide::X)
+                        .tooltip("Отменить")
                         .on_click(
                             cx.listener(|this, _, window, cx| this.cancel_compose(window, cx)),
                         ),
@@ -6191,6 +6299,7 @@ impl AppView {
         chats: &[ChatRow],
         selected: Option<i64>,
         status: &Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let unread: i32 = chats.iter().map(|c| c.unread.max(0)).sum();
@@ -6238,7 +6347,7 @@ impl AppView {
                                         .w(px(36.))
                                         .h(px(36.))
                                         .rounded_full()
-                                        .label("+")
+                                        .icon(Lucide::Plus)
                                         .tooltip("Создать группу")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.ask_new_group(window, cx)
@@ -6250,7 +6359,7 @@ impl AppView {
                                     Button::new("contact-add")
                                         .ghost()
                                         .small()
-                                        .label("+")
+                                        .icon(Lucide::Plus)
                                         .tooltip("Добавить контакт")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.ask_add_contact(window, cx)
@@ -6260,7 +6369,7 @@ impl AppView {
                                     Button::new("contact-find")
                                         .ghost()
                                         .small()
-                                        .label("🔍")
+                                        .icon(Lucide::Search)
                                         .tooltip("Найти по номеру")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.ask_find_phone(window, cx)
@@ -6296,15 +6405,22 @@ impl AppView {
                 |this| this.child(self.folder_tabs(cx)),
             )
             .child(div().flex_1().min_h_0().overflow_hidden().child(list));
+        // The profile panel keeps the chat's data while it is closed, so it
+        // plays both directions: it travels to its width, content clipped.
+        let profile = motion::presence("profile-panel", self.profile_open, window, cx);
         let content = match self.section {
             Section::Chats => match selected.and_then(|id| chats.iter().find(|c| c.id == id)) {
-                Some(chat) if self.profile_open => h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.render_chat(chat, cx))
-                    .child(self.render_profile(chat, cx)),
-                Some(chat) => self.render_chat(chat, cx),
+                Some(chat) => {
+                    let mut pane = h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_chat(chat, window, cx));
+                    if profile.should_render() {
+                        pane = pane.child(self.profile_panel(chat, profile.progress, cx));
+                    }
+                    pane
+                }
                 None => Self::placeholder("Выберите чат", None, cx),
             },
             Section::Contacts => self.contact_card(cx),
@@ -6431,7 +6547,6 @@ impl AppView {
             .gap_1()
             .items_center()
             .rounded(cx.theme().radius)
-            .cursor_pointer()
             .when(active, |this| this.bg(cx.theme().accent))
             .hover(|this| this.bg(cx.theme().secondary_hover))
             .text_color(color)
@@ -6454,8 +6569,7 @@ impl AppView {
                                 .justify_center()
                                 .whitespace_nowrap()
                                 .rounded_full()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
+                                .text_xs()
                                 .font_semibold()
                                 .bg(cx.theme().danger)
                                 // The theme's danger foreground is red text for light
@@ -6579,7 +6693,6 @@ impl AppView {
                     .py_2p5()
                     .items_center()
                     .rounded(cx.theme().radius)
-                    .cursor_pointer()
                     .when(active, |this| this.bg(cx.theme().accent))
                     .hover(|this| this.bg(cx.theme().secondary_hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_settings_page(page, cx)))
@@ -6686,7 +6799,6 @@ impl AppView {
                         .py_2()
                         .items_center()
                         .rounded(cx.theme().radius)
-                        .cursor_pointer()
                         .when(selected, |this| this.bg(cx.theme().accent))
                         .hover(|this| this.bg(cx.theme().secondary_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -7406,7 +7518,7 @@ impl AppView {
                 .px_3()
                 .py_2()
                 .gap_1()
-                .rounded(px(12.))
+                .rounded(cx.theme().radius)
                 .bg(cx.theme().secondary)
                 .text_color(cx.theme().secondary_foreground)
                 .child(div().child("Так выглядит текст сообщений"))
@@ -7779,11 +7891,11 @@ impl Render for AppView {
                 let (me, chats, selected, status) =
                     (me.clone(), chats.clone(), *selected, status.clone());
                 let viewer = self.render_viewer(window, cx);
-                let people = self.reaction_people_overlay(cx);
+                let people = self.reaction_people_overlay(window, cx);
                 div()
                     .size_full()
                     .relative()
-                    .child(self.render_main(&me, &chats, selected, &status, cx))
+                    .child(self.render_main(&me, &chats, selected, &status, window, cx))
                     .children(viewer)
                     .children(people)
             }
@@ -7802,7 +7914,14 @@ impl Render for AppView {
             ),
         }
         .into_any_element();
-        body
+        // Each new screen fades in over the theme's normal duration; the rest of
+        // the session re-renders without touching this value.
+        let fade = motion::enter((self.screen_gen, "screen-fade"), window, cx);
+        div()
+            .size_full()
+            .opacity(fade)
+            .child(body)
+            .into_any_element()
     }
 }
 

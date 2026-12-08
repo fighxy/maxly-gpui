@@ -13,6 +13,8 @@ mod backend;
 mod desktop;
 mod instance;
 mod logging;
+mod motion;
+mod palette;
 mod qr;
 mod rich;
 mod settings;
@@ -128,18 +130,14 @@ fn main() {
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| AppView::new(events, commands, instance, title, window, cx))
             });
-            match opened {
-                Ok(_) => tracing::info!(
-                    target: "perf",
-                    elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-                    "window opened"
-                ),
-                Err(e) => {
-                    eprintln!("cannot open the main window: {e}");
-                    tracing::error!(target: "ui", error = %e, "cannot open the main window");
-                    cx.quit();
-                }
-            }
+            // Since gpui-kit 0.13 `open_window` opens on a later turn of the loop and
+            // returns a task; dropping it unfinished would cancel the window.
+            opened.detach_and_log_err(cx);
+            tracing::info!(
+                target: "perf",
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "window open requested"
+            );
         });
     tracing::info!(
         target: "app",
@@ -150,7 +148,7 @@ fn main() {
 }
 
 // Lucide icons beyond the component set: the navigation rail, the settings pages, the message
-// menu and the photo viewer.
+// menu, the composer and the photo viewer.
 icon_assets!(
     ExtraIcons,
     [
@@ -164,7 +162,12 @@ icon_assets!(
         ZoomIn,
         ZoomOut,
         Download,
-        X
+        X,
+        FaceGrinning,
+        Paperclip,
+        Pin,
+        Send,
+        Sticker
     ]
 );
 

@@ -3146,6 +3146,7 @@ impl AppView {
         let muted = cx.theme().muted_foreground;
         h_flex()
             .id(("chat", u64::from_ne_bytes(id.to_ne_bytes())))
+            .w_full()
             .gap_3()
             .px_3()
             .py_2()
@@ -6554,7 +6555,8 @@ impl AppView {
                     self.chats_list.clone(),
                     cx.processor(|this, ix: usize, _, cx| this.chat_list_row(ix, cx)),
                 )
-                .size_full(),
+                .size_full()
+                .px_2(),
             )
             .vertical_scrollbar(&self.chats_list)
             .into_any_element()
@@ -6578,7 +6580,6 @@ impl AppView {
         let avatar = self.avatar(&row.title, row.avatar.as_ref(), 40., cx);
         let menu = self.chat_menu(row, cx);
         Self::chat_row(row, *selected == Some(row.id), typing, avatar, cx)
-            .mx_2()
             .context_menu(menu)
             .into_any_element()
     }

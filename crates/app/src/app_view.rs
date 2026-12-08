@@ -453,6 +453,10 @@ pub struct AppView {
     animoji_loading: bool,
     /// Why the animated catalog is missing, when the request failed.
     animoji_note: Option<String>,
+    /// Chat-list width in pixels, changed by dragging the splitter.
+    sidebar_width: f32,
+    /// Pointer x and sidebar width at the start of a splitter drag.
+    sidebar_drag: Option<(f32, f32)>,
     /// Animated emoji inserted into the composer and not yet deleted.
     animoji_picks: Vec<max_core::assets::AnimojiFace>,
     /// The sticker picker is open above the composer.
@@ -732,6 +736,8 @@ impl AppView {
             animoji_loading: false,
             animoji_note: None,
             animoji_picks: Vec::new(),
+            sidebar_width: 320.,
+            sidebar_drag: None,
             sticker_open: false,
             sticker_catalog: None,
             sticker_loading: false,
@@ -3126,6 +3132,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = row.id;
+        let muted = cx.theme().muted_foreground;
         h_flex()
             .id(("chat", u64::from_ne_bytes(id.to_ne_bytes())))
             .gap_3()
@@ -3140,50 +3147,19 @@ impl AppView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .gap_0p5()
                     .child(
                         h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().font_medium().truncate().child(row.title.clone()))
-                            .child(
-                                v_flex()
-                                    .items_end()
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(short_time(row.time)),
-                                    )
-                                    .when(row.pin_index > 0 || row.muted, |this| {
-                                        let mark = match (row.pin_index > 0, row.muted) {
-                                            (true, true) => "закреп · тихо",
-                                            (true, false) => "закреп",
-                                            _ => "тихо",
-                                        };
-                                        this.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(mark),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
+                            .w_full()
+                            .items_center()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(if typing.is_some() {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_medium()
                                     .truncate()
-                                    .child(typing.clone().unwrap_or_else(|| row.preview.clone())),
+                                    .child(row.title.clone()),
                             )
                             .when(row.unread > 0, |this| {
                                 this.child(
@@ -3195,6 +3171,40 @@ impl AppView {
                                         .text_color(cx.theme().primary_foreground)
                                         .child(row.unread.to_string()),
                                 )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(if typing.is_some() {
+                                cx.theme().primary
+                            } else {
+                                muted
+                            })
+                            .truncate()
+                            .child(typing.clone().unwrap_or_else(|| row.preview.clone())),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(short_time(row.time)),
+                            )
+                            .when(row.pin_index > 0 || row.muted, |this| {
+                                let mark = match (row.pin_index > 0, row.muted) {
+                                    (true, true) => "закреп · тихо",
+                                    (true, false) => "закреп",
+                                    _ => "тихо",
+                                };
+                                this.child(div().text_xs().text_color(muted).child(mark))
                             }),
                     ),
             )
@@ -5981,7 +5991,7 @@ impl AppView {
             Section::Settings => ("Настройки", self.settings_list(cx).into_any_element()),
         };
         let sidebar = v_flex()
-            .w(px(320.))
+            .w(px(self.sidebar_width))
             .h_full()
             .flex_shrink_0()
             .border_r_1()
@@ -6113,11 +6123,49 @@ impl AppView {
             },
         };
         h_flex()
+            .id("shell")
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some((start_x, start_width)) = this.sidebar_drag else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.sidebar_drag = None;
+                    return;
+                }
+                let x = f32::from(ev.position.x);
+                this.sidebar_width = (start_width + x - start_x).clamp(260., 520.);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.sidebar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.rail(unread, cx))
             .child(sidebar)
+            .child(
+                div()
+                    .id("sidebar-splitter")
+                    .w(px(6.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|this| this.bg(cx.theme().secondary_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.sidebar_drag =
+                                Some((f32::from(ev.position.x), this.sidebar_width));
+                            cx.notify();
+                        }),
+                    ),
+            )
             .child(content)
     }
 

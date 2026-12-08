@@ -19,9 +19,9 @@
 //!   plays both ways through [`presence`], and a toggle in mid-flight
 //!   reverses from wherever the reveal stands.
 
-use gpui::{AnyElement, App, ElementId, Window};
 use gpui_kit::base::{MotionReveal, Presence, PresenceSample, Transition, TransitionId, spring};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{AnyElement, App, ElementId, Window};
 
 /// Presence timing for everything this app animates: the theme's normal
 /// duration and its enter curve.

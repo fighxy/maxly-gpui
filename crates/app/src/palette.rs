@@ -7,7 +7,7 @@
 //! and dark alike, so they live in this module and the rest of the interface
 //! reads them by name.
 
-use gpui::{Hsla, rgb};
+use gpui_kit::{Hsla, rgb};
 
 /// The bubble of our own messages: MAX's blue, in both themes.
 pub fn own_bubble() -> Hsla {

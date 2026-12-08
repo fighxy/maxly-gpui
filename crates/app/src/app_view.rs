@@ -7627,23 +7627,6 @@ impl Render for AppView {
             ),
         }
         .into_any_element();
-        // GPUI opens a caption-less window on Windows, so the system titlebar is
-        // absent: draw our own drag area and min/max/close controls.
-        #[cfg(target_os = "windows")]
-        let body = v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                gpui_kit::component::TitleBar::new().child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("maxly-gpui"),
-                ),
-            )
-            .child(div().flex_1().min_h_0().child(body))
-            .into_any_element();
         body
     }
 }

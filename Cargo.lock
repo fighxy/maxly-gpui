@@ -4715,7 +4715,7 @@ dependencies = [
 
 [[package]]
 name = "max-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "max-identity",
@@ -4736,7 +4736,7 @@ dependencies = [
 
 [[package]]
 name = "max-identity"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -4750,14 +4750,14 @@ dependencies = [
 
 [[package]]
 name = "max-lottie"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "thorvg",
 ]
 
 [[package]]
 name = "max-proto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "lz4_flex",
@@ -4769,7 +4769,7 @@ dependencies = [
 
 [[package]]
 name = "max-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "dirs 7.0.0",
  "getrandom 0.4.3",
@@ -4785,7 +4785,7 @@ dependencies = [
 
 [[package]]
 name = "max-transport"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "max-proto",
@@ -4803,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "maxly-gpui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "dirs 7.0.0",

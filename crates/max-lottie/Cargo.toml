@@ -1,6 +1,6 @@
 [package]
 name = "max-lottie"
-version = "0.2.2"
+version = "0.2.3"
 description = "Play a Lottie emoji with ThorVG, the renderer the official client uses"
 edition.workspace = true
 rust-version.workspace = true

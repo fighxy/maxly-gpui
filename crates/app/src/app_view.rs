@@ -591,8 +591,7 @@ impl AppView {
                 .placeholder("Пароль")
         });
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по чатам и сообщениям"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Найти"));
         let history_list = ListState::new(0, ListAlignment::Top, px(HISTORY_OVERDRAW));
         history_list.set_follow_mode(FollowMode::Tail);
         // Loading the previous page has to wait until this scroll borrow ends.
@@ -621,8 +620,9 @@ impl AppView {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
+            cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    this.search_open = !this.search.read(cx).value().trim().is_empty();
                     cx.notify();
                 }
             }),
@@ -2001,22 +2001,6 @@ impl AppView {
         }
     }
 
-    /// Show or hide the local search field above the chat list.
-    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_open = !self.search_open;
-        self.server_search = None;
-        self.server_search_loading = false;
-        self.public_search = None;
-        self.public_search_loading = false;
-        self.search
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        if self.search_open {
-            let handle = self.search.read(cx).focus_handle(cx);
-            handle.focus(window, cx);
-        }
-        cx.notify();
-    }
-
     /// Local search over loaded chats and their loaded history, with an optional server search.
     fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let raw = self.search.read(cx).value().trim().to_string();
@@ -3149,7 +3133,8 @@ impl AppView {
             .w_full()
             .gap_3()
             .px_3()
-            .py_2()
+            .py_3()
+            .items_start()
             .rounded(cx.theme().radius)
             .when(selected, |this| this.bg(cx.theme().accent))
             .hover(|this| this.bg(cx.theme().secondary_hover))
@@ -3159,7 +3144,7 @@ impl AppView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_0p5()
+                    .gap_1()
                     .child(
                         h_flex()
                             .w_full()
@@ -3169,9 +3154,23 @@ impl AppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_medium()
+                                    .font_semibold()
                                     .truncate()
                                     .child(row.title.clone()),
+                            )
+                            .when(row.pin_index > 0 || row.muted, |this| {
+                                let mark = match (row.pin_index > 0, row.muted) {
+                                    (true, true) => "закреп · тихо",
+                                    (true, false) => "закреп",
+                                    _ => "тихо",
+                                };
+                                this.child(div().text_xs().text_color(muted).child(mark))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(short_time(row.time)),
                             )
                             .when(row.unread > 0, |this| {
                                 this.child(
@@ -3179,8 +3178,8 @@ impl AppView {
                                         .px_2()
                                         .rounded_full()
                                         .text_xs()
-                                        .bg(cx.theme().primary)
-                                        .text_color(cx.theme().primary_foreground)
+                                        .bg(cx.theme().danger)
+                                        .text_color(cx.theme().danger_foreground)
                                         .child(row.unread.to_string()),
                                 )
                             }),
@@ -3195,29 +3194,8 @@ impl AppView {
                             } else {
                                 muted
                             })
-                            .truncate()
+                            .line_clamp(2)
                             .child(typing.clone().unwrap_or_else(|| row.preview.clone())),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(short_time(row.time)),
-                            )
-                            .when(row.pin_index > 0 || row.muted, |this| {
-                                let mark = match (row.pin_index > 0, row.muted) {
-                                    (true, true) => "закреп · тихо",
-                                    (true, false) => "закреп",
-                                    _ => "тихо",
-                                };
-                                this.child(div().text_xs().text_color(muted).child(mark))
-                            }),
                     ),
             )
     }
@@ -6110,7 +6088,7 @@ impl AppView {
 
     fn render_main(
         &self,
-        me: &str,
+        _me: &str,
         chats: &[ChatRow],
         selected: Option<i64>,
         status: &Option<String>,
@@ -6118,7 +6096,7 @@ impl AppView {
     ) -> Stateful<Div> {
         let unread: i32 = chats.iter().map(|c| c.unread.max(0)).sum();
         let (title, list): (&str, AnyElement) = match self.section {
-            Section::Chats if self.search_open => ("Поиск", self.search_results(cx)),
+            Section::Chats if self.search_open => ("Чаты", self.search_results(cx)),
             Section::Chats => ("Чаты", self.chat_list(cx)),
             Section::Contacts => ("Контакты", self.contact_list(cx).into_any_element()),
             Section::Calls => (
@@ -6142,8 +6120,9 @@ impl AppView {
             .child(
                 v_flex()
                     .px_4()
-                    .py_3()
-                    .gap_1()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
@@ -6151,26 +6130,15 @@ impl AppView {
                             .w_full()
                             .items_center()
                             .gap_2()
-                            .child(div().text_lg().font_semibold().child(title))
+                            .child(div().text_2xl().font_semibold().child(title))
                             .child(div().flex_1())
                             .when(self.section == Section::Chats, |this| {
                                 this.child(
-                                    Button::new("search-toggle")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(if self.search_open {
-                                            Lucide::X
-                                        } else {
-                                            Lucide::Search
-                                        }))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_search(window, cx)
-                                        })),
-                                )
-                                .child(
                                     Button::new("new-group")
-                                        .ghost()
-                                        .small()
+                                        .primary()
+                                        .w(px(36.))
+                                        .h(px(36.))
+                                        .rounded_full()
                                         .label("+")
                                         .tooltip("Создать группу")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -6215,21 +6183,16 @@ impl AppView {
                                 },
                             ),
                     )
-                    .when(self.section == Section::Chats && self.search_open, |this| {
-                        this.child(Input::new(&self.search))
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(me.to_string()),
-                    )
                     .when_some(status.clone(), |this, s| {
                         this.child(div().text_xs().text_color(cx.theme().warning).child(s))
+                    })
+                    .when(self.section == Section::Chats, |this| {
+                        this.child(Input::new(&self.search).w_full())
                     }),
             )
             .when(
                 self.section == Section::Chats
+                    && !self.search_open
                     && self.folders.iter().any(|f| f.id != "all.chat.folder"),
                 |this| this.child(self.folder_tabs(cx)),
             )
@@ -6577,7 +6540,7 @@ impl AppView {
             return div().into_any_element();
         };
         let typing = self.typing_label(row);
-        let avatar = self.avatar(&row.title, row.avatar.as_ref(), 40., cx);
+        let avatar = self.avatar(&row.title, row.avatar.as_ref(), 48., cx);
         let menu = self.chat_menu(row, cx);
         Self::chat_row(row, *selected == Some(row.id), typing, avatar, cx)
             .context_menu(menu)

@@ -5973,7 +5973,7 @@ impl AppView {
         selected: Option<i64>,
         status: &Option<String>,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let unread: i32 = chats.iter().map(|c| c.unread.max(0)).sum();
         let (title, list): (&str, AnyElement) = match self.section {
             Section::Chats if self.search_open => ("Поиск", self.search_results(cx)),

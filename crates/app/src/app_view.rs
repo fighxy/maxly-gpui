@@ -3083,12 +3083,30 @@ impl AppView {
             .as_ref()
             .map(|e| format!("Пароль от аккаунта. Почта для восстановления: {e}"))
             .unwrap_or_else(|| "У аккаунта включён облачный пароль.".into());
-        let form = Self::form("Пароль", hint, cx)
-            .child(Input::new(&self.password))
+        let muted = cx.theme().muted_foreground;
+        let form = v_flex()
+            .w(px(360.))
+            .items_center()
+            .gap_3()
+            .p_6()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .child(
+                div()
+                    .text_2xl()
+                    .font_semibold()
+                    .text_center()
+                    .child("Пароль"),
+            )
+            .child(div().text_sm().text_center().text_color(muted).child(hint))
+            .child(Input::new(&self.password).w(px(280.)))
             .children(Self::error_line(error, cx))
             .child(
                 Button::new("password-ok")
                     .primary()
+                    .w(px(180.))
                     .label(if sent {
                         "Проверяем…"
                     } else {

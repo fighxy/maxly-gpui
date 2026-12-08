@@ -109,6 +109,8 @@ pub enum UiEvent {
         chat_id: i64,
         message: Option<MessageRow>,
     },
+    /// The chat's history was cleared for this account.
+    HistoryCleared { chat_id: i64 },
     /// What a `max.ru` link points at. `None` when the server has no card for it.
     LinkCard {
         url: String,
@@ -230,6 +232,7 @@ impl UiEvent {
             UiEvent::ChatRemoved(_) => "chat_removed",
             UiEvent::MarkedUnread { .. } => "marked_unread",
             UiEvent::Pinned { .. } => "pinned",
+            UiEvent::HistoryCleared { .. } => "history_cleared",
             UiEvent::LinkCard { .. } => "link_card",
             UiEvent::Reactions { .. } => "reactions",
             UiEvent::ReactionChoices { .. } => "reaction_choices",
@@ -417,6 +420,8 @@ pub enum UiCommand {
         chat_id: i64,
         message: Option<MessageRow>,
     },
+    /// Clear this account's history in a chat.
+    ClearHistory { chat_id: i64 },
     /// Mute or unmute a chat.
     SetMuted { chat_id: i64, muted: bool },
     /// Show the chat as unread.
@@ -484,6 +489,7 @@ impl UiCommand {
             UiCommand::SendSticker { .. } => "send_sticker",
             UiCommand::SetPinned { .. } => "set_pinned",
             UiCommand::PinMessage { .. } => "pin_message",
+            UiCommand::ClearHistory { .. } => "clear_history",
             UiCommand::SetMuted { .. } => "set_muted",
             UiCommand::MarkUnread { .. } => "mark_unread",
             UiCommand::LeaveChat(_) => "leave_chat",
@@ -1049,6 +1055,7 @@ async fn demo_flow(
             | UiCommand::SendSticker { .. }
             | UiCommand::SetPinned { .. }
             | UiCommand::PinMessage { .. }
+            | UiCommand::ClearHistory { .. }
             | UiCommand::SetMuted { .. }
             | UiCommand::MarkUnread { .. }
             | UiCommand::LeaveChat(_)
@@ -2179,6 +2186,21 @@ async fn run_logged_in(
                                 },
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось изменить закрепление: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::ClearHistory { chat_id } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => max_core::chats::clear_history(&t, chat_id).await,
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok(()) => UiEvent::HistoryCleared { chat_id },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось стереть переписку: {}",
                                     message(&e)
                                 )),
                             });

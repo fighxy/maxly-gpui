@@ -12,10 +12,11 @@
 use std::collections::BTreeMap;
 
 use max_proto::Opcode;
+use max_proto::payload::to_msgpack;
 use max_proto::schema::Any;
 use max_proto::schema::packets::chat::{
-    chat_delete, chat_info, chat_leave, chat_link_create, chat_link_delete, chat_links_list,
-    chat_members, chat_members_update, chat_update, join as chat_join,
+    chat_clear, chat_delete, chat_info, chat_leave, chat_link_create, chat_link_delete,
+    chat_links_list, chat_members, chat_members_update, chat_update, join as chat_join,
 };
 use max_proto::schema::packets::config;
 use max_proto::schema::packets::messaging::send;
@@ -347,6 +348,19 @@ pub async fn delete_for_me(transport: &Transport, chat_id: i64) -> Result<()> {
         for_all: Some(false),
     };
     let _: rmpv::Value = transport.call(Opcode::ChatDelete, &params).await?;
+    Ok(())
+}
+
+/// Clear the history for this account (`CHAT_CLEAR`, `forAll` false).
+pub async fn clear_history(transport: &Transport, chat_id: i64) -> Result<()> {
+    let params = chat_clear::Parameters {
+        chat_id,
+        last_event_time: now_ms(),
+        for_all: Some(false),
+    };
+    let _ = transport
+        .request(Opcode::ChatClear.as_u16(), to_msgpack(&params)?)
+        .await?;
     Ok(())
 }
 

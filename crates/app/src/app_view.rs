@@ -1131,6 +1131,23 @@ impl AppView {
                     self.pinned = None;
                 }
             }
+            UiEvent::HistoryCleared { chat_id } => {
+                if let Some(history) = self.histories.get_mut(&chat_id) {
+                    history.messages.clear();
+                    history.has_more = false;
+                    history.loading = false;
+                    history.error = None;
+                }
+                if self.pinned.as_ref().is_some_and(|(id, _)| *id == chat_id) {
+                    self.pinned = None;
+                }
+                if self.history_for == Some(chat_id) {
+                    self.history_list.reset(0);
+                }
+                if let Screen::Main { status, .. } = &mut self.screen {
+                    *status = Some("Переписка стёрта".into());
+                }
+            }
             UiEvent::Contacts(rows) => {
                 self.contacts = rows;
             }
@@ -3212,6 +3229,11 @@ impl AppView {
         let muted = row.muted;
         let unread = row.unread;
         let kind = row.kind;
+        let peer = self
+            .contacts
+            .iter()
+            .find(|c| c.chat_id == Some(chat_id))
+            .map(|c| (c.id, c.blocked));
         let message_id = self.histories.get(&chat_id).and_then(|h| {
             h.messages
                 .iter()
@@ -3279,6 +3301,30 @@ impl AppView {
             menu = menu.item(PopupMenuItem::new("В архив").on_click(move |_, _, cx| {
                 let _ = view_archive.update(cx, |this, cx| this.archive_chat(chat_id, cx));
             }));
+            let view_clear = view.clone();
+            menu = menu.item(PopupMenuItem::new("Стереть переписку").on_click(
+                move |_, window, cx| {
+                    let _ = view_clear
+                        .update(cx, |this, cx| this.ask_clear_history(chat_id, window, cx));
+                },
+            ));
+            if let Some((contact_id, blocked)) = peer {
+                let view_block = view.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(if blocked {
+                        "Разблокировать"
+                    } else {
+                        "Заблокировать"
+                    })
+                    .danger()
+                    .icon(Icon::new(IconName::Ban))
+                    .on_click(move |_, _, cx| {
+                        let _ = view_block.update(cx, |this, cx| {
+                            this.set_contact_blocked(contact_id, !blocked, cx)
+                        });
+                    }),
+                );
+            }
             if !matches!(kind, ChatKind::Saved) {
                 let view_remove = view.clone();
                 let leave = matches!(kind, ChatKind::Group | ChatKind::Channel);
@@ -3288,6 +3334,8 @@ impl AppView {
                     } else {
                         "Удалить чат"
                     })
+                    .danger()
+                    .icon(Icon::new(Lucide::Trash))
                     .on_click(move |_, window, cx| {
                         let _ = view_remove.update(cx, |this, cx| {
                             this.ask_remove(chat_id, leave, window, cx);
@@ -4938,6 +4986,57 @@ impl AppView {
                         }),
                 )
         });
+    }
+
+    /// Confirm clearing this account's history in the chat.
+    fn ask_clear_history(&mut self, chat_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let view = view.clone();
+            let clear = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = view.update(cx, |this, cx| this.clear_history(chat_id, cx));
+                window.close_dialog(cx);
+            };
+            dialog
+                .w(px(440.))
+                .title("Стереть переписку?")
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Сообщения исчезнут только у вас; у остальных участников они останутся."),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("clear-history-cancel")
+                                .ghost()
+                                .label("Отмена")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("clear-history-ok")
+                                .danger()
+                                .label("Стереть")
+                                .on_click(clear),
+                        ),
+                )
+        });
+    }
+
+    fn clear_history(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .send(UiCommand::ClearHistory { chat_id })
+            .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
+        {
+            *status = Some("Переписка стирается…".into());
+            cx.notify();
+        }
     }
 
     /// Choose a chat to forward `message_id` from `from_chat_id` into.

@@ -1963,12 +1963,23 @@ async fn run_logged_in(
                         audio_id,
                     } => {
                         tokio::spawn(async move {
-                            let result = match handle.transport() {
-                                Ok(t) => {
-                                    media::transcribe(&t, chat_id, message_id, audio_id).await
+                            let result = async {
+                                let t = handle.transport()?;
+                                let mut last: (Option<String>, i8) = (None, 0);
+                                for attempt in 0..5 {
+                                    if attempt > 0 {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                    }
+                                    let (text, status) =
+                                        media::transcribe(&t, chat_id, message_id, audio_id).await?;
+                                    if text.is_some() || !matches!(status, 0 | 3) {
+                                        return Ok::<_, CoreError>((text, status));
+                                    }
+                                    last = (text, status);
                                 }
-                                Err(e) => Err(e),
-                            };
+                                Ok(last)
+                            }
+                            .await;
                             let _ = ui.send(match result {
                                 Ok((text, status)) => UiEvent::Transcription {
                                     chat_id,

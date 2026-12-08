@@ -1192,8 +1192,16 @@ impl AppView {
                 status,
             } => {
                 self.transcribing.remove(&(chat_id, message_id));
-                self.transcripts
-                    .insert((chat_id, message_id), (text, status));
+                let entry = self
+                    .transcripts
+                    .entry((chat_id, message_id))
+                    .or_insert((None, status));
+                if text.is_some() {
+                    entry.0 = text;
+                    entry.1 = status;
+                } else if entry.0.is_none() {
+                    entry.1 = status;
+                }
             }
             UiEvent::Contacts(rows) => {
                 self.contacts = rows;
@@ -3681,7 +3689,14 @@ impl AppView {
                 let key = (chat_id, message_id);
                 let transcript = self.transcripts.get(&key);
                 let text = transcript.and_then(|(text, _)| text.clone());
-                let loading = self.transcribing.contains(&key);
+                let status = transcript.map(|(_, status)| *status);
+                let loading = self.transcribing.contains(&key) || status == Some(0);
+                let hint = match status {
+                    _ if text.is_some() => None,
+                    Some(2) => Some("Не удалось расшифровать"),
+                    Some(3) => Some("Голосовое ещё обрабатывается"),
+                    _ => None,
+                };
                 let row = h_flex()
                     .gap_3()
                     .items_center()
@@ -3723,6 +3738,8 @@ impl AppView {
                             .ghost()
                             .label(if loading {
                                 "Расшифровка…"
+                            } else if hint.is_some() {
+                                "Повторить"
                             } else {
                                 "Расшифровать"
                             })
@@ -3737,6 +3754,9 @@ impl AppView {
                 let mut block = v_flex().gap_1().child(row);
                 if let Some(text) = text {
                     block = block.child(div().w_full().text_sm().opacity(0.85).child(text));
+                }
+                if let Some(hint) = hint {
+                    block = block.child(div().text_xs().opacity(0.7).child(hint));
                 }
                 block.into_any_element()
             }

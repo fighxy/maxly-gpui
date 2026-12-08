@@ -10,6 +10,7 @@
 //! | 142 | messages deleted | `MessagesDeleteData::Response {chat, messageIds}` |
 //! | 155 | reaction counters changed | `ReactionsChangedData::Response {chatId, messageId, totalCount, counters}` |
 //! | 156 | our reaction changed | `YouReactedData::Response {chatId, messageId, reactionInfo}` |
+//! | 293 | a transcription is ready | `NotificationTranscriptionData::Payload {chatId, messageId, mediaId, transcription, transcriptionStatus}` |
 //!
 //! Typing is also sent from here (`MSG_TYPING` 65, `Typing::Send::Parameters {chatId, type}`);
 //! the type names come from `Core::Typing::Interactor::doSend`: `TEXT` (the default), `AUDIO`,
@@ -18,7 +19,8 @@
 use max_proto::Opcode;
 use max_proto::schema::packets::events::{
     messages_delete_data, messages_delete_range_data, notification_chat_data,
-    notification_mark_data, reactions_changed_data, typing_data, you_reacted_data,
+    notification_mark_data, notification_transcription_data, reactions_changed_data, typing_data,
+    you_reacted_data,
 };
 use max_proto::schema::packets::typing;
 use max_transport::{Response, Transport};
@@ -98,6 +100,19 @@ pub enum ServerEvent {
         /// `info.your_reaction` is authoritative.
         known_yours: bool,
     },
+    /// A voice/video transcription arrived.
+    Transcription {
+        /// Chat id.
+        chat_id: i64,
+        /// Message id.
+        message_id: i64,
+        /// Media id.
+        media_id: i64,
+        /// Text, when the server has finished.
+        text: Option<String>,
+        /// Server status code.
+        status: i8,
+    },
 }
 
 /// Decode a push the client acts on; `None` for everything else.
@@ -173,6 +188,16 @@ pub fn decode(push: &Response) -> Option<ServerEvent> {
                 message_id: d.message_id,
                 info: d.reaction_info.unwrap_or_default(),
                 known_yours: true,
+            }
+        }
+        Opcode::NotificationTranscription => {
+            let t: notification_transcription_data::Payload = push.decode().ok()?;
+            ServerEvent::Transcription {
+                chat_id: t.chat_id,
+                message_id: t.message_id,
+                media_id: t.media_id,
+                text: t.transcription,
+                status: t.transcription_status,
             }
         }
         _ => return None,

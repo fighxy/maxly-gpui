@@ -15,7 +15,7 @@ use max_proto::Opcode;
 use max_proto::redact::redact_urls;
 use max_proto::schema::Any;
 use max_proto::schema::packets::attachments::{
-    audio_play, file_download, file_upload, photo_upload, video_upload,
+    audio_play, file_download, file_upload, photo_upload, transcribe_media, video_upload,
 };
 use max_proto::schema::packets::events::notification_attach_data;
 use max_proto::schema::packets::messaging::send;
@@ -524,6 +524,24 @@ pub async fn audio_url(
     };
     let r: audio_play::Response = transport.call(Opcode::AudioPlay, &params).await?;
     Ok(r.mp3.or(r.m4a).or(r.opus).map(absolute_url))
+}
+
+/// Ask the server to transcribe a voice message (`TRANSCRIBE_MEDIA` 202).
+///
+/// The reply may already carry the text; when it does not, `NOTIF_TRANSCRIPTION` 293 follows.
+pub async fn transcribe(
+    transport: &Transport,
+    chat_id: i64,
+    message_id: i64,
+    audio_id: i64,
+) -> Result<(Option<String>, i8)> {
+    let params = transcribe_media::Parameters {
+        chat_id,
+        message_id,
+        media_id: audio_id,
+    };
+    let r: transcribe_media::Response = transport.call(Opcode::TranscribeMedia, &params).await?;
+    Ok((r.transcription, r.transcription_status))
 }
 
 /// A CDN address as an absolute HTTPS URL.

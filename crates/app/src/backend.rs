@@ -111,6 +111,13 @@ pub enum UiEvent {
     },
     /// The chat's history was cleared for this account.
     HistoryCleared { chat_id: i64 },
+    /// A voice message transcription arrived.
+    Transcription {
+        chat_id: i64,
+        message_id: i64,
+        text: Option<String>,
+        status: i8,
+    },
     /// What a `max.ru` link points at. `None` when the server has no card for it.
     LinkCard {
         url: String,
@@ -233,6 +240,7 @@ impl UiEvent {
             UiEvent::MarkedUnread { .. } => "marked_unread",
             UiEvent::Pinned { .. } => "pinned",
             UiEvent::HistoryCleared { .. } => "history_cleared",
+            UiEvent::Transcription { .. } => "transcription",
             UiEvent::LinkCard { .. } => "link_card",
             UiEvent::Reactions { .. } => "reactions",
             UiEvent::ReactionChoices { .. } => "reaction_choices",
@@ -422,6 +430,12 @@ pub enum UiCommand {
     },
     /// Clear this account's history in a chat.
     ClearHistory { chat_id: i64 },
+    /// Ask the server to transcribe a voice message.
+    TranscribeAudio {
+        chat_id: i64,
+        message_id: i64,
+        audio_id: i64,
+    },
     /// Mute or unmute a chat.
     SetMuted { chat_id: i64, muted: bool },
     /// Show the chat as unread.
@@ -490,6 +504,7 @@ impl UiCommand {
             UiCommand::SetPinned { .. } => "set_pinned",
             UiCommand::PinMessage { .. } => "pin_message",
             UiCommand::ClearHistory { .. } => "clear_history",
+            UiCommand::TranscribeAudio { .. } => "transcribe_audio",
             UiCommand::SetMuted { .. } => "set_muted",
             UiCommand::MarkUnread { .. } => "mark_unread",
             UiCommand::LeaveChat(_) => "leave_chat",
@@ -1056,6 +1071,7 @@ async fn demo_flow(
             | UiCommand::SetPinned { .. }
             | UiCommand::PinMessage { .. }
             | UiCommand::ClearHistory { .. }
+            | UiCommand::TranscribeAudio { .. }
             | UiCommand::SetMuted { .. }
             | UiCommand::MarkUnread { .. }
             | UiCommand::LeaveChat(_)
@@ -1936,6 +1952,32 @@ async fn run_logged_in(
                                 }
                                 Err(e) => UiEvent::Notice(format!(
                                     "Не удалось воспроизвести голосовое: {}",
+                                    message(&e)
+                                )),
+                            });
+                        });
+                    }
+                    UiCommand::TranscribeAudio {
+                        chat_id,
+                        message_id,
+                        audio_id,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    media::transcribe(&t, chat_id, message_id, audio_id).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = ui.send(match result {
+                                Ok((text, status)) => UiEvent::Transcription {
+                                    chat_id,
+                                    message_id,
+                                    text,
+                                    status,
+                                },
+                                Err(e) => UiEvent::Notice(format!(
+                                    "Не удалось расшифровать голосовое: {}",
                                     message(&e)
                                 )),
                             });
@@ -3306,6 +3348,18 @@ impl Names {
                 message_id,
                 info,
                 known_yours,
+            },
+            E::Transcription {
+                chat_id,
+                message_id,
+                text,
+                status,
+                ..
+            } => UiEvent::Transcription {
+                chat_id,
+                message_id,
+                text,
+                status,
             },
         })
     }

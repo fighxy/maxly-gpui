@@ -94,7 +94,7 @@ Release (ADR-006): **v1** messaging core, **v2** full chat features,
 | D9 | Link previews | O 89 | v1 | a `SHARE` attachment is a card under the message (title, text, site, image; a sensitive image stays hidden until asked); a `max.ru` link with no such attachment is asked with `LINK_INFO` (opcode 89) and shown the same way; web pages are not fetched for `og:` tags; unverified on the real server |
 | D10 | Message info, delivery state, message stats (views) | O 74; Q `MessageInfoCapsule`; K `forwarded-post-views` | v2 | open (views reporting: decide, see ADR-005) |
 | D11 | Comments under channel posts | O 91; K `comments-*`; Q `Comments*` | v2 | open |
-| D12 | Audio/video message transcription | O 202, 293; K `enable-*-transcription`, `retry-transcribe-*` | v2 | open |
+| D12 | Audio/video message transcription | O 202, 293; K `enable-*-transcription`, `retry-transcribe-*` | v2 | audio transcription done: «Расшифровать» on a voice message sends `TRANSCRIBE_MEDIA` 202, the text is shown in the bubble and `NOTIF_TRANSCRIPTION` 293 updates it; video transcription and retry policy open |
 | D13 | Multiselect actions, copy restrictions | Q `DelayedMultiselectActionsPanel`, `MessagesActionPanel` | v1 | open |
 | D14 | Message search inside a chat | Q `MessagesSearchPanel` | v1 | local loaded-message search in the sidebar (opening a result scrolls to it); server message search open |
 | D15 | Text selection, clipboard (HTML) | K `message-text-selection`, `desktop-clipboard-html-enabled` | v1 | copy message text (right-click → «Копировать текст», plain text) done; selection and HTML clipboard open |

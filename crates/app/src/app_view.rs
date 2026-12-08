@@ -487,6 +487,10 @@ pub struct AppView {
     pinned_gen: u64,
     /// The pinned message of the open chat, with its chat id.
     pinned: Option<(i64, MessageRow)>,
+    /// Voice transcriptions by (chat id, message id): text and server status.
+    transcripts: HashMap<(i64, i64), (Option<String>, i8)>,
+    /// Voice messages with a transcription request in flight.
+    transcribing: HashSet<(i64, i64)>,
     histories: HashMap<i64, History>,
     phone: Entity<InputState>,
     code: Entity<InputState>,
@@ -724,6 +728,8 @@ impl AppView {
             pinned_gen: 0,
             histories: HashMap::new(),
             pinned: None,
+            transcripts: HashMap::new(),
+            transcribing: HashSet::new(),
             phone,
             code,
             password,
@@ -1023,6 +1029,8 @@ impl AppView {
                 self.profile_open = false;
                 self.compose = None;
                 self.pinned = None;
+                self.transcripts.clear();
+                self.transcribing.clear();
                 self.histories.clear();
                 self.history_for = None;
                 self.history_list.reset(0);
@@ -1176,6 +1184,16 @@ impl AppView {
                 if let Screen::Main { status, .. } = &mut self.screen {
                     *status = Some("Переписка стёрта".into());
                 }
+            }
+            UiEvent::Transcription {
+                chat_id,
+                message_id,
+                text,
+                status,
+            } => {
+                self.transcribing.remove(&(chat_id, message_id));
+                self.transcripts
+                    .insert((chat_id, message_id), (text, status));
             }
             UiEvent::Contacts(rows) => {
                 self.contacts = rows;
@@ -3660,7 +3678,11 @@ impl AppView {
                 let audio_id = *audio_id;
                 let token = token.clone();
                 let url = url.clone();
-                h_flex()
+                let key = (chat_id, message_id);
+                let transcript = self.transcripts.get(&key);
+                let text = transcript.and_then(|(text, _)| text.clone());
+                let loading = self.transcribing.contains(&key);
+                let row = h_flex()
                     .gap_3()
                     .items_center()
                     .child(
@@ -3691,7 +3713,32 @@ impl AppView {
                                     .child(media_duration(*duration)),
                             ),
                     )
-                    .into_any_element()
+                    .when(message_id != 0 && text.is_none(), |this| {
+                        this.child(
+                            Button::new((
+                                "audio-transcribe",
+                                u64::from_ne_bytes(m.id.to_ne_bytes()).wrapping_add(index as u64),
+                            ))
+                            .xsmall()
+                            .ghost()
+                            .label(if loading {
+                                "Расшифровка…"
+                            } else {
+                                "Расшифровать"
+                            })
+                            .disabled(loading)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.transcribe_audio(chat_id, message_id, audio_id, cx)
+                                },
+                            )),
+                        )
+                    });
+                let mut block = v_flex().gap_1().child(row);
+                if let Some(text) = text {
+                    block = block.child(div().w_full().text_sm().opacity(0.85).child(text));
+                }
+                block.into_any_element()
             }
             Attachment::File {
                 file_id,
@@ -6205,6 +6252,36 @@ impl AppView {
             *status = Some("Загружается голосовое…".into());
             cx.notify();
         }
+    }
+
+    /// Ask the server to transcribe one voice message.
+    fn transcribe_audio(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        audio_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (chat_id, message_id);
+        if !self.transcribing.insert(key) {
+            return;
+        }
+        if self
+            .commands
+            .send(UiCommand::TranscribeAudio {
+                chat_id,
+                message_id,
+                audio_id,
+            })
+            .is_err()
+        {
+            self.transcribing.remove(&key);
+            return;
+        }
+        if let Screen::Main { status, .. } = &mut self.screen {
+            *status = Some("Расшифровывается…".into());
+        }
+        cx.notify();
     }
 
     /// Put `emoji` at the cursor. An animated one is remembered until the text loses it.

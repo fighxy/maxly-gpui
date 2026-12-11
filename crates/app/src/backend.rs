@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use max_core::media::{self, Attachment, Http, OutgoingAttachment};
 use max_core::messages;
@@ -70,6 +70,19 @@ pub enum UiEvent {
     Image { url: String, bytes: bytes::Bytes },
     /// An image could not be loaded.
     ImageFailed { url: String },
+    /// A video download moved forward.
+    VideoProgress {
+        message_id: i64,
+        received: u64,
+        total: Option<u64>,
+    },
+    /// The video is downloaded and ready for the in-app player.
+    VideoReady {
+        message_id: i64,
+        path: std::path::PathBuf,
+    },
+    /// The video could not be resolved or downloaded.
+    VideoFailed { message_id: i64, error: String },
     /// A short note for the status line ("saved to ...").
     Notice(String),
     /// Dialog titles learned after the chat list was shown: (chat id, title).
@@ -223,6 +236,9 @@ impl UiEvent {
             UiEvent::SendFailed { .. } => "send_failed",
             UiEvent::Image { .. } => "image",
             UiEvent::ImageFailed { .. } => "image_failed",
+            UiEvent::VideoProgress { .. } => "video_progress",
+            UiEvent::VideoReady { .. } => "video_ready",
+            UiEvent::VideoFailed { .. } => "video_failed",
             UiEvent::Notice(_) => "notice",
             UiEvent::ChatTitles(_) => "chat_titles",
             UiEvent::Sessions(_) => "sessions",
@@ -344,6 +360,13 @@ pub enum UiCommand {
         audio_id: i64,
         token: Option<String>,
         url: Option<String>,
+    },
+    /// Resolve and download one video for the in-app player.
+    LoadVideo {
+        chat_id: i64,
+        message_id: i64,
+        video_id: i64,
+        token: Option<String>,
     },
     /// Load messages older than `before` (Unix ms).
     LoadOlder { chat_id: i64, before: i64 },
@@ -469,6 +492,7 @@ impl UiCommand {
             UiCommand::SendFile { .. } => "send_file",
             UiCommand::SendVoice { .. } => "send_voice",
             UiCommand::PlayAudio { .. } => "play_audio",
+            UiCommand::LoadVideo { .. } => "load_video",
             UiCommand::LoadOlder { .. } => "load_older",
             UiCommand::MarkRead { .. } => "mark_read",
             UiCommand::LoadSessions => "load_sessions",
@@ -1055,6 +1079,12 @@ async fn demo_flow(
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
             UiCommand::Typing { .. } => {}
+            UiCommand::LoadVideo { message_id, .. } => {
+                let _ = ui.send(UiEvent::VideoFailed {
+                    message_id,
+                    error: "В демо видео нет файла".into(),
+                });
+            }
             UiCommand::FetchImage(_)
             | UiCommand::DownloadFile { .. }
             | UiCommand::SendFile { .. }
@@ -1675,6 +1705,7 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
                     photo(600, 600),
                     Attachment::Video {
                         video_id: 1,
+                        token: None,
                         thumbnail: Some("demo://photo/1280x720".into()),
                         width: 1280,
                         height: 720,
@@ -1991,6 +2022,65 @@ async fn run_logged_in(
                                     "Не удалось расшифровать голосовое: {}",
                                     message(&e)
                                 )),
+                            });
+                        });
+                    }
+                    UiCommand::LoadVideo {
+                        chat_id,
+                        message_id,
+                        video_id,
+                        token,
+                    } => {
+                        let progress_ui = ui.clone();
+                        tokio::spawn(async move {
+                            let result = async {
+                                let transport = handle.transport()?;
+                                let Some(url) = media::video_url(
+                                    &transport,
+                                    chat_id,
+                                    message_id,
+                                    video_id,
+                                    token.as_deref(),
+                                )
+                                .await?
+                                else {
+                                    return Err(CoreError::Http(
+                                        "VIDEO_PLAY не вернул ни одного MP4".into(),
+                                    ));
+                                };
+                                let path = std::env::temp_dir().join(format!(
+                                    "maxly-video-{video_id}-{message_id}-{}.mp4",
+                                    std::process::id()
+                                ));
+                                let mut last = Instant::now();
+                                http.download_file(
+                                    &url,
+                                    media::MAX_VIDEO,
+                                    &path,
+                                    |received, total| {
+                                        if last.elapsed() < Duration::from_millis(250)
+                                            && !total.is_some_and(|total| received >= total)
+                                        {
+                                            return;
+                                        }
+                                        last = Instant::now();
+                                        let _ = progress_ui.send(UiEvent::VideoProgress {
+                                            message_id,
+                                            received,
+                                            total,
+                                        });
+                                    },
+                                )
+                                .await?;
+                                Ok::<_, CoreError>(path)
+                            }
+                            .await;
+                            let _ = ui.send(match result {
+                                Ok(path) => UiEvent::VideoReady { message_id, path },
+                                Err(e) => UiEvent::VideoFailed {
+                                    message_id,
+                                    error: message(&e),
+                                },
                             });
                         });
                     }
@@ -4691,6 +4781,7 @@ mod tests {
     fn media_previews_name_albums_and_videos() {
         let video = Attachment::Video {
             video_id: 1,
+            token: None,
             thumbnail: None,
             width: 0,
             height: 0,

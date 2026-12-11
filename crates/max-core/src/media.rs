@@ -15,7 +15,7 @@ use max_proto::Opcode;
 use max_proto::redact::redact_urls;
 use max_proto::schema::Any;
 use max_proto::schema::packets::attachments::{
-    audio_play, file_download, file_upload, photo_upload, video_upload,
+    audio_play, file_download, file_upload, photo_upload, video_play, video_upload,
 };
 use max_proto::schema::packets::events::notification_attach_data;
 use max_proto::schema::packets::messaging::send;
@@ -30,6 +30,9 @@ use crate::{CoreError, Result};
 
 /// Largest download the client accepts (photos, files).
 pub const MAX_DOWNLOAD: usize = 200 * 1024 * 1024;
+
+/// Largest video the player downloads before playback.
+pub const MAX_VIDEO: usize = 512 * 1024 * 1024;
 
 /// What a message attachment is, as far as the client shows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +62,8 @@ pub enum Attachment {
     Video {
         /// Video id, for `VIDEO_PLAY`.
         video_id: i64,
+        /// Playback token, when the server sent one.
+        token: Option<String>,
         /// Preview image address, if given.
         thumbnail: Option<String>,
         /// Pixel width (0 if unknown).
@@ -182,6 +187,7 @@ pub fn attachments(m: &Message) -> Vec<Attachment> {
                 },
                 "VIDEO" => Attachment::Video {
                     video_id: int(v, "videoId").unwrap_or(0),
+                    token: text(v, "token").filter(|t| !t.is_empty()),
                     thumbnail: text(v, "thumbnail").filter(|u| !u.is_empty()),
                     width: int(v, "width")
                         .and_then(|w| i32::try_from(w).ok())
@@ -286,6 +292,84 @@ impl Http {
             "downloaded"
         );
         Ok(body)
+    }
+
+    /// GET `url` into `path`, at most `max` bytes. `progress` gets the bytes written so far and
+    /// the expected total when the server sent `Content-Length`.
+    pub async fn download_file(
+        &self,
+        url: &str,
+        max: usize,
+        path: &std::path::Path,
+        mut progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<u64> {
+        let started = Instant::now();
+        let host = host(url);
+        let mut resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| {
+                warn!(
+                    host = %host,
+                    error = %redact_urls(&e.to_string()),
+                    "download failed"
+                );
+                http_error(e)
+            })?;
+        let total = resp.content_length();
+        if total.is_some_and(|n| n > max as u64) {
+            warn!(host = %host, max, "download is too large");
+            return Err(CoreError::Http(format!("{url}: larger than {max} bytes")));
+        }
+        let mut file = std::fs::File::create(path)
+            .map_err(|e| CoreError::Http(format!("cannot create {}: {e}", path.display())))?;
+        let mut received = 0u64;
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(
+                        host = %host,
+                        error = %redact_urls(&e.to_string()),
+                        "download body failed"
+                    );
+                    let _ = std::fs::remove_file(path);
+                    return Err(http_error(e));
+                }
+            };
+            received += chunk.len() as u64;
+            if received > max as u64 {
+                warn!(host = %host, bytes = received, max, "download is too large");
+                let _ = std::fs::remove_file(path);
+                return Err(CoreError::Http(format!("{url}: larger than {max} bytes")));
+            }
+            if let Err(e) = std::io::Write::write_all(&mut file, &chunk) {
+                let _ = std::fs::remove_file(path);
+                return Err(CoreError::Http(format!(
+                    "cannot write {}: {e}",
+                    path.display()
+                )));
+            }
+            progress(received, total);
+        }
+        if let Err(e) = std::io::Write::flush(&mut file) {
+            let _ = std::fs::remove_file(path);
+            return Err(CoreError::Http(format!(
+                "cannot finish {}: {e}",
+                path.display()
+            )));
+        }
+        debug!(
+            host = %host,
+            bytes = received,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "downloaded to file"
+        );
+        Ok(received)
     }
 }
 
@@ -525,6 +609,33 @@ pub async fn audio_url(
     };
     let r: audio_play::Response = transport.call(Opcode::AudioPlay, &params).await?;
     Ok(r.mp3.or(r.m4a).or(r.opus).map(absolute_url))
+}
+
+/// Ask for MP4 URLs of a video (`VIDEO_PLAY` 83). 720p is preferred; the player scales it down.
+pub async fn video_url(
+    transport: &Transport,
+    chat_id: i64,
+    message_id: i64,
+    video_id: i64,
+    token: Option<&str>,
+) -> Result<Option<String>> {
+    let params = video_play::Parameters {
+        video_id,
+        chat_id: Some(chat_id),
+        post_id: None,
+        message_id: (message_id != 0).then_some(message_id),
+        token: token.map(str::to_string),
+        item_type: None,
+    };
+    let r: video_play::Response = transport.call(Opcode::VideoPlay, &params).await?;
+    Ok(best_mp4(&r).map(absolute_url))
+}
+
+/// The best progressive MP4 in a `VIDEO_PLAY` answer, best first.
+fn best_mp4(r: &video_play::Response) -> Option<String> {
+    [&r.mp4_720, &r.mp4_480, &r.mp4_360, &r.mp4_240, &r.mp4_144]
+        .into_iter()
+        .find_map(|url| url.clone())
 }
 
 /// Ask the server to transcribe a voice message (`TRANSCRIBE_MEDIA` 202).
@@ -807,6 +918,7 @@ mod tests {
                 Any(map(&[
                     ("_type", "VIDEO".into()),
                     ("videoId", 77.into()),
+                    ("token", "vt".into()),
                     ("thumbnail", "https://i.example/t".into()),
                     ("width", 1280.into()),
                     ("height", 720.into()),
@@ -821,6 +933,7 @@ mod tests {
             [
                 Attachment::Video {
                     video_id: 77,
+                    token: Some("vt".into()),
                     thumbnail: Some("https://i.example/t".into()),
                     width: 1280,
                     height: 720,
@@ -828,6 +941,7 @@ mod tests {
                 },
                 Attachment::Video {
                     video_id: 0,
+                    token: None,
                     thumbnail: None,
                     width: 0,
                     height: 0,
@@ -835,6 +949,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn picks_the_best_mp4() {
+        let r = video_play::Response {
+            mp4_144: Some("//cdn/144".into()),
+            mp4_360: Some("//cdn/360".into()),
+            mp4_720: Some("//cdn/720".into()),
+            ..video_play::Response::default()
+        };
+        assert_eq!(best_mp4(&r).as_deref(), Some("//cdn/720"));
+        assert_eq!(best_mp4(&video_play::Response::default()), None);
     }
 
     #[test]

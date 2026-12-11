@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -29,6 +30,7 @@ use crate::backend::{
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
 use crate::settings::{FONT_SIZES, ThemeChoice, UiSettings};
+use crate::video;
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
 use crate::{motion, palette, qr, rich};
 use gpui_kit::assets::IconName as Lucide;
@@ -396,6 +398,36 @@ struct LottieClip {
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
 
+/// The in-app video player: the downloaded file, the decoder, and what the controls show.
+struct VideoView {
+    /// Bumped on every opening and seek; tasks of an older session compare against it.
+    session: u64,
+    /// The message the video belongs to.
+    message_id: i64,
+    /// Sender and time shown in the top bar.
+    title: String,
+    /// Length in ms (0 while unknown).
+    duration_ms: i64,
+    /// Playback position in ms.
+    position_ms: i64,
+    /// Whether the user wants it playing.
+    playing: bool,
+    muted: bool,
+    volume: f32,
+    /// A download or the first frame is on its way.
+    loading: bool,
+    /// Bytes downloaded and the expected total, when known.
+    progress: Option<(u64, Option<u64>)>,
+    /// The downloaded file.
+    path: Option<PathBuf>,
+    /// Why playback is not possible.
+    error: Option<String>,
+    /// The decoder, once the file is ready.
+    player: Option<video::Player>,
+    /// The last frame was shown.
+    ended: bool,
+}
+
 /// The image format of downloaded bytes, by their signature.
 fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
     let head = &bytes[..bytes.len().min(256)];
@@ -549,6 +581,16 @@ pub struct AppView {
     viewer_image: Option<(String, u8, Arc<RenderImage>)>,
     /// Keyboard focus of the viewer (Escape, arrows, zoom keys).
     viewer_focus: FocusHandle,
+    /// The in-app video player, while open.
+    video: Option<VideoView>,
+    /// Bumped on every opening and seek of the player.
+    video_gen: u64,
+    /// The newest decoded frame, waiting for the next render to upload it.
+    video_pending: Option<video::Frame>,
+    /// The frame on screen.
+    video_frame: Option<Arc<RenderImage>>,
+    /// Keyboard focus of the player (Space, Esc, arrows, M).
+    video_focus: FocusHandle,
     /// The tray icon and window hiding.
     desktop: desktop::Desktop,
     /// This window, so a tray click can raise it on Linux as well as on Windows.
@@ -781,6 +823,11 @@ impl AppView {
             viewer: None,
             viewer_image: None,
             viewer_focus: cx.focus_handle(),
+            video: None,
+            video_gen: 0,
+            video_pending: None,
+            video_frame: None,
+            video_focus: cx.focus_handle(),
             section: Section::Chats,
             settings_page: SettingsPage::Account,
             ui,
@@ -908,6 +955,47 @@ impl AppView {
                 self.images.insert(url.clone(), ImageState::Failed);
                 self.remeasure_open_image(&url);
             }
+            UiEvent::VideoProgress {
+                message_id,
+                received,
+                total,
+            } => {
+                if let Some(video) = &mut self.video
+                    && video.message_id == message_id
+                    && video.player.is_none()
+                {
+                    video.progress = Some((received, total));
+                }
+            }
+            UiEvent::VideoReady { message_id, path } => {
+                let ready = self
+                    .video
+                    .as_mut()
+                    .filter(|video| video.message_id == message_id)
+                    .map(|video| {
+                        video.path = Some(path.clone());
+                        video.progress = None;
+                        video.loading = true;
+                        video.error = None;
+                        (video.session, video.position_ms)
+                    });
+                match ready {
+                    Some((session, start)) => self.start_video_session(session, start, cx),
+                    None => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+            UiEvent::VideoFailed { message_id, error } => {
+                if let Some(video) = &mut self.video
+                    && video.message_id == message_id
+                {
+                    video.loading = false;
+                    video.progress = None;
+                    video.error = Some(error);
+                    video.playing = false;
+                }
+            }
             UiEvent::LinkCard { url, card } => {
                 if let Some(Attachment::Share {
                     image: Some(image),
@@ -1012,6 +1100,8 @@ impl AppView {
             }
             UiEvent::LoggedOut => {
                 self.viewer = None;
+                self.video = None;
+                self.video_pending = None;
                 self.account = None;
                 self.section = Section::Chats;
                 self.settings_page = SettingsPage::Account;
@@ -4286,6 +4376,309 @@ impl AppView {
         cx.notify();
     }
 
+    /// Open the in-app player on one video of `chat_id`.
+    fn open_video(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        video_id: i64,
+        token: Option<String>,
+        duration_ms: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewer.is_some() {
+            self.viewer = None;
+            if let Some((_, _, image)) = self.viewer_image.take() {
+                let _ = window.drop_image(image);
+            }
+        }
+        self.video_gen = self.video_gen.wrapping_add(1);
+        let session = self.video_gen;
+        if let Some(image) = self.video_frame.take() {
+            let _ = window.drop_image(image);
+        }
+        self.video_pending = None;
+        let (sender, time) = self
+            .histories
+            .get(&chat_id)
+            .and_then(|history| history.messages.iter().find(|m| m.id == message_id))
+            .map(|m| {
+                (
+                    if m.out {
+                        "Вы".to_string()
+                    } else {
+                        m.sender.clone()
+                    },
+                    m.time,
+                )
+            })
+            .unwrap_or_else(|| (String::new(), 0));
+        let when = zoned(time, &jiff::tz::TimeZone::system())
+            .map(|z| z.strftime("%d.%m.%Y, %H:%M").to_string())
+            .unwrap_or_default();
+        let title = [sender.as_str(), when.as_str(), "Видео"]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.video = Some(VideoView {
+            session,
+            message_id,
+            title,
+            duration_ms: duration_ms.max(0),
+            position_ms: 0,
+            playing: true,
+            muted: false,
+            volume: 1.,
+            loading: true,
+            progress: None,
+            path: None,
+            error: None,
+            player: None,
+            ended: false,
+        });
+        self.menu_row = None;
+        self.video_focus.focus(window, cx);
+        if video_id == 0 {
+            if let Some(video) = &mut self.video {
+                video.loading = false;
+                video.playing = false;
+                video.error = Some("У этого видео нет идентификатора".into());
+            }
+        } else if self
+            .commands
+            .send(UiCommand::LoadVideo {
+                chat_id,
+                message_id,
+                video_id,
+                token,
+            })
+            .is_err()
+        {
+            if let Some(video) = &mut self.video {
+                video.loading = false;
+                video.playing = false;
+                video.error = Some("Клиент не запущен".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.video.as_ref().and_then(|video| video.path.clone());
+        self.video = None;
+        self.video_pending = None;
+        if let Some(image) = self.video_frame.take() {
+            let _ = window.drop_image(image);
+        }
+        // The player is dropped with `self.video`: FFmpeg has closed the file by now.
+        if let Some(path) = path {
+            let _ = std::fs::remove_file(path);
+        }
+        cx.notify();
+    }
+
+    /// Start (or restart) decoding at `start_ms` for the player in `session`.
+    fn start_video_session(&mut self, session: u64, start_ms: i64, cx: &mut Context<Self>) {
+        let Some(video) = &mut self.video else { return };
+        if video.session != session {
+            return;
+        }
+        let Some(path) = video.path.clone() else {
+            return;
+        };
+        video.player = None;
+        self.video_pending = None;
+        let duration = video.duration_ms;
+        let want_playing = video.playing;
+        let (muted, volume) = (video.muted, video.volume);
+        match video::Player::start(&path, start_ms, duration) {
+            Ok((player, mut frames)) => {
+                player.set_muted(muted);
+                player.set_volume(volume);
+                player.set_paused(!want_playing);
+                video.player = Some(player);
+                video.loading = true;
+                video.ended = false;
+                video.error = None;
+                video.position_ms = start_ms;
+                cx.spawn(async move |this, cx| {
+                    let mut seen = 0u64;
+                    while let Some(frame) = frames.recv().await {
+                        seen += 1;
+                        let updated = this.update(cx, |view, cx| {
+                            let Some(video) = &mut view.video else { return };
+                            if video.session != session {
+                                return;
+                            }
+                            if let Some(player) = &video.player {
+                                video.duration_ms = video.duration_ms.max(player.duration_ms());
+                            }
+                            view.video_pending = Some(frame);
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = this.update(cx, |view, cx| {
+                        let Some(video) = &mut view.video else { return };
+                        if video.session != session {
+                            return;
+                        }
+                        video.loading = false;
+                        if seen == 0 {
+                            video.error = Some(
+                                video
+                                    .player
+                                    .as_ref()
+                                    .and_then(video::Player::error)
+                                    .unwrap_or_else(|| "Видео не открылось".into()),
+                            );
+                            video.playing = false;
+                        } else {
+                            video.ended = true;
+                            video.playing = false;
+                            if video.duration_ms > 0 {
+                                video.position_ms = video.duration_ms;
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(error) => {
+                video.loading = false;
+                video.playing = false;
+                video.error = Some(error);
+            }
+        }
+    }
+
+    /// Take the newest decoded frame into the window's image atlas.
+    fn video_image(&mut self, window: &mut Window) -> Option<Arc<RenderImage>> {
+        if let Some(frame) = self.video_pending.take() {
+            let video::Frame {
+                width,
+                height,
+                rgba,
+                position_ms,
+            } = frame;
+            if let Some(buffer) =
+                image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba)
+            {
+                let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+                if let Some(old) = self.video_frame.replace(image) {
+                    let _ = window.drop_image(old);
+                }
+            }
+            if let Some(video) = &mut self.video {
+                video.position_ms = position_ms;
+                video.loading = false;
+            }
+        }
+        self.video_frame.clone()
+    }
+
+    fn toggle_video(&mut self, cx: &mut Context<Self>) {
+        let restart = {
+            let Some(video) = &mut self.video else { return };
+            if video.error.is_some() {
+                return;
+            }
+            if video.ended {
+                self.video_gen = self.video_gen.wrapping_add(1);
+                let session = self.video_gen;
+                video.session = session;
+                video.ended = false;
+                video.playing = true;
+                video.position_ms = 0;
+                Some(session)
+            } else {
+                video.playing = !video.playing;
+                if let Some(player) = &video.player {
+                    player.set_paused(!video.playing);
+                }
+                None
+            }
+        };
+        if let Some(session) = restart {
+            self.start_video_session(session, 0, cx);
+        }
+        cx.notify();
+    }
+
+    /// Seek to `at_ms`, restarting the decoders from there.
+    fn seek_video_ms(&mut self, at_ms: i64, cx: &mut Context<Self>) {
+        let restart = {
+            let Some(video) = &mut self.video else { return };
+            if video.path.is_none() || video.duration_ms <= 0 {
+                return;
+            }
+            let at = at_ms.clamp(0, video.duration_ms);
+            if at >= video.duration_ms {
+                video.player = None;
+                video.position_ms = video.duration_ms;
+                video.ended = true;
+                video.playing = false;
+                video.loading = false;
+                None
+            } else {
+                self.video_gen = self.video_gen.wrapping_add(1);
+                let session = self.video_gen;
+                video.session = session;
+                video.position_ms = at;
+                video.ended = false;
+                video.loading = true;
+                Some((session, at))
+            }
+        };
+        if let Some((session, at)) = restart {
+            self.start_video_session(session, at, cx);
+        }
+        cx.notify();
+    }
+
+    fn seek_video_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let Some(video) = &self.video else { return };
+        if video.duration_ms <= 0 {
+            return;
+        }
+        let at = (f64::from(fraction.clamp(0., 1.)) * video.duration_ms as f64).round() as i64;
+        self.seek_video_ms(at, cx);
+    }
+
+    fn toggle_video_muted(&mut self, cx: &mut Context<Self>) {
+        let Some(video) = &mut self.video else { return };
+        video.muted = !video.muted;
+        if let Some(player) = &video.player {
+            player.set_muted(video.muted);
+        }
+        cx.notify();
+    }
+
+    fn video_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        match key {
+            "escape" => self.close_video(window, cx),
+            "space" => self.toggle_video(cx),
+            "m" => self.toggle_video_muted(cx),
+            "left" | "right" => {
+                let Some(video) = &self.video else { return };
+                if video.duration_ms <= 0 {
+                    return;
+                }
+                let by = if key == "left" { -5_000 } else { 5_000 };
+                let at = (video.position_ms + by).clamp(0, video.duration_ms);
+                self.seek_video_ms(at, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
     /// The viewer's photo decoded and turned, decoded again only when the photo or the turn
     /// changes.
     fn viewer_frame(&mut self, window: &mut Window, cx: &App) -> Option<Arc<RenderImage>> {
@@ -4636,11 +5029,265 @@ impl AppView {
         )
     }
 
+    /// The in-app video player over the whole window: the picture, a progress track, play,
+    /// sound and close controls. Frames come from [`crate::video::Player`] already paced.
+    fn render_video(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        const TOP: f32 = 56.;
+        const BOTTOM: f32 = 72.;
+        const SIDE: f32 = 48.;
+        let frame = self.video_image(window);
+        let video = self.video.as_ref()?;
+        let light = gpui_kit::white();
+        let dim = light.opacity(0.65);
+        let title = video.title.clone();
+        let duration = video.duration_ms.max(0);
+        let position = video.position_ms.clamp(0, duration);
+        let playing = video.playing && !video.loading && video.error.is_none() && !video.ended;
+        let muted = video.muted;
+        let loading = video.loading;
+        let error = video.error.clone();
+        let progress = video.progress;
+        let path = video.path.clone();
+        let fraction = if duration > 0 {
+            position as f32 / duration as f32
+        } else {
+            0.
+        };
+        let area = ((vw - 2. * SIDE).max(100.), (vh - TOP - BOTTOM).max(100.));
+        let image_size = frame.as_ref().map_or((0., 0.), |image| {
+            let size = image.size(0);
+            (size.width.0 as f32, size.height.0 as f32)
+        });
+        let fit = fit_scale(image_size, area);
+        let (shown_w, shown_h) = (image_size.0 * fit, image_size.1 * fit);
+        let left = SIDE + (area.0 - shown_w) / 2.;
+        let top = TOP + (area.1 - shown_h) / 2.;
+        let progress_text = match progress {
+            Some((received, Some(total))) if total > 0 => {
+                format!("Загрузка видео… {}%", received.saturating_mul(100) / total)
+            }
+            Some((received, None)) => {
+                format!("Загрузка видео… {} МБ", received / (1024 * 1024))
+            }
+            _ => "Открытие видео…".to_string(),
+        };
+        let content = if let Some(error) = error {
+            let mut text = v_flex()
+                .max_w(px(560.))
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .text_color(light)
+                        .child("Видео не открылось"),
+                )
+                .child(div().text_sm().text_center().text_color(dim).child(error));
+            if let Some(path) = path {
+                text = text.child(
+                    div()
+                        .id("video-external")
+                        .px_4()
+                        .py_2()
+                        .rounded_full()
+                        .bg(light.opacity(0.14))
+                        .text_sm()
+                        .text_color(light)
+                        .cursor_pointer()
+                        .hover(|this| this.bg(light.opacity(0.22)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = video::open_external(&path)
+                                && let Some(video) = &mut this.video
+                            {
+                                video.error = Some(format!("Не удалось открыть: {e}"));
+                            }
+                            cx.notify();
+                        }))
+                        .child("Открыть в системном плеере"),
+                );
+            }
+            div()
+                .absolute()
+                .top(px(TOP))
+                .bottom(px(BOTTOM))
+                .left_0()
+                .right_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(text)
+                .into_any_element()
+        } else if let Some(frame) = frame {
+            div()
+                .id("video-picture")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(shown_w))
+                .h(px(shown_h))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx)))
+                .child(img(frame).size_full())
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let loading_overlay = if loading {
+            Some(
+                div()
+                    .absolute()
+                    .top(px(TOP))
+                    .bottom(px(BOTTOM))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_5()
+                            .py_4()
+                            .rounded(cx.theme().radius_tokens().lg)
+                            .bg(gpui_kit::black().opacity(0.55))
+                            .child(div().text_sm().text_color(light).child(progress_text))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(dim)
+                                    .child("Первый кадр появится через несколько секунд"),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+        let track_width = (vw - 2. * SIDE).max(100.);
+        let top_bar = h_flex()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(TOP))
+            .px_4()
+            .gap_4()
+            .items_center()
+            .justify_between()
+            .bg(gpui_kit::black().opacity(0.35))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(light)
+                    .truncate()
+                    .child(title),
+            )
+            .child(Self::viewer_button(
+                "video-close",
+                Lucide::X,
+                "Закрыть (Esc)",
+                |this, window, cx| this.close_video(window, cx),
+                cx,
+            ));
+        let track = div()
+            .id("video-progress")
+            .absolute()
+            .left(px(SIDE))
+            .bottom(px(56.))
+            .w(px(track_width))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    let x = f32::from(ev.position.x) - SIDE;
+                    this.seek_video_fraction(x / track_width, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(light.opacity(0.25))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(px(track_width * fraction.clamp(0., 1.)))
+                            .rounded_full()
+                            .bg(light),
+                    ),
+            );
+        let controls = h_flex()
+            .absolute()
+            .left(px(SIDE))
+            .right(px(SIDE))
+            .bottom(px(16.))
+            .h(px(40.))
+            .items_center()
+            .gap_3()
+            .child(Self::viewer_button(
+                "video-toggle",
+                if playing { Lucide::Pause } else { Lucide::Play },
+                if playing {
+                    "Пауза (Space)"
+                } else {
+                    "Играть (Space)"
+                },
+                |this, _, cx| this.toggle_video(cx),
+                cx,
+            ))
+            .child(div().text_xs().text_color(light).child(format!(
+                "{} / {}",
+                media_duration(position),
+                media_duration(duration)
+            )))
+            .child(div().flex_1())
+            .child(Self::viewer_button(
+                "video-sound",
+                if muted {
+                    Lucide::VolumeX
+                } else {
+                    Lucide::Volume2
+                },
+                "Звук (M)",
+                |this, _, cx| this.toggle_video_muted(cx),
+                cx,
+            ));
+        Some(
+            div()
+                .id("video")
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::black().opacity(0.97))
+                .track_focus(&self.video_focus)
+                .on_key_down(cx.listener(Self::video_key))
+                // Swallow pointer events that miss a control, so the chat under the player
+                // never reacts while a video is open.
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, _| {}))
+                .child(top_bar)
+                .child(content)
+                .children(loading_overlay)
+                .child(track)
+                .child(controls),
+        )
+    }
+
     /// Photos and videos of one message laid out as a grid ([`album::layout`]); returns its
     /// width with the element.
     fn album_view(
         &self,
         chat_id: i64,
+        message_id: i64,
         message_key: u64,
         items: &[&Attachment],
         cx: &mut Context<Self>,
@@ -4668,6 +5315,15 @@ impl AppView {
                     {
                         Some(url.clone())
                     }
+                    _ => None,
+                };
+                let video = match a {
+                    Attachment::Video {
+                        video_id,
+                        token,
+                        duration,
+                        ..
+                    } => Some((*video_id, token.clone(), *duration)),
                     _ => None,
                 };
                 let (url, duration) = match a {
@@ -4713,6 +5369,19 @@ impl AppView {
                     .when_some(photo_url, |this, url| {
                         this.on_click(cx.listener(move |this, _, window, cx| {
                             this.open_viewer(chat_id, &url, window, cx)
+                        }))
+                    })
+                    .when_some(video, |this, (video_id, token, duration)| {
+                        this.on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_video(
+                                chat_id,
+                                message_id,
+                                video_id,
+                                token.clone(),
+                                duration,
+                                window,
+                                cx,
+                            )
                         }))
                     })
                     .child(content)
@@ -4802,7 +5471,8 @@ impl AppView {
             .collect();
         let message_key =
             u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes());
-        let album = (!media.is_empty()).then(|| self.album_view(chat_id, message_key, &media, cx));
+        let album =
+            (!media.is_empty()).then(|| self.album_view(chat_id, m.id, message_key, &media, cx));
         let album_width = album.as_ref().map(|(w, _)| *w);
         let mut attachments: Vec<AnyElement> = album.map(|(_, e)| e).into_iter().collect();
         attachments.extend(
@@ -7942,6 +8612,11 @@ impl Render for AppView {
         self.chats_origin.set(list_scroll_px(&self.chats_list));
         self.history_glide_base = self.history_glide;
         self.chats_glide_base.set(self.chats_glide);
+        if self.video.is_none()
+            && let Some(image) = self.video_frame.take()
+        {
+            let _ = window.drop_image(image);
+        }
         self.sync_unread(window);
         let body: AnyElement = match &self.screen {
             Screen::Status(s) => Self::centered(
@@ -7989,12 +8664,14 @@ impl Render for AppView {
                     (me.clone(), chats.clone(), *selected, status.clone());
                 let viewer = self.render_viewer(window, cx);
                 let people = self.reaction_people_overlay(window, cx);
+                let video = self.render_video(window, cx);
                 div()
                     .size_full()
                     .relative()
                     .child(self.render_main(&me, &chats, selected, &status, window, cx))
                     .children(viewer)
                     .children(people)
+                    .children(video)
             }
             Screen::Error(e) => Self::centered(
                 v_flex()

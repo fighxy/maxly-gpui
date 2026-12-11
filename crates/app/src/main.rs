@@ -19,6 +19,7 @@ mod qr;
 mod rich;
 mod settings;
 mod trace;
+mod video;
 mod viewer;
 
 use std::borrow::Cow;
@@ -76,6 +77,9 @@ fn main() {
         instance::Claim::First(i) => Some(i),
         instance::Claim::Alone => None,
     };
+    if !demo {
+        video::clean_temp();
+    }
     let backend_started = std::time::Instant::now();
     let backend = match Backend::start(demo, walk) {
         Ok(b) => b,

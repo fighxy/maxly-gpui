@@ -274,16 +274,14 @@ fn works(path: &Path) -> bool {
             let _ = std::fs::set_permissions(path, permissions);
         }
     }
-    let Ok(mut child) = {
-        let mut command = Command::new(path);
-        command
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null());
-        hidden_console(&mut command);
-        command.spawn()
-    } else {
+    let mut command = Command::new(path);
+    command
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    hidden_console(&mut command);
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
     let deadline = Instant::now() + PROBE_TIMEOUT;

@@ -7749,7 +7749,7 @@ impl AppView {
     /// GPUI's Windows windows have no native caption, so this bar is the only place
     /// to drag, minimize, maximize and close the window. The buttons are the single
     /// set of window controls: no system title bar is drawn above them.
-    fn title_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn title_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let drag = cfg!(target_os = "linux");
         h_flex()
             .id("app-titlebar")

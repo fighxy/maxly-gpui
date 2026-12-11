@@ -6205,7 +6205,10 @@ impl AppView {
             .filter(|h| h.has_more && !h.messages.is_empty())
             .map(|h| h.loading_older);
         // The button sits above the transcript only while the first row is in view.
-        let at_top = self.history_list.logical_scroll_top().item_ix == 0;
+        // Only the very top, so the pill neither blinks in the middle of the first
+        // row nor moves the transcript while it is there.
+        let scroll_top = self.history_list.logical_scroll_top();
+        let at_top = scroll_top.item_ix == 0 && scroll_top.offset_in_item <= px(0.5);
         let notice = match history {
             Some(h) if h.loading => Some("Загрузка…".to_string()),
             Some(History { error: Some(e), .. }) => {
@@ -6276,21 +6279,29 @@ impl AppView {
                             )
                             .when(older_state.is_some() && at_top, |this| {
                                 let loading = older_state == Some(true);
+                                // Floating, so showing it neither shrinks the transcript
+                                // nor moves the rows the reader is looking at.
                                 this.child(
-                                    h_flex().w_full().justify_center().py_1().child(
-                                        Button::new("older")
-                                            .ghost()
-                                            .small()
-                                            .label(if loading {
-                                                "Загрузка…"
-                                            } else {
-                                                "Показать более ранние"
-                                            })
-                                            .disabled(loading)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.load_older(chat_id, cx)
-                                            })),
-                                    ),
+                                    h_flex()
+                                        .absolute()
+                                        .top(px(6.))
+                                        .left(px(0.))
+                                        .right(px(0.))
+                                        .justify_center()
+                                        .child(
+                                            Button::new("older")
+                                                .ghost()
+                                                .small()
+                                                .label(if loading {
+                                                    "Загрузка…"
+                                                } else {
+                                                    "Показать более ранние"
+                                                })
+                                                .disabled(loading)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.load_older(chat_id, cx)
+                                                })),
+                                        ),
                                 )
                             })
                             .child(

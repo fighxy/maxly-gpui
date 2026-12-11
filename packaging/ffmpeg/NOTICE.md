@@ -6,9 +6,10 @@ video frames and sound. The client does not link against FFmpeg.
 
 ## License
 
-FFmpeg is licensed under the GNU Lesser General Public License, version 2.1 or later
-(`COPYING.LGPLv2.1.txt`). The bundled builds are the `lgpl` (not `gpl`) variants from
-FFmpeg-Builds and contain no `--enable-gpl` or `--enable-nonfree` components.
+These builds are the `lgpl` variants from FFmpeg-Builds. `ffmpeg -L` in them reports the GNU
+Lesser General Public License, version 3 or later; `COPYING.LGPLv3.txt` and the GPLv3 text it
+incorporates (`COPYING.GPLv3.txt`) are next to this notice. The builds are not `--enable-gpl`
+builds.
 
 The executable is a separate file: you may replace it with your own FFmpeg build, as long as it
 supports the `pam` muxer, the `s16le` muxer, H.264/AAC decoding and the usual MP4 demuxer.
@@ -25,6 +26,6 @@ Both builds come from the pinned FFmpeg-Builds autobuild
 | `ffmpeg-n9.1-34-g0cad0744d7-linux64-lgpl-9.1.tar.xz` | `97b7c9a959ce10b41367a89b1d79e7d7941e2b6d924738ecfb13e74ce7643001` |
 
 FFmpeg source: https://ffmpeg.org/download.html and https://git.ffmpeg.org/ffmpeg.git
-(tag `n9.1`). Build scripts and the full license text: the FFmpeg-Builds repository above.
+(tag `n9.1`). Build scripts and the full configuration: the FFmpeg-Builds repository above.
 
 On request the exact sources and build scripts used for any distributed binary are available.

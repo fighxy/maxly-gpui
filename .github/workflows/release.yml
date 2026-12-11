@@ -59,7 +59,8 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $exe.FullName dist\ffmpeg.exe
           Copy-Item packaging\ffmpeg\NOTICE.md dist\FFMPEG-NOTICE.md
-          Copy-Item packaging\ffmpeg\COPYING.LGPLv2.1.txt dist\COPYING.LGPLv2.1.txt
+          Copy-Item packaging\ffmpeg\COPYING.LGPLv3.txt dist\COPYING.LGPLv3.txt
+          Copy-Item packaging\ffmpeg\COPYING.GPLv3.txt dist\COPYING.GPLv3.txt
 
       - name: Package
         shell: pwsh
@@ -110,7 +111,8 @@ jobs:
           cp ffmpeg-bundle/bin/ffmpeg dist/ffmpeg
           chmod +x dist/ffmpeg
           cp packaging/ffmpeg/NOTICE.md dist/FFMPEG-NOTICE.md
-          cp packaging/ffmpeg/COPYING.LGPLv2.1.txt dist/COPYING.LGPLv2.1.txt
+          cp packaging/ffmpeg/COPYING.LGPLv3.txt dist/COPYING.LGPLv3.txt
+          cp packaging/ffmpeg/COPYING.GPLv3.txt dist/COPYING.GPLv3.txt
 
       - name: Package
         run: |

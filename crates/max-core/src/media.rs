@@ -633,9 +633,17 @@ pub async fn video_url(
 
 /// The best progressive MP4 in a `VIDEO_PLAY` answer, best first.
 fn best_mp4(r: &video_play::Response) -> Option<String> {
-    [&r.mp4_720, &r.mp4_480, &r.mp4_360, &r.mp4_240, &r.mp4_144]
-        .into_iter()
-        .find_map(|url| url.clone())
+    [
+        r.mp4_720.as_ref(),
+        r.mp4_480.as_ref(),
+        r.mp4_360.as_ref(),
+        r.mp4_240.as_ref(),
+        r.mp4_144.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .cloned()
 }
 
 /// Ask the server to transcribe a voice message (`TRANSCRIBE_MEDIA` 202).

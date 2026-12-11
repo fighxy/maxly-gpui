@@ -4530,7 +4530,10 @@ impl AppView {
                                 return;
                             }
                             if let Some(player) = &video.player {
-                                video.duration_ms = video.duration_ms.max(player.duration_ms());
+                                let reported = player.duration_ms();
+                                if reported > 0 {
+                                    video.duration_ms = reported;
+                                }
                             }
                             view.video_pending = Some(frame);
                             cx.notify();

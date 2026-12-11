@@ -25,6 +25,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// Distinguishes repeated downloads of the same video into different temporary files.
 static VIDEO_REQUEST: AtomicU64 = AtomicU64::new(0);
 
+/// A two-second clip with a tone: the demo opens it in the video player without a network.
+const DEMO_VIDEO: &[u8] = include_bytes!("../assets/demo-video.mp4");
+
 /// What the UI shows next.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -1084,9 +1087,16 @@ async fn demo_flow(
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
             UiCommand::Typing { .. } => {}
             UiCommand::LoadVideo { message_id, .. } => {
-                let _ = ui.send(UiEvent::VideoFailed {
-                    message_id,
-                    error: "В демо видео нет файла".into(),
+                let path = std::env::temp_dir().join(format!(
+                    "maxly-video-demo-{}-{message_id}.mp4",
+                    std::process::id()
+                ));
+                let _ = ui.send(match std::fs::write(&path, DEMO_VIDEO) {
+                    Ok(()) => UiEvent::VideoReady { message_id, path },
+                    Err(e) => UiEvent::VideoFailed {
+                        message_id,
+                        error: format!("Демо-видео не записалось: {e}"),
+                    },
                 });
             }
             UiCommand::FetchImage(_)

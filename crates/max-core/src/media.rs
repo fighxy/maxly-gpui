@@ -324,7 +324,10 @@ impl Http {
             warn!(host = %host, max, "download is too large");
             return Err(CoreError::Http(format!("{url}: larger than {max} bytes")));
         }
-        let mut file = std::fs::File::create(path)
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
             .map_err(|e| CoreError::Http(format!("cannot create {}: {e}", path.display())))?;
         let mut received = 0u64;
         loop {

@@ -1088,8 +1088,9 @@ async fn demo_flow(
             UiCommand::Typing { .. } => {}
             UiCommand::LoadVideo { message_id, .. } => {
                 let path = std::env::temp_dir().join(format!(
-                    "maxly-video-demo-{}-{message_id}.mp4",
-                    std::process::id()
+                    "maxly-video-demo-{}-{message_id}-{}.mp4",
+                    std::process::id(),
+                    VIDEO_REQUEST.fetch_add(1, Ordering::Relaxed)
                 ));
                 let _ = ui.send(match std::fs::write(&path, DEMO_VIDEO) {
                     Ok(()) => UiEvent::VideoReady { message_id, path },

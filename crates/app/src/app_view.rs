@@ -93,8 +93,8 @@ const TYPING_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
 /// The least time between two typing notices we send for one chat.
 const TYPING_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The profile panel's width beside the chat, in pixels.
-const PROFILE_W: f32 = 320.;
+/// The width of the info page's content column, in pixels.
+const INFO_COLUMN_W: f32 = 640.;
 
 /// The account panel: active sessions and logout.
 #[derive(Default)]
@@ -136,6 +136,28 @@ enum SettingsPage {
     Data,
     /// Version and what the client does not send.
     About,
+}
+
+/// The page filling the column beside the chat list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatPage {
+    /// The conversation itself.
+    Chat,
+    /// The full-screen "Инфо" page of the open chat.
+    Info,
+}
+
+/// A tab of the info page's shared media.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InfoTab {
+    /// Photos and videos.
+    Media,
+    /// Documents.
+    Files,
+    /// Voice messages.
+    Voice,
+    /// Links from the messages.
+    Links,
 }
 
 impl SettingsPage {
@@ -655,8 +677,10 @@ pub struct AppView {
     archived: Vec<ChatRow>,
     /// The contact whose card is shown.
     contact_selected: Option<i64>,
-    /// The profile panel is shown beside the open chat.
-    profile_open: bool,
+    /// Which page fills the view beside the chat list.
+    page: ChatPage,
+    /// The tab picked on the info page.
+    info_tab: InfoTab,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -867,7 +891,8 @@ impl AppView {
             folder: None,
             archived: Vec::new(),
             contact_selected: None,
-            profile_open: false,
+            page: ChatPage::Chat,
+            info_tab: InfoTab::Media,
             _subscriptions: subscriptions,
         }
     }
@@ -1142,7 +1167,7 @@ impl AppView {
                 self.folder = None;
                 self.archived.clear();
                 self.contact_selected = None;
-                self.profile_open = false;
+                self.page = ChatPage::Chat;
                 self.compose = None;
                 self.pinned = None;
                 self.transcripts.clear();
@@ -1257,7 +1282,7 @@ impl AppView {
                     chats.retain(|c| c.id != chat_id);
                     if *selected == Some(chat_id) {
                         *selected = None;
-                        self.profile_open = false;
+                        self.page = ChatPage::Chat;
                     }
                 }
                 self.histories.remove(&chat_id);
@@ -1421,7 +1446,7 @@ impl AppView {
                         row.unread = 0;
                     }
                 }
-                self.profile_open = false;
+                self.page = ChatPage::Chat;
                 self.server_search = None;
                 self.server_search_loading = false;
                 let h = self.histories.entry(chat_id).or_default();
@@ -2614,13 +2639,13 @@ impl AppView {
             row.unread = 0;
         }
         let kind = chats.iter().find(|c| c.id == chat_id).map(|c| c.kind);
-        if self.profile_open
+        if self.page == ChatPage::Info
             && matches!(kind, Some(ChatKind::Group | ChatKind::Channel))
             && self.members_chat != Some(chat_id)
         {
             let _ = self.commands.send(UiCommand::LoadMembers { chat_id });
         }
-        if self.profile_open
+        if self.page == ChatPage::Info
             && matches!(kind, Some(ChatKind::Group | ChatKind::Channel))
             && self.invite_links_chat != Some(chat_id)
         {
@@ -6523,7 +6548,7 @@ impl AppView {
                             *selected = None;
                         }
                         this.history_for = None;
-                        this.profile_open = false;
+                        this.page = ChatPage::Chat;
                         this.emoji_open = false;
                         this.sticker_open = false;
                         this.compose = None;
@@ -6543,11 +6568,18 @@ impl AppView {
                     .rounded(cx.theme().radius)
                     .hover(|this| this.bg(cx.theme().secondary_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.profile_open = !this.profile_open;
-                        if this.profile_open && load_members && this.members_chat != Some(chat_id) {
+                        this.page = if this.page == ChatPage::Info {
+                            ChatPage::Chat
+                        } else {
+                            ChatPage::Info
+                        };
+                        if this.page == ChatPage::Info
+                            && load_members
+                            && this.members_chat != Some(chat_id)
+                        {
                             let _ = this.commands.send(UiCommand::LoadMembers { chat_id });
                         }
-                        if this.profile_open
+                        if this.page == ChatPage::Info
                             && load_members
                             && this.invite_links_chat != Some(chat_id)
                         {
@@ -6587,19 +6619,288 @@ impl AppView {
             )
     }
 
-    /// The profile panel traveling to its full width. Its content stays laid
-    /// out at that width, so nothing rewraps while the panel travels.
-    fn profile_panel(&self, chat: &ChatRow, progress: f32, cx: &mut Context<Self>) -> Div {
-        div()
+    /// The full-screen "Инфо" page of the open chat: a header, the profile card,
+    /// and the tabs over the chat's shared media.
+    fn render_info(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .flex_1()
+            .min_w_0()
             .h_full()
-            .flex_shrink_0()
-            .w(px(PROFILE_W * progress.clamp(0., 1.)))
-            .overflow_hidden()
-            .opacity(progress.clamp(0., 1.))
-            .child(self.render_profile(chat, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(
+                        Button::new("info-back")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::ArrowLeft)
+                            .tooltip("К чату")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = ChatPage::Chat;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(div().font_semibold().child("Инфо"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(chat.title.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("info-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .bg(cx.theme().muted)
+                    .child(
+                        h_flex().w_full().justify_center().px_4().py_6().child(
+                            v_flex()
+                                .w(px(INFO_COLUMN_W))
+                                .max_w_full()
+                                .gap_3()
+                                .child(self.render_profile(chat, cx))
+                                .child(self.info_tabs(chat.id, cx)),
+                        ),
+                    ),
+            )
     }
 
-    /// The chat's profile beside the history: photo, title, members, description, link.
+    /// The tabs over the chat's shared media, and the picked one's contents.
+    fn info_tabs(&self, chat_id: i64, cx: &mut Context<Self>) -> Div {
+        let messages = self
+            .histories
+            .get(&chat_id)
+            .map(|h| h.messages.as_slice())
+            .unwrap_or(&[]);
+        let mut media: Vec<AnyElement> = Vec::new();
+        let mut files: Vec<AnyElement> = Vec::new();
+        let mut voice: Vec<AnyElement> = Vec::new();
+        let mut links: Vec<AnyElement> = Vec::new();
+        let mut link_ix = 0u64;
+        for message in messages {
+            for attachment in &message.attachments {
+                match attachment {
+                    Attachment::Photo { url, .. } => {
+                        media.push(Self::info_thumb(self.images.get(url), false, None, cx));
+                    }
+                    Attachment::Video {
+                        thumbnail,
+                        duration,
+                        ..
+                    } => {
+                        media.push(Self::info_thumb(
+                            thumbnail.as_ref().and_then(|thumb| self.images.get(thumb)),
+                            true,
+                            Some(media_duration(*duration)),
+                            cx,
+                        ));
+                    }
+                    Attachment::File { name, size, .. } => {
+                        files.push(Self::info_line(
+                            Lucide::Paperclip,
+                            format!("{name} · {}", human_size(*size)),
+                            cx,
+                        ));
+                    }
+                    Attachment::Audio { duration, .. } => {
+                        voice.push(Self::info_line(Lucide::Mic, media_duration(*duration), cx));
+                    }
+                    Attachment::Share { url, title, .. } => {
+                        let label = if title.is_empty() {
+                            url.clone()
+                        } else {
+                            title.clone()
+                        };
+                        links.push(Self::info_line(Lucide::Reply, label, cx));
+                    }
+                    _ => {}
+                }
+            }
+            for url in uncovered_max_links(message) {
+                let copy = url.clone();
+                links.push(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .py_1()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().text_sm().truncate().child(url))
+                        .child(
+                            Button::new(("info-link-copy", link_ix))
+                                .ghost()
+                                .xsmall()
+                                .label("Копировать")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                    if let Screen::Main { status, .. } = &mut this.screen {
+                                        *status = Some("Ссылка скопирована".into());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+                link_ix += 1;
+            }
+        }
+        let tabs = [
+            (InfoTab::Media, "Медиа"),
+            (InfoTab::Files, "Файлы"),
+            (InfoTab::Voice, "Голосовые"),
+            (InfoTab::Links, "Ссылки"),
+        ];
+        let body = match self.info_tab {
+            InfoTab::Media => Self::info_grid(media, "Медиа пока нет", cx),
+            InfoTab::Files => Self::info_list(files, "Файлов пока нет", cx),
+            InfoTab::Voice => Self::info_list(voice, "Голосовых пока нет", cx),
+            InfoTab::Links => Self::info_list(links, "Ссылок пока нет", cx),
+        };
+        v_flex()
+            .w_full()
+            .rounded(px(14.))
+            .bg(cx.theme().background)
+            .overflow_hidden()
+            .child(h_flex().w_full().gap_1().px_3().pt_3().children(
+                tabs.into_iter().enumerate().map(|(i, (tab, label))| {
+                    let active = self.info_tab == tab;
+                    Button::new(("info-tab", i as u64))
+                        .small()
+                        .when(active, |this| this.primary())
+                        .when(!active, |this| this.ghost())
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.info_tab = tab;
+                            cx.notify();
+                        }))
+                }),
+            ))
+            .child(body)
+    }
+
+    /// One tile of the info page's media grid.
+    fn info_thumb(
+        image: Option<&ImageState>,
+        video: bool,
+        length: Option<String>,
+        cx: &App,
+    ) -> AnyElement {
+        let size = 92.;
+        if let Some(ImageState::Ready(image)) = image {
+            return div()
+                .w(px(size))
+                .h(px(size))
+                .flex_shrink_0()
+                .rounded(px(10.))
+                .overflow_hidden()
+                .child(
+                    img(image.clone())
+                        .size(px(size))
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element();
+        }
+        let icon = if video {
+            Lucide::Play
+        } else {
+            Lucide::Paperclip
+        };
+        v_flex()
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .rounded(px(10.))
+            .bg(cx.theme().muted)
+            .child(
+                Icon::new(icon)
+                    .size_5()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .when_some(length, |this, length| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(length),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// One row of the info page's lists.
+    fn info_line(icon: Lucide, text: String, cx: &App) -> AnyElement {
+        h_flex()
+            .w_full()
+            .gap_2()
+            .py_1()
+            .items_center()
+            .child(
+                Icon::new(icon)
+                    .size_5()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(div().min_w_0().text_sm().truncate().child(text))
+            .into_any_element()
+    }
+
+    /// The media grid, or a note when it is empty.
+    fn info_grid(items: Vec<AnyElement>, empty: &str, cx: &App) -> AnyElement {
+        if items.is_empty() {
+            return Self::info_empty(empty, cx);
+        }
+        h_flex()
+            .w_full()
+            .p_4()
+            .flex_wrap()
+            .gap_2()
+            .children(items)
+            .into_any_element()
+    }
+
+    /// A vertical list of rows, or a note when it is empty.
+    fn info_list(items: Vec<AnyElement>, empty: &str, cx: &App) -> AnyElement {
+        if items.is_empty() {
+            return Self::info_empty(empty, cx);
+        }
+        v_flex()
+            .w_full()
+            .p_4()
+            .gap_1()
+            .children(items)
+            .into_any_element()
+    }
+
+    /// The note shown by an empty tab of the info page.
+    fn info_empty(text: &str, cx: &App) -> AnyElement {
+        div()
+            .w_full()
+            .p_4()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(text.to_string())
+            .into_any_element()
+    }
+
+    /// The chat's card on the info page: photo, actions, members, description, link.
     fn render_profile(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let chat_id = chat.id;
@@ -6612,62 +6913,62 @@ impl AppView {
         let subtitle = chat.members_line().unwrap_or_else(|| kind.to_string());
         let link = chat.link.clone();
         v_flex()
-            .w(px(PROFILE_W))
-            .h_full()
-            .flex_shrink_0()
-            .border_l_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(div().font_semibold().child("Информация"))
-                    .child(
-                        Button::new("profile-close")
-                            .ghost()
-                            .small()
-                            .icon(Lucide::X)
-                            .tooltip("Скрыть панель")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.profile_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .w_full()
+            .rounded(px(14.))
+            .bg(cx.theme().background)
+            .p_4()
+            .gap_4()
             .child(
                 v_flex()
-                    .id("profile")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .gap_4()
+                    .items_center()
+                    .gap_2()
+                    .child(self.avatar(&chat.title, chat.avatar.as_ref(), 90., cx))
                     .child(
-                        v_flex()
-                            .items_center()
+                        div()
+                            .text_lg()
+                            .font_semibold()
+                            .text_center()
+                            .child(chat.title.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
                             .gap_2()
-                            .child(self.avatar(&chat.title, chat.avatar.as_ref(), 96., cx))
                             .child(
-                                div()
-                                    .text_lg()
-                                    .font_semibold()
-                                    .text_center()
-                                    .child(chat.title.clone()),
+                                v_flex()
+                                    .id("info-write")
+                                    .flex_1()
+                                    .items_center()
+                                    .gap_1()
+                                    .py_2()
+                                    .rounded(px(12.))
+                                    .bg(cx.theme().muted)
+                                    .hover(|this| this.bg(cx.theme().secondary_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.page = ChatPage::Chat;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(Lucide::MessageCircle)
+                                            .size_5()
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(div().text_xs().child("Написать")),
                             )
                             .when(
                                 matches!(chat.kind, ChatKind::Group | ChatKind::Channel),
                                 |this| {
                                     let current = chat.title.clone();
                                     this.child(
-                                        Button::new("chat-rename")
-                                            .outline()
-                                            .small()
-                                            .label("Переименовать")
+                                        v_flex()
+                                            .id("info-rename")
+                                            .flex_1()
+                                            .items_center()
+                                            .gap_1()
+                                            .py_2()
+                                            .rounded(px(12.))
+                                            .bg(cx.theme().muted)
+                                            .hover(|this| this.bg(cx.theme().secondary_hover))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.ask_rename_chat(
                                                     chat_id,
@@ -6675,251 +6976,229 @@ impl AppView {
                                                     window,
                                                     cx,
                                                 )
-                                            })),
+                                            }))
+                                            .child(
+                                                Icon::new(Lucide::Pencil)
+                                                    .size_5()
+                                                    .text_color(cx.theme().primary),
+                                            )
+                                            .child(div().text_xs().child("Переименовать")),
                                     )
                                 },
-                            )
-                            .child(div().text_sm().text_color(muted).child(subtitle)),
+                            ),
                     )
-                    .when(!chat.description.is_empty(), |this| {
-                        this.child(Self::info_row("Описание", chat.description.clone(), cx))
-                    })
-                    .when(!link.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_1()
-                                .child(Self::info_row("Ссылка", link.clone(), cx))
-                                .child(
-                                    h_flex().child(
-                                        Button::new("profile-copy-link")
-                                            .outline()
-                                            .small()
-                                            .label("Копировать ссылку")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    link.clone(),
-                                                ));
-                                                if let Screen::Main { status, .. } =
-                                                    &mut this.screen
-                                                {
-                                                    *status = Some("Ссылка скопирована".into());
-                                                }
-                                                cx.notify();
+                    .child(div().text_sm().text_color(muted).child(subtitle)),
+            )
+            .when(!chat.description.is_empty(), |this| {
+                this.child(Self::info_row("Описание", chat.description.clone(), cx))
+            })
+            .when(!link.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .child(Self::info_row("Ссылка", link.clone(), cx))
+                        .child(
+                            h_flex().child(
+                                Button::new("profile-copy-link")
+                                    .outline()
+                                    .small()
+                                    .label("Копировать ссылку")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            link.clone(),
+                                        ));
+                                        if let Screen::Main { status, .. } = &mut this.screen {
+                                            *status = Some("Ссылка скопирована".into());
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+            })
+            .when(chat.members.is_some(), |this| {
+                this.child(Self::info_row("Тип", kind.to_string(), cx))
+            })
+            .when(
+                self.members_chat == Some(chat.id) && !self.members.is_empty(),
+                |this| {
+                    this.child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("Участники: {}", self.members.len())),
+                                    )
+                                    .child(
+                                        Button::new("member-add")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Lucide::Plus)
+                                            .label("Добавить")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.ask_add_member(chat_id, window, cx)
                                             })),
                                     ),
-                                ),
-                        )
-                    })
-                    .when(chat.members.is_some(), |this| {
-                        this.child(Self::info_row("Тип", kind.to_string(), cx))
-                    })
-                    .when(
-                        self.members_chat == Some(chat.id) && !self.members.is_empty(),
-                        |this| {
-                            this.child(
-                                v_flex()
+                            )
+                            .children(self.members.iter().take(50).map(|member| {
+                                let member_id = member.id;
+                                h_flex()
                                     .gap_2()
+                                    .items_center()
+                                    .child(self.avatar(
+                                        &member.name,
+                                        member.avatar.as_ref(),
+                                        28.,
+                                        cx,
+                                    ))
                                     .child(
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(div().text_xs().text_color(muted).child(
-                                                format!("Участники: {}", self.members.len()),
-                                            ))
-                                            .child(
-                                                Button::new("member-add")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(Lucide::Plus)
-                                                    .label("Добавить")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.ask_add_member(chat_id, window, cx)
-                                                        },
-                                                    )),
-                                            ),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .truncate()
+                                            .child(member.name.clone()),
                                     )
-                                    .children(self.members.iter().take(50).map(|member| {
-                                        let member_id = member.id;
+                                    .child(
+                                        Button::new(("member-admin", member_id as u64))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("A+")
+                                            .tooltip("Сделать админом")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_admin(chat_id, member_id, true, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("member-unadmin", member_id as u64))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("A−")
+                                            .tooltip("Снять админа")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_admin(chat_id, member_id, false, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("member-remove", member_id as u64))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Lucide::X)
+                                            .tooltip("Удалить из чата")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_member(chat_id, member_id, cx)
+                                            })),
+                                    )
+                                    .into_any_element()
+                            })),
+                    )
+                },
+            )
+            .when(
+                matches!(chat.kind, ChatKind::Group | ChatKind::Channel),
+                |this| {
+                    let channel = chat.kind == ChatKind::Channel;
+                    this.child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Ссылки-приглашения"),
+                                    )
+                                    .child(
+                                        Button::new("invite-create")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Создать")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.create_invite_link(chat_id, channel, cx)
+                                            })),
+                                    ),
+                            )
+                            .when(self.invite_links_chat == Some(chat_id), |this| {
+                                if self.invite_links_loading {
+                                    this.child(div().text_sm().text_color(muted).child("Загрузка…"))
+                                } else if self.invite_links.is_empty() {
+                                    this.child(
+                                        div().text_sm().text_color(muted).child("Ссылок пока нет."),
+                                    )
+                                } else {
+                                    this.children(self.invite_links.iter().map(|link| {
+                                        let id = link.id;
+                                        let url = link.link.clone();
+                                        let copy_url = url.clone();
+                                        let label = if link.title.is_empty() {
+                                            url
+                                        } else {
+                                            format!("{} — {url}", link.title)
+                                        };
                                         h_flex()
                                             .gap_2()
                                             .items_center()
-                                            .child(self.avatar(
-                                                &member.name,
-                                                member.avatar.as_ref(),
-                                                28.,
-                                                cx,
-                                            ))
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .text_sm()
                                                     .truncate()
-                                                    .child(member.name.clone()),
+                                                    .child(label),
                                             )
                                             .child(
-                                                Button::new(("member-admin", member_id as u64))
+                                                Button::new(("invite-copy", id as u64))
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("A+")
-                                                    .tooltip("Сделать админом")
+                                                    .label("Копировать")
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            this.set_admin(
-                                                                chat_id, member_id, true, cx,
-                                                            )
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copy_url.clone(),
+                                                                ),
+                                                            );
+                                                            if let Screen::Main { status, .. } =
+                                                                &mut this.screen
+                                                            {
+                                                                *status = Some(
+                                                                    "Ссылка скопирована".into(),
+                                                                );
+                                                            }
+                                                            cx.notify();
                                                         },
                                                     )),
                                             )
                                             .child(
-                                                Button::new(("member-unadmin", member_id as u64))
+                                                Button::new(("invite-delete", id as u64))
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("A−")
-                                                    .tooltip("Снять админа")
+                                                    .label("Удалить")
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            this.set_admin(
-                                                                chat_id, member_id, false, cx,
-                                                            )
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("member-remove", member_id as u64))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(Lucide::X)
-                                                    .tooltip("Удалить из чата")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.remove_member(
-                                                                chat_id, member_id, cx,
+                                                            this.delete_invite_link(
+                                                                chat_id, channel, id, cx,
                                                             )
                                                         },
                                                     )),
                                             )
                                             .into_any_element()
-                                    })),
-                            )
-                        },
+                                    }))
+                                }
+                            }),
                     )
-                    .when(
-                        matches!(chat.kind, ChatKind::Group | ChatKind::Channel),
-                        |this| {
-                            let channel = chat.kind == ChatKind::Channel;
-                            this.child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child("Ссылки-приглашения"),
-                                            )
-                                            .child(
-                                                Button::new("invite-create")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Создать")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.create_invite_link(
-                                                                chat_id, channel, cx,
-                                                            )
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .when(self.invite_links_chat == Some(chat_id), |this| {
-                                        if self.invite_links_loading {
-                                            this.child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(muted)
-                                                    .child("Загрузка…"),
-                                            )
-                                        } else if self.invite_links.is_empty() {
-                                            this.child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(muted)
-                                                    .child("Ссылок пока нет."),
-                                            )
-                                        } else {
-                                            this.children(self.invite_links.iter().map(|link| {
-                                                let id = link.id;
-                                                let url = link.link.clone();
-                                                let copy_url = url.clone();
-                                                let label = if link.title.is_empty() {
-                                                    url
-                                                } else {
-                                                    format!("{} — {url}", link.title)
-                                                };
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_sm()
-                                                            .truncate()
-                                                            .child(label),
-                                                    )
-                                                    .child(
-                                                        Button::new(("invite-copy", id as u64))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Копировать")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        ClipboardItem::new_string(
-                                                                            copy_url.clone(),
-                                                                        ),
-                                                                    );
-                                                                    if let Screen::Main {
-                                                                        status,
-                                                                        ..
-                                                                    } = &mut this.screen
-                                                                    {
-                                                                        *status = Some(
-                                                                            "Ссылка скопирована"
-                                                                                .into(),
-                                                                        );
-                                                                    }
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(("invite-delete", id as u64))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Удалить")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.delete_invite_link(
-                                                                        chat_id, channel, id, cx,
-                                                                    )
-                                                                },
-                                                            )),
-                                                    )
-                                                    .into_any_element()
-                                            }))
-                                        }
-                                    }),
-                            )
-                        },
-                    ),
+                },
             )
     }
 
@@ -7387,22 +7666,16 @@ impl AppView {
                 |this| this.child(self.folder_tabs(cx)),
             )
             .child(div().flex_1().min_h_0().overflow_hidden().child(list));
-        // The profile panel keeps the chat's data while it is closed, so it
-        // plays both directions: it travels to its width, content clipped.
-        let profile = motion::presence("profile-panel", self.profile_open, window, cx);
         let content = match self.section {
             Section::Chats => match selected.and_then(|id| chats.iter().find(|c| c.id == id)) {
-                Some(chat) => {
-                    let mut pane = h_flex()
+                Some(chat) => match self.page {
+                    ChatPage::Info => self.render_info(chat, cx),
+                    ChatPage::Chat => div()
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .child(self.render_chat(chat, window, cx));
-                    if profile.should_render() {
-                        pane = pane.child(self.profile_panel(chat, profile.progress, cx));
-                    }
-                    pane
-                }
+                        .child(self.render_chat(chat, window, cx)),
+                },
                 None => Self::placeholder("Выберите чат", None, cx),
             },
             Section::Contacts => self.contact_card(cx),

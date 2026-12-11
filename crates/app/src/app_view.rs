@@ -7744,6 +7744,128 @@ impl AppView {
             .child(content)
     }
 
+    /// The window's own title bar: the app mark, the title, and the window buttons.
+    ///
+    /// GPUI's Windows windows have no native caption, so this bar is the only place
+    /// to drag, minimize, maximize and close the window. The buttons are the single
+    /// set of window controls: no system title bar is drawn above them.
+    fn title_bar(&self, cx: &mut Context<Self>) -> Div {
+        let drag = cfg!(target_os = "linux");
+        h_flex()
+            .id("app-titlebar")
+            .w_full()
+            .h(px(40.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .pl_3()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(cx.theme().primary)
+                    .text_color(cx.theme().primary_foreground)
+                    .text_xs()
+                    .font_semibold()
+                    .child("M"),
+            )
+            .child(
+                h_flex()
+                    .id("titlebar-drag")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .when(drag, |this| {
+                        this.on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_move();
+                        })
+                        .on_double_click(|_, window, _| window.zoom_window())
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .truncate()
+                            .child(self.title.clone()),
+                    ),
+            )
+            .child(Self::window_button(
+                "titlebar-min",
+                WindowControlArea::Min,
+                false,
+                cx,
+            ))
+            .child(Self::window_button(
+                "titlebar-max",
+                WindowControlArea::Max,
+                false,
+                cx,
+            ))
+            .child(Self::window_button(
+                "titlebar-close",
+                WindowControlArea::Close,
+                true,
+                cx,
+            ))
+    }
+
+    /// One button of the title bar: minimize, maximize, or close.
+    fn window_button(
+        id: &'static str,
+        area: WindowControlArea,
+        close: bool,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let fg = cx.theme().foreground;
+        let glyph: AnyElement = match area {
+            WindowControlArea::Min => div().w(px(10.)).h(px(1.)).bg(fg).into_any_element(),
+            WindowControlArea::Max => div()
+                .w(px(10.))
+                .h(px(10.))
+                .border_1()
+                .border_color(fg)
+                .into_any_element(),
+            WindowControlArea::Close => Icon::new(Lucide::X)
+                .size_5()
+                .text_color(fg)
+                .into_any_element(),
+            WindowControlArea::Drag => div().into_any_element(),
+        };
+        h_flex()
+            .id(id)
+            .w(px(46.))
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .window_control_area(area)
+            .hover(move |this| {
+                if close {
+                    this.bg(cx.theme().danger)
+                } else {
+                    this.bg(cx.theme().secondary_hover)
+                }
+            })
+            .when(cfg!(target_os = "linux"), |this| {
+                this.on_click(move |_, window, _| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => window.remove_window(),
+                    WindowControlArea::Drag => {}
+                })
+            })
+            .child(glyph)
+    }
+
     /// The navigation rail: chats, calls, contacts, and settings at the bottom.
     fn rail(&self, unread: i32, cx: &mut Context<Self>) -> Div {
         v_flex()
@@ -9184,15 +9306,7 @@ impl Render for AppView {
         // place to drag, minimize, maximize and close it.
         v_flex()
             .size_full()
-            .child(
-                TitleBar::new().child(
-                    div()
-                        .px_3()
-                        .text_sm()
-                        .font_semibold()
-                        .child(self.title.clone()),
-                ),
-            )
+            .child(self.title_bar(cx))
             .child(div().flex_1().min_h_0().w_full().opacity(fade).child(body))
             .into_any_element()
     }

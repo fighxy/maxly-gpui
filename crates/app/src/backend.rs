@@ -3,6 +3,7 @@
 //! same screens on made-up data without any network access.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,9 @@ use max_store::{OsSecrets, Profile, SecretStore, default_profiles_dir};
 use max_transport::TransportError;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+/// Distinguishes repeated downloads of the same video into different temporary files.
+static VIDEO_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 /// What the UI shows next.
 #[derive(Debug, Clone)]
@@ -2049,8 +2053,9 @@ async fn run_logged_in(
                                     ));
                                 };
                                 let path = std::env::temp_dir().join(format!(
-                                    "maxly-video-{video_id}-{message_id}-{}.mp4",
-                                    std::process::id()
+                                    "maxly-video-{video_id}-{message_id}-{}-{}.mp4",
+                                    std::process::id(),
+                                    VIDEO_REQUEST.fetch_add(1, Ordering::Relaxed)
                                 ));
                                 let mut last = Instant::now();
                                 http.download_file(

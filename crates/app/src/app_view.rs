@@ -4435,6 +4435,7 @@ impl AppView {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
+        let old_path = self.video.as_ref().and_then(|video| video.path.clone());
         self.video = Some(VideoView {
             session,
             message_id,
@@ -4451,6 +4452,10 @@ impl AppView {
             player: None,
             ended: false,
         });
+        // Replacing the player dropped the old decoder, so its file is closed.
+        if let Some(path) = old_path {
+            let _ = std::fs::remove_file(path);
+        }
         self.menu_row = None;
         self.video_focus.focus(window, cx);
         if video_id == 0 {

@@ -6574,6 +6574,17 @@ impl AppView {
                             }),
                     ),
             )
+            .child(
+                Button::new("chat-search")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::Search)
+                    .tooltip("Поиск")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let handle = this.search.read(cx).focus_handle(cx);
+                        handle.focus(window, cx);
+                    })),
+            )
     }
 
     /// The profile panel traveling to its full width. Its content stays laid

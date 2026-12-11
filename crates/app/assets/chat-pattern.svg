@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900">
+  <defs>
+    <g id="plane" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 17 41 2 31 39 20 24Z"/>
+      <path d="M41 2 20 24"/>
+      <path d="M12 20 2 17"/>
+    </g>
+    <g id="heart" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M17 31C8 24 2 18 2 11a8 8 0 0 1 15-4 8 8 0 0 1 15 4c0 7-6 13-15 20Z"/>
+    </g>
+    <g id="star" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m18 2 4.7 9.5 10.5 1.5-7.6 7.4 1.8 10.5L18 25.9 8.6 30.9 10.4 20.4 2.8 13l10.5-1.5Z"/>
+    </g>
+    <g id="chat" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 4h30a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H16l-8 7v-7H5a4 4 0 0 1-4-4V8a4 4 0 0 1 4-4Z"/>
+      <path d="M10 13h18M10 19h12"/>
+    </g>
+    <g id="smile" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="18" cy="18" r="15"/>
+      <path d="M11 22c2 3 4.5 4.5 7 4.5s5-1.5 7-4.5M12 13h.01M24 13h.01"/>
+    </g>
+    <g id="camera" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 11h7l2-4h10l2 4h7a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V13a2 2 0 0 1 2-2Z"/>
+      <circle cx="18" cy="20" r="6"/>
+    </g>
+    <g id="music" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M15 25V5l16-3v19"/>
+      <ellipse cx="10" cy="27" rx="5" ry="4"/>
+      <ellipse cx="26" cy="24" rx="5" ry="4"/>
+    </g>
+    <g id="bolt" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M20 2 6 21h10l-2 13 14-19H18Z"/>
+    </g>
+    <g id="pin" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 33s12-10.5 12-19A12 12 0 0 0 6 14c0 8.5 12 19 12 19Z"/>
+      <circle cx="18" cy="14" r="4"/>
+    </g>
+    <g id="gift" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 14h28v17H4zM2 8h32v6H2zM18 8v23"/>
+      <path d="M18 8c-2-5-10-6-10-1 0 4 6 4 10 1ZM18 8c2-5 10-6 10-1 0 4-6 4-10 1Z"/>
+    </g>
+    <g id="circle" fill="none" stroke="#ffffff" stroke-width="2.2">
+      <circle cx="10" cy="10" r="8"/>
+    </g>
+    <g id="plus" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round">
+      <path d="M10 2v16M2 10h16"/>
+    </g>
+    <pattern id="doodles" width="240" height="240" patternUnits="userSpaceOnUse">
+      <use href="#plane" x="18" y="20" transform="rotate(-8 38 38)"/>
+      <use href="#heart" x="114" y="26" transform="rotate(10 130 45)" opacity=".8"/>
+      <use href="#star" x="184" y="74" transform="rotate(-12 202 94)"/>
+      <use href="#chat" x="38" y="88" transform="rotate(4 58 104)"/>
+      <use href="#smile" x="104" y="120" transform="rotate(-6 122 138)"/>
+      <use href="#camera" x="172" y="156" transform="rotate(8 190 176)"/>
+      <use href="#music" x="18" y="168" transform="rotate(-10 36 186)"/>
+      <use href="#bolt" x="204" y="14" transform="rotate(14 222 32)" opacity=".8"/>
+      <use href="#pin" x="88" y="194" transform="rotate(6 106 212)"/>
+      <use href="#gift" x="150" y="206" transform="rotate(-5 168 224)"/>
+      <use href="#circle" x="62" y="42" opacity=".55"/>
+      <use href="#plus" x="200" y="118" transform="rotate(18 210 126)" opacity=".6"/>
+      <use href="#star" x="60" y="148" opacity=".5" transform="scale(.7) translate(26 64)"/>
+      <use href="#heart" x="134" y="6" opacity=".45" transform="scale(.6) translate(90 4)"/>
+      <use href="#plane" x="126" y="146" opacity=".5" transform="scale(.55) translate(102 120)"/>
+      <use href="#smile" x="216" y="196" opacity=".45" transform="scale(.6) translate(144 130)"/>
+    </pattern>
+  </defs>
+  <rect width="1440" height="900" fill="url(#doodles)"/>
+</svg>

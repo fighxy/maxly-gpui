@@ -9,14 +9,49 @@
 
 use gpui_kit::{Hsla, rgb};
 
-/// The bubble of our own messages: MAX's blue, in both themes.
-pub fn own_bubble() -> Hsla {
-    rgb(0x2563eb).into()
+/// The bubble of a message and its text colours, following the light/card style
+/// of the desktop reference: near-white incoming, pale mint outgoing.
+pub fn bubble(out: bool, dark: bool) -> (Hsla, Hsla, Hsla) {
+    match (out, dark) {
+        (false, false) => (
+            rgb(0xf7f8f8).into(),
+            rgb(0x1b1d1f).into(),
+            rgb(0x8b9096).into(),
+        ),
+        (true, false) => (
+            rgb(0xe3f3ed).into(),
+            rgb(0x17201d).into(),
+            rgb(0x74867f).into(),
+        ),
+        (false, true) => (
+            rgb(0x23282d).into(),
+            rgb(0xe8eaed).into(),
+            rgb(0x9aa1a8).into(),
+        ),
+        (true, true) => (
+            rgb(0x1e3531).into(),
+            rgb(0xe9f4ef).into(),
+            rgb(0x9ab6ab).into(),
+        ),
+    }
 }
 
-/// Text and ticks on our own bubble: white, readable on the blue in both themes.
-pub fn own_bubble_foreground() -> Hsla {
-    rgb(0xffffff).into()
+/// The full-width tint of the chat row that is open.
+pub fn selected_row(dark: bool) -> Hsla {
+    if dark {
+        rgb(0x22313a).into()
+    } else {
+        rgb(0xe7f3fb).into()
+    }
+}
+
+/// The wallpaper behind the message column.
+pub fn chat_canvas(dark: bool) -> Hsla {
+    if dark {
+        rgb(0x10252e).into()
+    } else {
+        rgb(0xcfeefb).into()
+    }
 }
 
 /// A link inside a message: lighter on the dark theme, where the light theme's

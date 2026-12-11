@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::base::MotionReveal;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -397,6 +397,22 @@ struct LottieClip {
 
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
+
+/// Width of the centered conversation column, px.
+const CANVAS_W: f32 = 680.;
+
+/// The doodle wallpaper of the chat canvas, parsed once and shared by every render.
+fn chat_pattern() -> Arc<Image> {
+    static PATTERN: OnceLock<Arc<Image>> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Svg,
+                include_bytes!("../assets/chat-pattern.svg").to_vec(),
+            ))
+        })
+        .clone()
+}
 
 /// What the history knows about a video before the player opens.
 struct VideoInfo {
@@ -817,7 +833,7 @@ impl AppView {
             animoji_loading: false,
             animoji_note: None,
             animoji_picks: Vec::new(),
-            sidebar_width: 320.,
+            sidebar_width: 400.,
             sidebar_drag: None,
             sticker_open: false,
             sticker_catalog: None,
@@ -2649,6 +2665,7 @@ impl AppView {
 
     /// Tell the open chat we are typing, at most once per [`TYPING_EVERY`].
     fn composer_changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
         let Screen::Main {
             selected: Some(chat_id),
             ..
@@ -3311,11 +3328,13 @@ impl AppView {
             .id(("chat", u64::from_ne_bytes(id.to_ne_bytes())))
             .w_full()
             .gap_3()
-            .px_3()
+            .px_4()
             .py_3()
             .items_start()
-            .rounded(cx.theme().radius)
-            .when(selected, |this| this.bg(cx.theme().accent))
+            .rounded(px(0.))
+            .when(selected, |this| {
+                this.bg(palette::selected_row(cx.theme().is_dark()))
+            })
             .hover(|this| this.bg(cx.theme().secondary_hover))
             .on_click(cx.listener(move |this, _, _, cx| this.open_chat(id, cx)))
             .child(avatar)
@@ -5460,19 +5479,7 @@ impl AppView {
     ///
     /// Own messages keep MAX's blue in both themes; see [`palette`].
     fn bubble_colors(out: bool, cx: &App) -> (Hsla, Hsla, Hsla) {
-        if out {
-            (
-                palette::own_bubble(),
-                palette::own_bubble_foreground(),
-                palette::own_bubble_foreground().opacity(0.72),
-            )
-        } else {
-            (
-                cx.theme().secondary,
-                cx.theme().secondary_foreground,
-                cx.theme().muted_foreground,
-            )
-        }
+        palette::bubble(out, cx.theme().is_dark())
     }
 
     fn bubble(
@@ -5512,16 +5519,21 @@ impl AppView {
                 })
                 .map(|(i, a)| self.attachment_view(chat_id, m, a, i, cx)),
         );
-        let state = match m.delivery {
-            Delivery::Sent if m.out && m.time <= peer_mark => " · ✓✓".into(),
-            Delivery::Sent if m.out => " · ✓".into(),
-            Delivery::Sent => String::new(),
-            Delivery::Pending => " · отправка…".into(),
-            Delivery::Failed => " · не отправлено".into(),
+        let read = m.out && m.time <= peer_mark;
+        let checks = match m.delivery {
+            Delivery::Sent if m.out && read => "✓✓",
+            Delivery::Sent if m.out => "✓",
+            _ => "",
         };
+        let status = match m.delivery {
+            Delivery::Pending => "отправка…",
+            Delivery::Failed => "не отправлено",
+            _ => "",
+        };
+        let dark = cx.theme().is_dark();
         let (bg, fg, muted) = Self::bubble_colors(m.out, cx);
         let show_sender = !m.out && !m.sender.is_empty() && m.sender != chat_title;
-        let accent = if m.out { fg } else { cx.theme().primary };
+        let accent = cx.theme().primary;
         // With an album the caption wraps at the album's width, as in other messengers.
         let max_w = album_width.map_or(520., |w| w + 24.);
         let bubble = v_flex()
@@ -5529,7 +5541,7 @@ impl AppView {
             .px_3()
             .py_2()
             .gap_1()
-            .rounded(cx.theme().radius)
+            .rounded(px(12.))
             .bg(bg)
             .text_color(fg)
             .when(m.delivery == Delivery::Failed, |this| {
@@ -5580,11 +5592,38 @@ impl AppView {
                     .enumerate()
                     .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
             )
-            .child(div().text_xs().text_color(muted).child(format!(
-                "{}{}{state}",
-                if m.edited { "изменено · " } else { "" },
-                clock(m.time)
-            )))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{}{}",
+                        if m.edited { "изменено · " } else { "" },
+                        clock(m.time)
+                    )))
+                    .when(!checks.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(if read { palette::link(dark) } else { muted })
+                                .child(checks),
+                        )
+                    })
+                    .when(!status.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(if m.delivery == Delivery::Failed {
+                                    cx.theme().danger
+                                } else {
+                                    muted
+                                })
+                                .child(status),
+                        )
+                    }),
+            )
             .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
                 this.child(self.reaction_row(chat_id, m, message_key, window, cx))
             });
@@ -6168,116 +6207,255 @@ impl AppView {
             cx.processor(|this, ix: usize, window, cx| this.history_item(ix, window, cx)),
         )
         .size_full();
+        let dark = cx.theme().is_dark();
+        let pattern = chat_pattern();
+        let has_text = !self.composer.read(cx).value().trim().is_empty()
+            || matches!(self.compose, Some(Compose::Edit { .. }));
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(self.chat_header(chat, cx))
-            .when_some(
-                self.pinned
-                    .as_ref()
-                    .filter(|(id, _)| *id == chat_id)
-                    .map(|(_, message)| message),
-                |this, message| {
-                    // The bar drops in from nothing when the pin arrives; taking
-                    // the pin away removes its content, so only the arrival plays.
-                    let progress = motion::enter((self.pinned_gen, "pinned-reveal"), window, cx);
-                    this.child(motion::reveal(
-                        ("pinned-reveal", self.pinned_gen),
-                        progress,
-                        self.pinned_bar(chat_id, message, cx).into_any_element(),
-                    ))
-                },
-            )
-            .when(older_state.is_some() && at_top, |this| {
-                let loading = older_state == Some(true);
-                this.child(
-                    h_flex().w_full().justify_center().py_1().child(
-                        Button::new("older")
-                            .ghost()
-                            .small()
-                            .label(if loading {
-                                "Загрузка…"
-                            } else {
-                                "Показать более ранние"
-                            })
-                            .disabled(loading)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.load_older(chat_id, cx)),
-                            ),
-                    ),
-                )
-            })
             .child(
                 div()
-                    .id("history")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .relative()
                     .overflow_hidden()
-                    // A left click anywhere closes a right-click menu; drop its row's highlight.
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.menu_row.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    // Runs after the list has already jumped by the whole notch.
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                        this.glide_history(ev, window, cx);
-                    }))
-                    .when(count == 0, |this| {
-                        this.child(
-                            h_flex()
-                                .size_full()
-                                .justify_center()
-                                .items_center()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(notice.clone().unwrap_or_default()),
-                        )
-                    })
-                    .when(count > 0, |this| {
-                        this.child(transcript)
-                            .vertical_scrollbar(&self.history_list)
-                    }),
-            )
-            .child(
-                v_flex()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .children(self.compose_reveal(window, cx))
-                    .when(emoji.should_render(), |this| {
-                        this.child(motion::reveal(
-                            "emoji-panel",
-                            emoji.progress,
-                            self.emoji_panel(cx).into_any_element(),
-                        ))
-                    })
-                    .when(stickers.should_render(), |this| {
-                        this.child(motion::reveal(
-                            "sticker-panel",
-                            stickers.progress,
-                            self.sticker_panel(cx).into_any_element(),
-                        ))
-                    })
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .px_4()
-                            .py_3()
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(palette::chat_canvas(dark))
                             .child(
-                                Button::new("attach")
-                                    .ghost()
-                                    .icon(Lucide::Paperclip)
-                                    .tooltip("Прикрепить файл")
-                                    .disabled(matches!(self.compose, Some(Compose::Edit { .. })))
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_file(cx))),
+                                img(pattern)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .opacity(if dark { 0.08 } else { 0.55 }),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .relative()
+                            .size_full()
+                            .min_h_0()
+                            .when_some(
+                                self.pinned
+                                    .as_ref()
+                                    .filter(|(id, _)| *id == chat_id)
+                                    .map(|(_, message)| message),
+                                |this, message| {
+                                    // The bar drops in from nothing when the pin arrives; taking
+                                    // the pin away removes its content, so only the arrival plays.
+                                    let progress = motion::enter(
+                                        (self.pinned_gen, "pinned-reveal"),
+                                        window,
+                                        cx,
+                                    );
+                                    this.child(motion::reveal(
+                                        ("pinned-reveal", self.pinned_gen),
+                                        progress,
+                                        self.pinned_bar(chat_id, message, cx).into_any_element(),
+                                    ))
+                                },
                             )
-                            .when(chat.kind != ChatKind::Channel, |this| {
+                            .when(older_state.is_some() && at_top, |this| {
+                                let loading = older_state == Some(true);
                                 this.child(
+                                    h_flex().w_full().justify_center().py_1().child(
+                                        Button::new("older")
+                                            .ghost()
+                                            .small()
+                                            .label(if loading {
+                                                "Загрузка…"
+                                            } else {
+                                                "Показать более ранние"
+                                            })
+                                            .disabled(loading)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.load_older(chat_id, cx)
+                                            })),
+                                    ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("history")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .relative()
+                                    .overflow_hidden()
+                                    // A left click anywhere closes a right-click menu; drop its row's highlight.
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if this.menu_row.take().is_some() {
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    // Runs after the list has already jumped by the whole notch.
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                                        this.glide_history(ev, window, cx);
+                                    }))
+                                    .child(
+                                        div().size_full().flex().justify_center().child(
+                                            div()
+                                                .w(px(CANVAS_W))
+                                                .max_w_full()
+                                                .h_full()
+                                                .relative()
+                                                .when(count == 0, |this| {
+                                                    this.child(
+                                                        h_flex()
+                                                            .size_full()
+                                                            .justify_center()
+                                                            .items_center()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(
+                                                                notice.clone().unwrap_or_default(),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(count > 0, |this| this.child(transcript)),
+                                        ),
+                                    ),
+                            )
+                            .vertical_scrollbar(&self.history_list)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_center()
+                                    .px_4()
+                                    .pt_2()
+                                    .pb_4()
+                                    .child(
+                                        v_flex()
+                                            .w(px(CANVAS_W))
+                                            .max_w_full()
+                                            .gap_2()
+                                            .children(self.compose_reveal(window, cx))
+                                            .when(emoji.should_render(), |this| {
+                                                this.child(motion::reveal(
+                                                    "emoji-panel",
+                                                    emoji.progress,
+                                                    div()
+                                                        .w_full()
+                                                        .rounded(px(12.))
+                                                        .overflow_hidden()
+                                                        .shadow_sm()
+                                                        .child(self.emoji_panel(cx))
+                                                        .into_any_element(),
+                                                ))
+                                            })
+                                            .when(stickers.should_render(), |this| {
+                                                this.child(motion::reveal(
+                                                    "sticker-panel",
+                                                    stickers.progress,
+                                                    div()
+                                                        .w_full()
+                                                        .rounded(px(12.))
+                                                        .overflow_hidden()
+                                                        .shadow_sm()
+                                                        .child(self.sticker_panel(cx))
+                                                        .into_any_element(),
+                                                ))
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .items_center()
+                                                    .rounded(px(14.))
+                                                    .bg(cx.theme().popover)
+                                                    .shadow_md()
+                                                    .child(
+                                                        Button::new("attach")
+                                                            .ghost()
+                                                            .icon(Lucide::Paperclip)
+                                                            .tooltip("Прикрепить файл")
+                                                            .disabled(matches!(
+                                                                self.compose,
+                                                                Some(Compose::Edit { .. })
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| this.pick_file(cx),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().min_w_0().child(
+                                                            Input::new(&self.composer)
+                                                                .appearance(false)
+                                                                .bordered(false)
+                                                                .h(px(38.)),
+                                                        ),
+                                                    )
+                                                    .when(chat.kind != ChatKind::Channel, |this| {
+                                                        let open = self.emoji_open;
+                                                        this.child(
+                                                            Button::new("emoji")
+                                                                .ghost()
+                                                                .selected(open)
+                                                                .icon(Lucide::FaceGrinning)
+                                                                .tooltip("Смайлики")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.emoji_open =
+                                                                            !this.emoji_open;
+                                                                        if this.emoji_open {
+                                                                            this.sticker_open =
+                                                                                false;
+                                                                        }
+                                                                        if this.emoji_open
+                                                && this.animoji.is_none()
+                                                && !this.animoji_loading
+                                                && this
+                                                    .commands
+                                                    .send(UiCommand::LoadAnimoji)
+                                                    .is_ok()
+                                            {
+                                                this.animoji_loading = true;
+                                            }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("stickers")
+                                                                .ghost()
+                                                                .selected(self.sticker_open)
+                                                                .icon(Lucide::Sticker)
+                                                                .tooltip("Стикеры")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.sticker_open =
+                                                                            !this.sticker_open;
+                                                                        if this.sticker_open {
+                                                                            this.emoji_open = false;
+                                                                        }
+                                                                        if this.sticker_open
+                                                && this.sticker_catalog.is_none()
+                                                && !this.sticker_loading
+                                                && this
+                                                    .commands
+                                                    .send(UiCommand::LoadStickers)
+                                                    .is_ok()
+                                            {
+                                                this.sticker_loading = true;
+                                            }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        chat.kind != ChatKind::Channel && !has_text,
+                                                        |this| {
+                                                            this.child(
                                     Button::new("voice")
                                         .ghost()
                                         .icon(Lucide::Mic)
@@ -6290,78 +6468,44 @@ impl AppView {
                                             cx.listener(|this, _, _, cx| this.pick_voice(cx)),
                                         ),
                                 )
-                            })
-                            .when(chat.kind != ChatKind::Channel, |this| {
-                                let open = self.emoji_open;
-                                this.child(
-                                    Button::new("emoji")
-                                        .ghost()
-                                        .selected(open)
-                                        .icon(Lucide::FaceGrinning)
-                                        .tooltip("Смайлики")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.emoji_open = !this.emoji_open;
-                                            if this.emoji_open {
-                                                this.sticker_open = false;
-                                            }
-                                            if this.emoji_open
-                                                && this.animoji.is_none()
-                                                && !this.animoji_loading
-                                                && this
-                                                    .commands
-                                                    .send(UiCommand::LoadAnimoji)
-                                                    .is_ok()
-                                            {
-                                                this.animoji_loading = true;
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("stickers")
-                                        .ghost()
-                                        .selected(self.sticker_open)
-                                        .icon(Lucide::Sticker)
-                                        .tooltip("Стикеры")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sticker_open = !this.sticker_open;
-                                            if this.sticker_open {
-                                                this.emoji_open = false;
-                                            }
-                                            if this.sticker_open
-                                                && this.sticker_catalog.is_none()
-                                                && !this.sticker_loading
-                                                && this
-                                                    .commands
-                                                    .send(UiCommand::LoadStickers)
-                                                    .is_ok()
-                                            {
-                                                this.sticker_loading = true;
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(div().flex_1().child(Input::new(&self.composer)))
-                            .child(
-                                Button::new("send")
-                                    .primary()
-                                    .icon(Lucide::Send)
-                                    .label(if matches!(self.compose, Some(Compose::Edit { .. })) {
-                                        "Сохранить"
-                                    } else {
-                                        "Отправить"
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.send_message(window, cx)
-                                    })),
+                                                        },
+                                                    )
+                                                    .when(has_text, |this| {
+                                                        this.child(
+                                                            Button::new("send")
+                                                                .primary()
+                                                                .rounded_full()
+                                                                .w(px(34.))
+                                                                .h(px(34.))
+                                                                .icon(Lucide::Send)
+                                                                .tooltip(
+                                                                    if matches!(
+                                                                        self.compose,
+                                                                        Some(Compose::Edit { .. })
+                                                                    ) {
+                                                                        "Сохранить"
+                                                                    } else {
+                                                                        "Отправить"
+                                                                    },
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.send_message(
+                                                                            window, cx,
+                                                                        )
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            ),
+                                    ),
                             ),
                     ),
             )
     }
 
-    /// The bar above the history: photo, title, and typing, subscribers or members under it.
-    /// A click opens or closes the profile panel.
+    /// The bar above the history: back, photo, title, and typing or subscribers under it.
+    /// A click on the title opens or closes the profile panel.
     fn chat_header(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Stateful<Div> {
         let (subtitle, highlight) = match self.typing_label(chat) {
             Some(typing) => (Some(typing), true),
@@ -6372,40 +6516,74 @@ impl AppView {
         let channel = chat.kind == ChatKind::Channel;
         h_flex()
             .id("chat-header")
-            .gap_3()
+            .gap_2()
             .px_4()
             .py_2()
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .hover(|this| this.bg(cx.theme().secondary_hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.profile_open = !this.profile_open;
-                if this.profile_open && load_members && this.members_chat != Some(chat_id) {
-                    let _ = this.commands.send(UiCommand::LoadMembers { chat_id });
-                }
-                if this.profile_open && load_members && this.invite_links_chat != Some(chat_id) {
-                    this.load_invite_links(chat_id, channel);
-                }
-                cx.notify();
-            }))
-            .child(self.avatar(&chat.title, chat.avatar.as_ref(), 40., cx))
+            .bg(cx.theme().background)
             .child(
-                v_flex()
+                Button::new("chat-back")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::ArrowLeft)
+                    .tooltip("К списку чатов")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Screen::Main { selected, .. } = &mut this.screen {
+                            *selected = None;
+                        }
+                        this.history_for = None;
+                        this.profile_open = false;
+                        this.emoji_open = false;
+                        this.sticker_open = false;
+                        this.compose = None;
+                        this.menu_row = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h_flex()
+                    .id("chat-title")
+                    .flex_1()
                     .min_w_0()
-                    .child(div().font_semibold().truncate().child(chat.title.clone()))
-                    .when_some(subtitle, |this, line| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(if highlight {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(line),
-                        )
-                    }),
+                    .gap_3()
+                    .items_center()
+                    .px_1()
+                    .py_1()
+                    .rounded(cx.theme().radius)
+                    .hover(|this| this.bg(cx.theme().secondary_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.profile_open = !this.profile_open;
+                        if this.profile_open && load_members && this.members_chat != Some(chat_id) {
+                            let _ = this.commands.send(UiCommand::LoadMembers { chat_id });
+                        }
+                        if this.profile_open
+                            && load_members
+                            && this.invite_links_chat != Some(chat_id)
+                        {
+                            this.load_invite_links(chat_id, channel);
+                        }
+                        cx.notify();
+                    }))
+                    .child(self.avatar(&chat.title, chat.avatar.as_ref(), 36., cx))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(div().font_semibold().truncate().child(chat.title.clone()))
+                            .when_some(subtitle, |this, line| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if highlight {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(line),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -7039,10 +7217,14 @@ impl AppView {
         };
         Some(
             h_flex()
+                .w_full()
                 .gap_3()
-                .px_4()
-                .pt_2()
+                .px_3()
+                .py_2()
                 .items_center()
+                .rounded(px(12.))
+                .bg(cx.theme().popover)
+                .shadow_sm()
                 .child(
                     div()
                         .w(px(3.))
@@ -7120,8 +7302,6 @@ impl AppView {
                     .pt_3()
                     .pb_2()
                     .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
                     .child(
                         h_flex()
                             .w_full()
@@ -7184,7 +7364,20 @@ impl AppView {
                         this.child(div().text_xs().text_color(cx.theme().warning).child(s))
                     })
                     .when(self.section == Section::Chats, |this| {
-                        this.child(Input::new(&self.search).w_full())
+                        this.child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .rounded(px(10.))
+                                .bg(cx.theme().muted)
+                                .child(
+                                    Input::new(&self.search)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .h(px(36.))
+                                        .w_full(),
+                                ),
+                        )
                     }),
             )
             .when(
@@ -7519,8 +7712,7 @@ impl AppView {
                     self.chats_list.clone(),
                     cx.processor(|this, ix: usize, _, cx| this.chat_list_row(ix, cx)),
                 )
-                .size_full()
-                .px_2(),
+                .size_full(),
             )
             .vertical_scrollbar(&self.chats_list)
             .into_any_element()
@@ -7588,7 +7780,9 @@ impl AppView {
                         .py_2()
                         .items_center()
                         .rounded(cx.theme().radius)
-                        .when(selected, |this| this.bg(cx.theme().accent))
+                        .when(selected, |this| {
+                            this.bg(palette::selected_row(cx.theme().is_dark()))
+                        })
                         .hover(|this| this.bg(cx.theme().secondary_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.contact_selected = Some(id);

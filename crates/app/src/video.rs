@@ -274,13 +274,16 @@ fn works(path: &Path) -> bool {
             let _ = std::fs::set_permissions(path, permissions);
         }
     }
-    let Ok(mut child) = Command::new(path)
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .spawn()
-    else {
+    let Ok(mut child) = {
+        let mut command = Command::new(path);
+        command
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null());
+        hidden_console(&mut command);
+        command.spawn()
+    } else {
         return false;
     };
     let deadline = Instant::now() + PROBE_TIMEOUT;
@@ -313,15 +316,28 @@ pub fn clean_temp() {
     }
 }
 
+/// Keep a child console program from opening a console window on Windows.
+fn hidden_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// Hand a downloaded video to the system player.
 pub fn open_external(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
-            .map(|_| ())
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", ""]).arg(path);
+        hidden_console(&mut command);
+        command.spawn().map(|_| ())
     }
     #[cfg(target_os = "linux")]
     {
@@ -367,6 +383,7 @@ fn video_command(ffmpeg: &Path, path: &Path, start_ms: i64) -> Command {
             "rgba",
             "-",
         ]);
+    hidden_console(&mut command);
     command
 }
 
@@ -385,6 +402,7 @@ fn audio_command(ffmpeg: &Path, path: &Path, start_ms: i64) -> Command {
         ])
         .arg(path)
         .args(["-vn", "-sn", "-f", "s16le", "-ac", "2", "-ar", "44100", "-"]);
+    hidden_console(&mut command);
     command
 }
 

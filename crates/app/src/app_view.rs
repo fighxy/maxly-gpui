@@ -9180,10 +9180,20 @@ impl Render for AppView {
         // Each new screen fades in over the theme's normal duration; the rest of
         // the session re-renders without touching this value.
         let fade = motion::enter((self.screen_gen, "screen-fade"), window, cx);
-        div()
+        // The window has no native caption on Windows, so this bar is the only
+        // place to drag, minimize, maximize and close it.
+        v_flex()
             .size_full()
-            .opacity(fade)
-            .child(body)
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .px_3()
+                        .text_sm()
+                        .font_semibold()
+                        .child(self.title.clone()),
+                ),
+            )
+            .child(div().flex_1().min_h_0().w_full().opacity(fade).child(body))
             .into_any_element()
     }
 }

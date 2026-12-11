@@ -119,18 +119,21 @@ fn main() {
             // and a hot machine at about 60. 120 Hz is one frame every 8.3 ms; a slower
             // display still waits for its own vsync, so this does not draw faster than the screen.
             let frame = std::time::Duration::from_micros(8_333);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(720.)), cx)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(title.clone()),
-                    ..Default::default()
-                }),
-                inactive_frame_interval: Some(frame),
-                low_power_frame_interval: Some(frame),
-                thermal_frame_interval: Some(frame),
-                app_id: Some("maxly-gpui".into()),
-                ..Default::default()
-            };
+            // The app draws the single title bar itself: GPUI's Windows windows have no
+            // native caption, so without this bar there is nothing to drag, minimize,
+            // maximize or resize the window with.
+            let mut options = gpui_kit::component::TitleBar::window_options();
+            options.window_bounds =
+                Some(WindowBounds::centered(None, size(px(1200.), px(720.)), cx));
+            options.inactive_frame_interval = Some(frame);
+            options.low_power_frame_interval = Some(frame);
+            options.thermal_frame_interval = Some(frame);
+            options.app_id = Some("maxly-gpui".into());
+            // Client-side decorations everywhere, so the drawn bar is the only one.
+            options.window_decorations = Some(WindowDecorations::Client);
+            if let Some(titlebar) = options.titlebar.as_mut() {
+                titlebar.title = Some(title.clone());
+            }
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| AppView::new(events, commands, instance, title, window, cx))
             });

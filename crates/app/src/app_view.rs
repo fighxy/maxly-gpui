@@ -398,6 +398,16 @@ struct LottieClip {
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
 
+/// What the history knows about a video before the player opens.
+struct VideoInfo {
+    /// `VIDEO` attach id, for `VIDEO_PLAY`.
+    video_id: i64,
+    /// Playback token, when the attachment carried one.
+    token: Option<String>,
+    /// Length in ms from the attachment (0 if unknown).
+    duration_ms: i64,
+}
+
 /// The in-app video player: the downloaded file, the decoder, and what the controls show.
 struct VideoView {
     /// Bumped on every opening and seek; tasks of an older session compare against it.
@@ -4381,12 +4391,15 @@ impl AppView {
         &mut self,
         chat_id: i64,
         message_id: i64,
-        video_id: i64,
-        token: Option<String>,
-        duration_ms: i64,
+        info: VideoInfo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let VideoInfo {
+            video_id,
+            token,
+            duration_ms,
+        } = info;
         if self.viewer.is_some() {
             self.viewer = None;
             if let Some((_, _, image)) = self.viewer_image.take() {
@@ -4455,12 +4468,11 @@ impl AppView {
                 token,
             })
             .is_err()
+            && let Some(video) = &mut self.video
         {
-            if let Some(video) = &mut self.video {
-                video.loading = false;
-                video.playing = false;
-                video.error = Some("Клиент не запущен".into());
-            }
+            video.loading = false;
+            video.playing = false;
+            video.error = Some("Клиент не запущен".into());
         }
         cx.notify();
     }
@@ -5371,14 +5383,16 @@ impl AppView {
                             this.open_viewer(chat_id, &url, window, cx)
                         }))
                     })
-                    .when_some(video, |this, (video_id, token, duration)| {
+                    .when_some(video, |this, (video_id, token, duration_ms)| {
                         this.on_click(cx.listener(move |this, _, window, cx| {
                             this.open_video(
                                 chat_id,
                                 message_id,
-                                video_id,
-                                token.clone(),
-                                duration,
+                                VideoInfo {
+                                    video_id,
+                                    token: token.clone(),
+                                    duration_ms,
+                                },
                                 window,
                                 cx,
                             )

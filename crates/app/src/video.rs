@@ -159,11 +159,14 @@ impl Player {
             .stdin(Stdio::null())
             .spawn()
         {
-            if let Some(stdout) = audio_child.stdout.take() {
-                audio.put(audio_child);
-                spawn_audio(control.clone(), stdout);
-            } else {
-                let _ = audio_child.kill();
+            match audio_child.stdout.take() {
+                Some(stdout) => {
+                    audio.put(audio_child);
+                    spawn_audio(control.clone(), stdout);
+                }
+                None => {
+                    let _ = audio_child.kill();
+                }
             }
         }
 
@@ -489,8 +492,10 @@ fn spawn_audio(control: Arc<Control>, stdout: std::process::ChildStdout) {
                 Ok(read) => read,
             };
             let samples: Vec<f32> = buffer[..read & !1]
-                .chunks_exact(2)
-                .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32_768.0)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32_768.0)
                 .collect();
             player.append(SamplesBuffer::new(channels, rate, samples));
         }

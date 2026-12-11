@@ -38,6 +38,29 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p maxly-gpui
 
+      - name: Bundle FFmpeg (LGPL)
+        shell: pwsh
+        run: |
+          $archive = 'ffmpeg-n9.1-34-g0cad0744d7-win64-lgpl-9.1.zip'
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/$archive"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = 'aedf9ff363f2b12269b91a97e7c8efacda95504ab822f157ae9888ca27c74ef7'
+          if ($hash -ne $expected) {
+            throw "FFmpeg checksum mismatch: $hash"
+          }
+          Expand-Archive -Path $archive -DestinationPath ffmpeg-bundle -Force
+          $exe = Get-ChildItem ffmpeg-bundle -Recurse -Filter ffmpeg.exe |
+            Where-Object { $_.DirectoryName -match '\\bin$' } |
+            Select-Object -First 1
+          if (-not $exe) {
+            throw 'ffmpeg.exe was not found in the archive'
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe.FullName dist\ffmpeg.exe
+          Copy-Item packaging\ffmpeg\NOTICE.md dist\FFMPEG-NOTICE.md
+          Copy-Item packaging\ffmpeg\COPYING.LGPLv2.1.txt dist\COPYING.LGPLv2.1.txt
+
       - name: Package
         shell: pwsh
         run: |
@@ -76,6 +99,19 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p maxly-gpui
 
+      - name: Bundle FFmpeg (LGPL)
+        run: |
+          archive='ffmpeg-n9.1-34-g0cad0744d7-linux64-lgpl-9.1.tar.xz'
+          curl -fL --retry 3 -o "$archive" \
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/$archive"
+          echo "97b7c9a959ce10b41367a89b1d79e7d7941e2b6d924738ecfb13e74ce7643001  $archive" | sha256sum -c -
+          mkdir -p ffmpeg-bundle dist
+          tar -xJf "$archive" -C ffmpeg-bundle --strip-components=1
+          cp ffmpeg-bundle/bin/ffmpeg dist/ffmpeg
+          chmod +x dist/ffmpeg
+          cp packaging/ffmpeg/NOTICE.md dist/FFMPEG-NOTICE.md
+          cp packaging/ffmpeg/COPYING.LGPLv2.1.txt dist/COPYING.LGPLv2.1.txt
+
       - name: Package
         run: |
           mkdir -p dist
@@ -111,8 +147,9 @@ jobs:
           body: |
             Неофициальный клиент MAX на Rust и GPUI. Без телеметрии.
 
-            **Что нового в 0.3**
+            **Что нового**
 
+            - встроенный видеоплеер: `VIDEO_PLAY` 83, кадры и звук через FFmpeg, пауза, перемотка и выключение звука; FFmpeg поставляется отдельным LGPL-исполняемым файлом рядом с клиентом;
             - gpui-kit 0.13 (gpui-pre 0.3.16): диалоги и уведомления обзавелись собственными анимациями;
             - плавный интерфейс: экраны входят с проявлением, панели эмодзи и стикеров, палитра реакций и полоса ответа раскрываются и сворачиваются, панель профиля выдвигается к своей ширине, а зум в фото-просмотрщике едет на пружине и копит скорость;
             - иконки Lucide вместо эмодзи на кнопках (скрепка, микрофон, стикеры, крестики и прочие) с подсказками;

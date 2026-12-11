@@ -455,8 +455,8 @@ fn spawn_audio(control: Arc<Control>, stdout: std::process::ChildStdout) {
         };
         let player = rodio::Player::connect_new(handle.mixer());
         player.pause();
-        let channels = std::num::NonZero::<u16>::new(2).unwrap_or(std::num::NonZero::MIN);
-        let rate = std::num::NonZero::<u32>::new(44_100).unwrap_or(std::num::NonZero::MIN);
+        let channels = std::num::NonZeroU16::new(2).unwrap_or(std::num::NonZeroU16::MIN);
+        let rate = std::num::NonZeroU32::new(44_100).unwrap_or(std::num::NonZeroU32::MIN);
         let mut paused = true;
         let mut volume = f32::NAN;
         let mut reader = BufReader::new(stdout);
@@ -488,9 +488,9 @@ fn spawn_audio(control: Arc<Control>, stdout: std::process::ChildStdout) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
-            let samples: Vec<i16> = buffer[..read & !1]
+            let samples: Vec<f32> = buffer[..read & !1]
                 .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32_768.0)
                 .collect();
             player.append(SamplesBuffer::new(channels, rate, samples));
         }

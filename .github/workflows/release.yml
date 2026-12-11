@@ -43,7 +43,7 @@ jobs:
         run: |
           $archive = 'ffmpeg-n9.1-34-g0cad0744d7-win64-lgpl-9.1.zip'
           $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/$archive"
-          Invoke-WebRequest -Uri $url -OutFile $archive
+          Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 600
           $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           $expected = 'aedf9ff363f2b12269b91a97e7c8efacda95504ab822f157ae9888ca27c74ef7'
           if ($hash -ne $expected) {

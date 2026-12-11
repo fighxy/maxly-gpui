@@ -4084,7 +4084,7 @@ impl AppView {
         {
             return self.with_animoji(m, key, cx);
         }
-        self.styled_text(&m.text, &m.marks, m.out, key, cx)
+        self.styled_text(&m.text, &m.marks, key, cx)
     }
 
     /// The message text with an animated emoji drawn in place of its characters.
@@ -4098,7 +4098,6 @@ impl AppView {
                     row = row.child(self.styled_text(
                         &text,
                         &marks,
-                        m.out,
                         key.wrapping_add(i as u64 + 1),
                         cx,
                     ));
@@ -4131,26 +4130,16 @@ impl AppView {
         &self,
         text: &str,
         marks: &[rich::Mark],
-        out: bool,
         key: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if marks.is_empty() {
             return div().child(text.to_string()).into_any_element();
         }
-        // On our own bubbles links keep the text colour and are underlined.
-        // The neutral themes draw links in the text colour; messengers use blue.
-        let (_, fg, _) = Self::bubble_colors(out, cx);
-        let link_color = if out {
-            fg
-        } else {
-            palette::link(cx.theme().is_dark())
-        };
-        let mono_bg = if out {
-            fg.opacity(0.15)
-        } else {
-            cx.theme().foreground.opacity(0.08)
-        };
+        // Links and mentions are blue on both kinds of bubble, as in the reference;
+        // monospaced runs sit on a faint tint of the text colour.
+        let link_color = palette::link(cx.theme().is_dark());
+        let mono_bg = cx.theme().foreground.opacity(0.08);
         let runs = rich::runs(text.len(), marks);
         let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = runs
             .iter()

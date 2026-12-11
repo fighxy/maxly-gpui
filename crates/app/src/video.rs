@@ -31,8 +31,8 @@ const AUDIO_QUEUE: usize = 8;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Shown when no FFmpeg was found.
-pub const NO_FFMPEG: &str = "Для видео нужен FFmpeg. Положите ffmpeg.exe рядом с программой \
-     или установите FFmpeg в PATH.";
+pub const NO_FFMPEG: &str = "Для видео нужен FFmpeg. Положите ffmpeg (ffmpeg.exe) рядом с \
+     программой или установите FFmpeg в PATH.";
 
 /// One decoded frame, RGBA, rows top to bottom.
 #[derive(Debug)]

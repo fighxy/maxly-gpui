@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -68,6 +69,9 @@ impl Database {
     /// [`StoreError::WrongKey`] when the key does not match an existing file.
     pub fn open(path: &Path, key: &DbKey) -> Result<Database> {
         let conn = Connection::open(path)?;
+        // The cache opens its own connection to the same file; wait for brief write locks
+        // instead of failing with SQLITE_BUSY.
+        conn.busy_timeout(Duration::from_secs(5))?;
         // SQLCipher logs decryption failures to stderr by default; errors reach the caller.
         conn.pragma_update(None, "cipher_log_level", "NONE")?;
         let mut value = key.pragma_value();
@@ -177,6 +181,23 @@ impl Database {
         Ok(())
     }
 
+    /// Remove every value whose key starts with `prefix`; returns how many were removed.
+    pub fn remove_prefix(&self, prefix: &str) -> Result<usize> {
+        let mut pattern = String::with_capacity(prefix.len() + 1);
+        for c in prefix.chars() {
+            if matches!(c, '\\' | '%' | '_') {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        pattern.push('%');
+        let removed = self.conn.execute(
+            "DELETE FROM kv WHERE key LIKE ?1 ESCAPE '\\'",
+            params![pattern],
+        )?;
+        Ok(removed)
+    }
+
     /// The connection, for crates that add their own tables.
     pub fn connection(&self) -> &Connection {
         &self.conn
@@ -209,6 +230,20 @@ mod tests {
         db.remove("answer").unwrap();
         assert_eq!(db.get::<u32>("answer").unwrap(), None);
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn removes_keys_by_prefix() {
+        let (_dir, path) = temp_db();
+        let db = Database::open(&path, &DbKey::generate().unwrap()).unwrap();
+        db.put("cache.chats", &1u32).unwrap();
+        db.put("cache.history.1", &2u32).unwrap();
+        db.put("cache_other", &3u32).unwrap();
+        db.put("identity", &4u32).unwrap();
+        assert_eq!(db.remove_prefix("cache.").unwrap(), 2);
+        assert_eq!(db.get::<u32>("cache.chats").unwrap(), None);
+        assert_eq!(db.get::<u32>("cache_other").unwrap(), Some(3));
+        assert_eq!(db.get::<u32>("identity").unwrap(), Some(4));
     }
 
     #[test]

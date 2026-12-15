@@ -11,6 +11,9 @@
 use std::time::Instant;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
 use max_proto::Opcode;
 use max_proto::redact::redact_urls;
 use max_proto::schema::Any;
@@ -35,7 +38,7 @@ pub const MAX_DOWNLOAD: usize = 200 * 1024 * 1024;
 pub const MAX_VIDEO: usize = 512 * 1024 * 1024;
 
 /// What a message attachment is, as far as the client shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Attachment {
     /// A photo at `url` (`baseUrl`).
     Photo {
@@ -301,15 +304,40 @@ impl Http {
         url: &str,
         max: usize,
         path: &std::path::Path,
-        mut progress: impl FnMut(u64, Option<u64>),
+        progress: impl FnMut(u64, Option<u64>),
     ) -> Result<u64> {
+        let never = CancellationToken::new();
+        match self
+            .download_file_until(url, max, path, progress, &never)
+            .await?
+        {
+            Some(bytes) => Ok(bytes),
+            None => Err(CoreError::Http(format!("{url}: download cancelled"))),
+        }
+    }
+
+    /// Like [`Http::download_file`], but stops when `cancel` is cancelled. A cancelled
+    /// download removes its partial file and returns `Ok(None)`.
+    pub async fn download_file_until(
+        &self,
+        url: &str,
+        max: usize,
+        path: &std::path::Path,
+        mut progress: impl FnMut(u64, Option<u64>),
+        cancel: &CancellationToken,
+    ) -> Result<Option<u64>> {
         let started = Instant::now();
         let host = host(url);
-        let mut resp = self
-            .client
-            .get(url)
-            .send()
-            .await
+        let sent = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            response = self.client.get(url).send() => Some(response),
+        };
+        let Some(response) = sent else {
+            debug!(host = %host, "download cancelled");
+            return Ok(None);
+        };
+        let mut resp = response
             .and_then(reqwest::Response::error_for_status)
             .map_err(|e| {
                 warn!(
@@ -319,6 +347,9 @@ impl Http {
                 );
                 http_error(e)
             })?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let total = resp.content_length();
         if total.is_some_and(|n| n > max as u64) {
             warn!(host = %host, max, "download is too large");
@@ -331,15 +362,27 @@ impl Http {
             .map_err(|e| CoreError::Http(format!("cannot create {}: {e}", path.display())))?;
         let mut received = 0u64;
         loop {
-            let chunk = match resp.chunk().await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(e) => {
+            let step = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                chunk = resp.chunk() => Some(chunk),
+            };
+            let chunk = match step {
+                None => {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    debug!(host = %host, bytes = received, "download cancelled");
+                    return Ok(None);
+                }
+                Some(Ok(Some(chunk))) => chunk,
+                Some(Ok(None)) => break,
+                Some(Err(e)) => {
                     warn!(
                         host = %host,
                         error = %redact_urls(&e.to_string()),
                         "download body failed"
                     );
+                    drop(file);
                     let _ = std::fs::remove_file(path);
                     return Err(http_error(e));
                 }
@@ -347,10 +390,12 @@ impl Http {
             received += chunk.len() as u64;
             if received > max as u64 {
                 warn!(host = %host, bytes = received, max, "download is too large");
+                drop(file);
                 let _ = std::fs::remove_file(path);
                 return Err(CoreError::Http(format!("{url}: larger than {max} bytes")));
             }
             if let Err(e) = std::io::Write::write_all(&mut file, &chunk) {
+                drop(file);
                 let _ = std::fs::remove_file(path);
                 return Err(CoreError::Http(format!(
                     "cannot write {}: {e}",
@@ -360,6 +405,7 @@ impl Http {
             progress(received, total);
         }
         if let Err(e) = std::io::Write::flush(&mut file) {
+            drop(file);
             let _ = std::fs::remove_file(path);
             return Err(CoreError::Http(format!(
                 "cannot finish {}: {e}",
@@ -372,7 +418,7 @@ impl Http {
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "downloaded to file"
         );
-        Ok(received)
+        Ok(Some(received))
     }
 }
 

@@ -9,7 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use max_core::media::{self, Attachment, Http, OutgoingAttachment};
 use max_core::messages;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::error::SendError;
+use tokio_util::sync::CancellationToken;
 
+use crate::cache::LocalCache;
 use crate::rich;
 use max_core::{
     AuthStep, CodeRequest, CoreConfig, CoreError, CoreEvent, LoginResponse, QrLogin, QrPoll,
@@ -25,8 +29,122 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// Distinguishes repeated downloads of the same video into different temporary files.
 static VIDEO_REQUEST: AtomicU64 = AtomicU64::new(0);
 
+/// How often a running video download reports its progress to the UI.
+const VIDEO_PROGRESS_EVERY: Duration = Duration::from_millis(500);
+
 /// A two-second clip with a tone: the demo opens it in the video player without a network.
 const DEMO_VIDEO: &[u8] = include_bytes!("../assets/demo-video.mp4");
+
+/// Sends UI events to the window and, while a profile cache is open, records cacheable state
+/// (the chat list, histories and reactions) before the UI sees it.
+#[derive(Clone)]
+struct UiSink {
+    tx: UnboundedSender<UiEvent>,
+    cache: Option<Arc<LocalCache>>,
+}
+
+impl UiSink {
+    fn new(tx: UnboundedSender<UiEvent>, cache: Option<Arc<LocalCache>>) -> UiSink {
+        UiSink { tx, cache }
+    }
+
+    fn send(&self, event: UiEvent) -> Result<(), SendError<UiEvent>> {
+        if let Some(cache) = &self.cache {
+            cache.observe(&event);
+        }
+        self.tx.send(event)
+    }
+}
+
+/// Identity of one video: the cache and the download registry are keyed by it.
+#[derive(Debug, Clone, Copy)]
+struct VideoKey {
+    chat_id: i64,
+    message_id: i64,
+    video_id: i64,
+}
+
+#[derive(Default)]
+struct VideoDownloads {
+    state: Mutex<VideoDownloadsState>,
+}
+
+#[derive(Default)]
+struct VideoDownloadsState {
+    next_id: u64,
+    active: Option<ActiveVideoDownload>,
+}
+
+struct ActiveVideoDownload {
+    id: u64,
+    key: VideoKey,
+    cancel: CancellationToken,
+}
+
+impl VideoDownloads {
+    /// Make `key` the one active download, cancelling any other one first. Returns the new
+    /// download's id and its cancellation token.
+    fn start(&self, key: VideoKey) -> (u64, CancellationToken) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(active) = state.active.take() {
+            active.cancel.cancel();
+        }
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        let cancel = CancellationToken::new();
+        state.active = Some(ActiveVideoDownload {
+            id,
+            key,
+            cancel: cancel.clone(),
+        });
+        (id, cancel)
+    }
+
+    /// Whether `key` is the download already running.
+    fn is_active(&self, key: VideoKey) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .as_ref()
+            .is_some_and(|active| {
+                active.key.chat_id == key.chat_id
+                    && active.key.message_id == key.message_id
+                    && active.key.video_id == key.video_id
+            })
+    }
+
+    /// Cancel the active download of one message, e.g. when its player closes.
+    fn cancel_message(&self, chat_id: i64, message_id: i64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let belongs = state.active.as_ref().is_some_and(|active| {
+            active.key.chat_id == chat_id && active.key.message_id == message_id
+        });
+        if belongs && let Some(active) = state.active.take() {
+            active.cancel.cancel();
+        }
+    }
+
+    /// Cancel whatever is downloading, e.g. on logout.
+    fn cancel_all(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(active) = state.active.take() {
+            active.cancel.cancel();
+        }
+    }
+
+    /// Remove `id` from the registry if it is still the active download. Returns whether it was:
+    /// when a newer download replaced it, its late events must be dropped.
+    fn finish(&self, id: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active.as_ref().is_some_and(|active| active.id == id) {
+            state.active = None;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// The account's own profile, as shown and edited in settings.
 #[derive(Debug, Clone, Default)]
@@ -115,17 +233,23 @@ pub enum UiEvent {
     ImageFailed { url: String },
     /// A video download moved forward.
     VideoProgress {
+        chat_id: i64,
         message_id: i64,
         received: u64,
         total: Option<u64>,
     },
     /// The video is downloaded and ready for the in-app player.
     VideoReady {
+        chat_id: i64,
         message_id: i64,
         path: std::path::PathBuf,
     },
     /// The video could not be resolved or downloaded.
-    VideoFailed { message_id: i64, error: String },
+    VideoFailed {
+        chat_id: i64,
+        message_id: i64,
+        error: String,
+    },
     /// A short note for the status line ("saved to ...").
     Notice(String),
     /// Dialog titles learned after the chat list was shown: (chat id, title).
@@ -434,6 +558,10 @@ pub enum UiCommand {
         video_id: i64,
         token: Option<String>,
     },
+    /// The player was closed or moved on: stop downloading this message's video.
+    CancelVideo { chat_id: i64, message_id: i64 },
+    /// Drop cached chats, histories and media files.
+    ClearCache,
     /// Load messages older than `before` (Unix ms).
     LoadOlder { chat_id: i64, before: i64 },
     /// Tell the server the chat is read up to `message_id`.
@@ -574,6 +702,8 @@ impl UiCommand {
             UiCommand::SendVoice { .. } => "send_voice",
             UiCommand::PlayAudio { .. } => "play_audio",
             UiCommand::LoadVideo { .. } => "load_video",
+            UiCommand::CancelVideo { .. } => "cancel_video",
+            UiCommand::ClearCache => "clear_cache",
             UiCommand::LoadOlder { .. } => "load_older",
             UiCommand::MarkRead { .. } => "mark_read",
             UiCommand::LoadSessions => "load_sessions",
@@ -680,7 +810,7 @@ fn invite_link_row(link: ChatLink) -> InviteLinkRow {
 }
 
 /// Delivery state of a message in the history view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Delivery {
     /// On the server.
     #[default]
@@ -692,7 +822,7 @@ pub enum Delivery {
 }
 
 /// The message a reply answers, as shown above the reply's text.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Quote {
     /// Server id of the quoted message.
     pub id: i64,
@@ -703,7 +833,7 @@ pub struct Quote {
 }
 
 /// One message as the history view shows it.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MessageRow {
     /// Server id (0 while pending).
     pub id: i64,
@@ -734,7 +864,7 @@ pub struct MessageRow {
 }
 
 /// One emoji on a message: how many people, and whether it is ours.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactionCount {
     /// The emoji.
     pub emoji: String,
@@ -939,7 +1069,7 @@ pub struct ChatTitle {
 }
 
 /// What kind of chat a row is (`Chat.type`: `DIALOG`, `CHAT`, `CHANNEL` in `core.dll`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ChatKind {
     /// A dialog with one person.
     #[default]
@@ -998,7 +1128,7 @@ impl ChatRow {
 }
 
 /// One row of the chat list.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ChatRow {
     /// Chat id.
     pub id: i64,
@@ -1256,15 +1386,24 @@ async fn demo_flow(
                 let _ = ui.send(UiEvent::ProfileSaved(demo_profile.clone()));
             }
             UiCommand::Typing { .. } => {}
-            UiCommand::LoadVideo { message_id, .. } => {
+            UiCommand::LoadVideo {
+                chat_id,
+                message_id,
+                ..
+            } => {
                 let path = std::env::temp_dir().join(format!(
                     "maxly-video-demo-{}-{message_id}-{}.mp4",
                     std::process::id(),
                     VIDEO_REQUEST.fetch_add(1, Ordering::Relaxed)
                 ));
                 let _ = ui.send(match std::fs::write(&path, DEMO_VIDEO) {
-                    Ok(()) => UiEvent::VideoReady { message_id, path },
+                    Ok(()) => UiEvent::VideoReady {
+                        chat_id,
+                        message_id,
+                        path,
+                    },
                     Err(e) => UiEvent::VideoFailed {
+                        chat_id,
                         message_id,
                         error: format!("Демо-видео не записалось: {e}"),
                     },
@@ -1275,6 +1414,8 @@ async fn demo_flow(
             | UiCommand::SendFile { .. }
             | UiCommand::SendVoice { .. }
             | UiCommand::PlayAudio { .. }
+            | UiCommand::CancelVideo { .. }
+            | UiCommand::ClearCache
             | UiCommand::LinkInfo(_)
             | UiCommand::React { .. }
             | UiCommand::CancelReaction { .. }
@@ -2019,16 +2160,35 @@ async fn run_logged_in(
     let env = Environment::detect();
     let config = config.clone();
 
-    if profile.auth_token().map_err(|e| e.to_string())?.is_none() {
+    let cache = match LocalCache::open(&profile) {
+        Ok(cache) => Some(cache),
+        Err(e) => {
+            tracing::warn!(target: "cache", error = %e, "local cache is off");
+            None
+        }
+    };
+    let had_token = profile.auth_token().map_err(|e| e.to_string())?.is_some();
+    let ui = UiSink::new(ui.clone(), cache.clone());
+    if !had_token {
         let _ = ui.send(UiEvent::Status("Подключение…".into()));
         let session = Session::connect(&config, &mut profile, &env)
             .await
             .map_err(|e| e.to_string())?;
-        let token = login(&session, ui, commands, &env.system_language).await?;
+        let token = login(&session, &ui, commands, &env.system_language).await?;
         profile.set_auth_token(&token).map_err(|e| e.to_string())?;
         session.transport().close();
+        // A fresh login starts with an empty cache: nothing from a previous account.
+        match &cache {
+            Some(cache) => cache.clear_all(),
+            None => LocalCache::clear_profile(&profile),
+        }
+    } else if let Some((me, chats)) = cache.as_ref().and_then(|cache| cache.cached_chats()) {
+        // Show the last known chat list at once; the network answer replaces it when it arrives.
+        tracing::debug!(target: "cache", chats = chats.len(), "chats restored from cache");
+        let _ = ui.tx.send(UiEvent::LoggedIn { me, chats });
     }
 
+    let videos = Arc::new(VideoDownloads::default());
     let (handle, mut events) = Supervisor::spawn(
         config.clone(),
         Arc::new(TlsConnector::new(config)),
@@ -2141,9 +2301,19 @@ async fn run_logged_in(
                 let (http, waiters) = (http.clone(), waiters.clone());
                 match cmd {
                     UiCommand::FetchImage(url) => {
+                        // A disk-cache hit is answered at once, before any network request.
+                        if let Some(bytes) = cache.as_ref().and_then(|cache| cache.image(&url)) {
+                            crate::trace::note(&format!("image {url} cache, {} bytes", bytes.len()));
+                            let _ = ui.send(UiEvent::Image { url, bytes });
+                            continue;
+                        }
+                        let cache = cache.clone();
                         tokio::spawn(async move {
                             let _ = ui.send(match http.download(&url, media::MAX_DOWNLOAD).await {
                                 Ok(bytes) => {
+                                    if let Some(cache) = &cache {
+                                        cache.put_image(&url, &bytes);
+                                    }
                                     crate::trace::note(&format!("image {url} ok, {} bytes", bytes.len()));
                                     UiEvent::Image { url, bytes }
                                 }
@@ -2215,26 +2385,38 @@ async fn run_logged_in(
                         token,
                         url,
                     } => {
+                        let cache = cache.clone();
                         tokio::spawn(async move {
                             let result = async {
-                                if let Some(url) = url {
-                                    return http.download(&url, 32 * 1024 * 1024).await;
+                                if let Some(bytes) = cache
+                                    .as_ref()
+                                    .and_then(|cache| cache.audio(chat_id, message_id, audio_id))
+                                {
+                                    return Ok(bytes);
                                 }
-                                let t = handle.transport()?;
-                                let Some(url) = media::audio_url(
-                                    &t,
-                                    chat_id,
-                                    message_id,
-                                    audio_id,
-                                    token.as_deref(),
-                                )
-                                .await?
-                                else {
-                                    return Err(CoreError::Http(
-                                        "AUDIO_PLAY answer without a URL".into(),
-                                    ));
+                                let bytes = if let Some(url) = url {
+                                    http.download(&url, 32 * 1024 * 1024).await?
+                                } else {
+                                    let t = handle.transport()?;
+                                    let Some(url) = media::audio_url(
+                                        &t,
+                                        chat_id,
+                                        message_id,
+                                        audio_id,
+                                        token.as_deref(),
+                                    )
+                                    .await?
+                                    else {
+                                        return Err(CoreError::Http(
+                                            "AUDIO_PLAY answer without a URL".into(),
+                                        ));
+                                    };
+                                    http.download(&url, 32 * 1024 * 1024).await?
                                 };
-                                http.download(&url, 32 * 1024 * 1024).await
+                                if let Some(cache) = &cache {
+                                    cache.put_audio(chat_id, message_id, audio_id, &bytes);
+                                }
+                                Ok::<_, CoreError>(bytes)
                             }
                             .await;
                             let _ = ui.send(match result {
@@ -2292,9 +2474,32 @@ async fn run_logged_in(
                         video_id,
                         token,
                     } => {
+                        let key = VideoKey {
+                            chat_id,
+                            message_id,
+                            video_id,
+                        };
+                        // A cached video opens at once; switching to it cancels whatever was
+                        // downloading before.
+                        if let Some(path) = cache.as_ref().and_then(|cache| {
+                            cache.video_path(chat_id, message_id, video_id)
+                        }) {
+                            videos.cancel_all();
+                            tracing::debug!(target: "net", chat = chat_id, message = message_id, "video from cache");
+                            let _ = ui.send(UiEvent::VideoReady { chat_id, message_id, path });
+                            continue;
+                        }
+                        // The same video is already downloading: its task keeps reporting progress.
+                        if videos.is_active(key) {
+                            continue;
+                        }
+                        // Only one video downloads at a time: starting another cancels the old
+                        // one so two downloads never compete for bandwidth or the cache.
+                        let (id, cancel) = videos.start(key);
+                        let (cache, videos, media_ui) = (cache.clone(), videos.clone(), ui.clone());
                         let progress_ui = ui.clone();
                         tokio::spawn(async move {
-                            let result = async {
+                            let result: Result<Option<std::path::PathBuf>, CoreError> = async {
                                 let transport = handle.transport()?;
                                 let Some(url) = media::video_url(
                                     &transport,
@@ -2309,42 +2514,111 @@ async fn run_logged_in(
                                         "VIDEO_PLAY не вернул ни одного MP4".into(),
                                     ));
                                 };
-                                let path = std::env::temp_dir().join(format!(
-                                    "maxly-video-{video_id}-{message_id}-{}-{}.mp4",
-                                    std::process::id(),
-                                    VIDEO_REQUEST.fetch_add(1, Ordering::Relaxed)
-                                ));
-                                let mut last = Instant::now();
-                                http.download_file(
-                                    &url,
-                                    media::MAX_VIDEO,
-                                    &path,
-                                    |received, total| {
-                                        if last.elapsed() < Duration::from_millis(250)
-                                            && !total.is_some_and(|total| received >= total)
-                                        {
-                                            return;
+                                if cancel.is_cancelled() {
+                                    return Ok::<_, CoreError>(None);
+                                }
+                                let prepared = match &cache {
+                                    Some(cache) => cache
+                                        .video_temp()
+                                        .map(|temp| (temp, true))
+                                        .map_err(|e| CoreError::Http(format!("cache: {e}"))),
+                                    None => Ok((
+                                        std::env::temp_dir().join(format!(
+                                            "maxly-video-{video_id}-{message_id}-{}-{}.mp4",
+                                            std::process::id(),
+                                            VIDEO_REQUEST.fetch_add(1, Ordering::Relaxed)
+                                        )),
+                                        false,
+                                    )),
+                                };
+                                let (temp, in_cache) = prepared?;
+                                let mut last = Instant::now() - VIDEO_PROGRESS_EVERY;
+                                let outcome = http
+                                    .download_file_until(
+                                        &url,
+                                        media::MAX_VIDEO,
+                                        &temp,
+                                        |received, total| {
+                                            let is_last =
+                                                total.is_some_and(|total| received >= total);
+                                            if !is_last && last.elapsed() < VIDEO_PROGRESS_EVERY {
+                                                return;
+                                            }
+                                            last = Instant::now();
+                                            let _ = progress_ui.send(UiEvent::VideoProgress {
+                                                chat_id,
+                                                message_id,
+                                                received,
+                                                total,
+                                            });
+                                        },
+                                        &cancel,
+                                    )
+                                    .await;
+                                let bytes = match outcome {
+                                    Ok(Some(bytes)) => bytes,
+                                    Ok(None) => return Ok(None),
+                                    Err(e) => {
+                                        let _ = std::fs::remove_file(&temp);
+                                        return Err(e);
+                                    }
+                                };
+                                if cancel.is_cancelled() {
+                                    let _ = std::fs::remove_file(&temp);
+                                    return Ok(None);
+                                }
+                                let path = if in_cache {
+                                    match cache.as_ref().map(|cache| {
+                                        cache.commit_video(chat_id, message_id, video_id, &temp)
+                                    }) {
+                                        Some(Ok(path)) => path,
+                                        Some(Err(e)) => {
+                                            let _ = std::fs::remove_file(&temp);
+                                            return Err(CoreError::Http(format!("cache: {e}")));
                                         }
-                                        last = Instant::now();
-                                        let _ = progress_ui.send(UiEvent::VideoProgress {
-                                            message_id,
-                                            received,
-                                            total,
-                                        });
-                                    },
-                                )
-                                .await?;
-                                Ok::<_, CoreError>(path)
+                                        None => temp,
+                                    }
+                                } else {
+                                    temp
+                                };
+                                crate::trace::note(&format!(
+                                    "video {chat_id}/{message_id} ok, {bytes} bytes"
+                                ));
+                                Ok(Some(path))
                             }
                             .await;
-                            let _ = ui.send(match result {
-                                Ok(path) => UiEvent::VideoReady { message_id, path },
+                            if !videos.finish(id) {
+                                // A newer video replaced this download; its events are not for
+                                // the open player. A finished file is already in the cache.
+                                return;
+                            }
+                            let _ = media_ui.send(match result {
+                                Ok(Some(path)) => UiEvent::VideoReady {
+                                    chat_id,
+                                    message_id,
+                                    path,
+                                },
+                                Ok(None) => return,
                                 Err(e) => UiEvent::VideoFailed {
+                                    chat_id,
                                     message_id,
                                     error: message(&e),
                                 },
                             });
                         });
+                    }
+                    UiCommand::CancelVideo {
+                        chat_id,
+                        message_id,
+                    } => {
+                        videos.cancel_message(chat_id, message_id);
+                    }
+                    UiCommand::ClearCache => {
+                        match &cache {
+                            Some(cache) => cache.clear_all(),
+                            None => tracing::debug!(target: "cache", "no cache to clear"),
+                        }
+                        let _ = ui.send(UiEvent::Notice("Кэш очищен".into()));
                     }
                     UiCommand::OpenChat(chat_id) => {
                         let (handle_r, ui_r) = (handle.clone(), ui.clone());
@@ -2360,9 +2634,28 @@ async fn run_logged_in(
                                 let _ = ui_r.send(UiEvent::ReactionChoices { chat_id, emojis });
                             }
                         });
-                        let (handle_h, ui_h, names_h) =
-                            (handle.clone(), ui.clone(), names.clone());
+                        let (handle_h, ui_h, names_h, cache_h) =
+                            (handle.clone(), ui.clone(), names.clone(), cache.clone());
                         tokio::spawn(async move {
+                            // Show the cached page at once; the server's answer replaces it.
+                            if let Some(cached) = cache_h
+                                .as_ref()
+                                .and_then(|cache| cache.cached_history(chat_id))
+                            {
+                                // Already in the cache: deliver as is, without writing it back.
+                                tracing::debug!(
+                                    target: "cache",
+                                    chat = chat_id,
+                                    age_ms = now_ms() - cached.updated_at,
+                                    messages = cached.messages.len(),
+                                    "history from cache"
+                                );
+                                let _ = ui_h.tx.send(UiEvent::History {
+                                    chat_id,
+                                    messages: cached.messages,
+                                    has_more: cached.has_more,
+                                });
+                            }
                             let result = async {
                                 let t = handle_h.transport()?;
                                 let list = messages::history(&t, chat_id, now_ms(), messages::HISTORY_PAGE).await?;
@@ -2539,9 +2832,19 @@ async fn run_logged_in(
                         });
                     }
                     UiCommand::FetchLottie(url) => {
+                        if let Some(bytes) = cache.as_ref().and_then(|cache| cache.lottie(&url)) {
+                            let _ = ui.send(UiEvent::Lottie { url, bytes });
+                            continue;
+                        }
+                        let cache = cache.clone();
                         tokio::spawn(async move {
                             let _ = ui.send(match http.download(&url, media::MAX_DOWNLOAD).await {
-                                Ok(bytes) => UiEvent::Lottie { url, bytes },
+                                Ok(bytes) => {
+                                    if let Some(cache) = &cache {
+                                        cache.put_lottie(&url, &bytes);
+                                    }
+                                    UiEvent::Lottie { url, bytes }
+                                }
                                 Err(e) => {
                                     crate::trace::note(&format!("lottie {url} failed: {e}"));
                                     UiEvent::LottieFailed { url }
@@ -3522,6 +3825,7 @@ async fn run_logged_in(
                             let _ = ui.send(UiEvent::SessionsFailed(format!("Не удалось выйти: {}", message(&e))));
                             continue;
                         }
+                        videos.cancel_all();
                         let _ = ui.send(UiEvent::LoggedOut);
                         return Ok(true);
                     }
@@ -4185,7 +4489,7 @@ enum Mode {
 /// Run QR or phone login, as the user switches between them, until a login token comes back.
 async fn login(
     session: &Session,
-    ui: &UnboundedSender<UiEvent>,
+    ui: &UiSink,
     commands: &mut UnboundedReceiver<UiCommand>,
     language: &str,
 ) -> Result<zeroize::Zeroizing<String>, String> {
@@ -4270,12 +4574,7 @@ async fn login(
     }
 }
 
-fn ask_code(
-    ui: &UnboundedSender<UiEvent>,
-    phone: &str,
-    request: &CodeRequest,
-    error: Option<String>,
-) {
+fn ask_code(ui: &UiSink, phone: &str, request: &CodeRequest, error: Option<String>) {
     let _ = ui.send(UiEvent::AskCode {
         phone: phone.to_string(),
         length: request.code_length,
@@ -4287,7 +4586,7 @@ fn ask_code(
 /// Handle the 2FA password if asked; `None` sends the user back to the start.
 async fn finish(
     session: &Session,
-    ui: &UnboundedSender<UiEvent>,
+    ui: &UiSink,
     commands: &mut UnboundedReceiver<UiCommand>,
     mut step: AuthStep,
 ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
@@ -4338,7 +4637,7 @@ enum QrOutcome {
 /// phone instead.
 async fn qr_round(
     session: &Session,
-    ui: &UnboundedSender<UiEvent>,
+    ui: &UiSink,
     commands: &mut UnboundedReceiver<UiCommand>,
 ) -> Result<QrOutcome, String> {
     loop {

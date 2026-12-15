@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 use crate::{Database, DbKey, Result, SecretStore, StoreError};
 
 const DB_FILE: &str = "app.db";
+const CACHE_DIR: &str = "cache";
 const IDENTITY_KEY: &str = "identity";
 
 const DATA_DIR: &str = "maxly-gpui";
@@ -42,6 +43,8 @@ pub struct Profile {
     name: String,
     dir: PathBuf,
     db: Database,
+    /// Kept so a second connection (the cache worker) can open the same file.
+    key: DbKey,
     secrets: Arc<dyn SecretStore>,
     identity: Identity,
 }
@@ -78,6 +81,7 @@ impl Profile {
             name: name.to_string(),
             dir,
             db,
+            key,
             secrets,
             identity,
         })
@@ -93,6 +97,12 @@ impl Profile {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
+        }
+        let cache = dir.join(CACHE_DIR);
+        match std::fs::remove_dir_all(&cache) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         secrets.delete(&secret_name(name, "db-key"))?;
         secrets.delete(&secret_name(name, "auth-token"))
@@ -111,6 +121,16 @@ impl Profile {
     /// The encrypted database.
     pub fn database(&self) -> &Database {
         &self.db
+    }
+
+    /// Folder for cached media of this profile (`<profile>/cache`).
+    pub fn cache_dir(&self) -> PathBuf {
+        self.dir.join(CACHE_DIR)
+    }
+
+    /// A second connection to the encrypted profile database, for the cache worker.
+    pub fn open_cache_database(&self) -> Result<Database> {
+        Database::open(&self.dir.join(DB_FILE), &self.key)
     }
 
     /// The device identity.
@@ -248,6 +268,22 @@ mod tests {
         Profile::reset(root.path(), "p", secrets.as_ref()).unwrap();
         let p = Profile::open(root.path(), "p", secrets).unwrap();
         assert_ne!(p.identity().device_id, old_id);
+    }
+
+    #[test]
+    fn cache_connection_shares_the_profile_database() {
+        let root = tempfile::tempdir().unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let p = Profile::open(root.path(), "default", secrets).unwrap();
+        p.database().put("cache.chats", &7u32).unwrap();
+        let cache_db = p.open_cache_database().unwrap();
+        assert_eq!(cache_db.get::<u32>("cache.chats").unwrap(), Some(7));
+        cache_db.put("cache.history", &vec![1u32, 2]).unwrap();
+        assert_eq!(
+            p.database().get::<Vec<u32>>("cache.history").unwrap(),
+            Some(vec![1, 2])
+        );
+        assert_eq!(p.cache_dir(), p.dir().join("cache"));
     }
 
     #[test]

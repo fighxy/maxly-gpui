@@ -10,6 +10,7 @@ mod album;
 mod app_view;
 mod audio;
 mod backend;
+mod cache;
 mod desktop;
 mod instance;
 mod logging;

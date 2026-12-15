@@ -540,10 +540,56 @@ struct VideoInfo {
     duration_ms: i64,
 }
 
+/// Download progress lines inside the video overlay. Kept as its own small view so progress
+/// events repaint two lines instead of rebuilding the whole main screen.
+struct VideoProgressView {
+    progress: Option<(u64, Option<u64>)>,
+}
+
+impl VideoProgressView {
+    fn set(&mut self, progress: Option<(u64, Option<u64>)>, cx: &mut Context<Self>) {
+        if self.progress != progress {
+            self.progress = progress;
+            cx.notify();
+        }
+    }
+
+    fn text(&self) -> String {
+        match self.progress {
+            Some((received, Some(total))) if total > 0 => {
+                format!("Загрузка видео… {}%", received.saturating_mul(100) / total)
+            }
+            Some((received, None)) => {
+                format!("Загрузка видео… {} МБ", received / (1024 * 1024))
+            }
+            _ => "Открытие видео…".to_string(),
+        }
+    }
+}
+
+impl Render for VideoProgressView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let light = gpui_kit::white();
+        let dim = light.opacity(0.65);
+        v_flex()
+            .items_center()
+            .gap_2()
+            .child(div().text_sm().text_color(light).child(self.text()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(dim)
+                    .child("Первый кадр появится через несколько секунд"),
+            )
+    }
+}
+
 /// The in-app video player: the downloaded file, the decoder, and what the controls show.
 struct VideoView {
     /// Bumped on every opening and seek; tasks of an older session compare against it.
     session: u64,
+    /// The chat the video message belongs to.
+    chat_id: i64,
     /// The message the video belongs to.
     message_id: i64,
     /// Sender and time shown in the top bar.
@@ -558,8 +604,6 @@ struct VideoView {
     volume: f32,
     /// A download or the first frame is on its way.
     loading: bool,
-    /// Bytes downloaded and the expected total, when known.
-    progress: Option<(u64, Option<u64>)>,
     /// The downloaded file.
     path: Option<PathBuf>,
     /// Why playback is not possible.
@@ -776,6 +820,8 @@ pub struct AppView {
     viewer_focus: FocusHandle,
     /// The in-app video player, while open.
     video: Option<VideoView>,
+    /// Download progress lines of the video overlay.
+    video_progress: Entity<VideoProgressView>,
     /// Bumped on every opening and seek of the player.
     video_gen: u64,
     /// The newest decoded frame, waiting for the next render to upload it.
@@ -870,6 +916,7 @@ impl AppView {
         let profile_first = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
         let profile_last = cx.new(|cx| InputState::new(window, cx).placeholder("Фамилия"));
         let profile_bio = cx.new(|cx| TextareaState::new(window, cx).placeholder("О себе"));
+        let video_progress = cx.new(|_| VideoProgressView { progress: None });
         let history_list = ListState::new(0, ListAlignment::Top, px(HISTORY_OVERDRAW));
         history_list.set_follow_mode(FollowMode::Tail);
         // Loading the previous page has to wait until this scroll borrow ends.
@@ -1095,6 +1142,7 @@ impl AppView {
             viewer_image: None,
             viewer_focus: cx.focus_handle(),
             video: None,
+            video_progress,
             video_gen: 0,
             video_pending: None,
             video_frame: None,
@@ -1129,6 +1177,34 @@ impl AppView {
     }
 
     fn apply(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // Progress ticks are frequent and belong to the video overlay only: update its small
+        // view and return, so the rest of the screen is not rebuilt on every tick.
+        let event = match event {
+            UiEvent::VideoProgress {
+                chat_id,
+                message_id,
+                received,
+                total,
+            } => {
+                tracing::debug!(
+                    target: "ui",
+                    event = "video_progress",
+                    screen = self.screen.kind(),
+                    "ui event"
+                );
+                let current = self.video.as_ref().is_some_and(|video| {
+                    video.chat_id == chat_id
+                        && video.message_id == message_id
+                        && video.player.is_none()
+                });
+                if current {
+                    self.video_progress
+                        .update(cx, |progress, cx| progress.set(Some((received, total)), cx));
+                }
+                return;
+            }
+            event => event,
+        };
         tracing::debug!(
             target: "ui",
             event = event.kind(),
@@ -1247,45 +1323,47 @@ impl AppView {
                 self.remeasure_open_image(&url);
                 self.invalidate_read_check();
             }
-            UiEvent::VideoProgress {
+            UiEvent::VideoReady {
+                chat_id,
                 message_id,
-                received,
-                total,
+                path,
             } => {
-                if let Some(video) = &mut self.video
-                    && video.message_id == message_id
-                    && video.player.is_none()
-                {
-                    video.progress = Some((received, total));
-                }
-            }
-            UiEvent::VideoReady { message_id, path } => {
                 let ready = self
                     .video
                     .as_mut()
-                    .filter(|video| video.message_id == message_id)
+                    .filter(|video| video.chat_id == chat_id && video.message_id == message_id)
                     .map(|video| {
-                        video.path = Some(path.clone());
-                        video.progress = None;
+                        video.path = Some(path);
                         video.loading = true;
                         video.error = None;
                         (video.session, video.position_ms)
                     });
-                match ready {
-                    Some((session, start)) => self.start_video_session(session, start, cx),
-                    None => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                if let Some((session, start)) = ready {
+                    self.video_progress
+                        .update(cx, |progress, cx| progress.set(None, cx));
+                    self.start_video_session(session, start, cx);
                 }
+                // Otherwise the player was closed or moved on: the file belongs to the video
+                // cache, which evicts it later, so it stays where it is.
             }
-            UiEvent::VideoFailed { message_id, error } => {
+            UiEvent::VideoFailed {
+                chat_id,
+                message_id,
+                error,
+            } => {
+                let mut failed = false;
                 if let Some(video) = &mut self.video
+                    && video.chat_id == chat_id
                     && video.message_id == message_id
                 {
                     video.loading = false;
-                    video.progress = None;
                     video.error = Some(error);
                     video.playing = false;
+                    failed = true;
+                }
+                if failed {
+                    self.video_progress
+                        .update(cx, |progress, cx| progress.set(None, cx));
                 }
             }
             UiEvent::LinkCard { url, card } => {
@@ -6452,9 +6530,9 @@ impl AppView {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        let old_path = self.video.as_ref().and_then(|video| video.path.clone());
         self.video = Some(VideoView {
             session,
+            chat_id,
             message_id,
             title,
             duration_ms: duration_ms.max(0),
@@ -6463,16 +6541,14 @@ impl AppView {
             muted: false,
             volume: 1.,
             loading: true,
-            progress: None,
             path: None,
             error: None,
             player: None,
             ended: false,
         });
-        // Replacing the player dropped the old decoder, so its file is closed.
-        if let Some(path) = old_path {
-            let _ = std::fs::remove_file(path);
-        }
+        self.video_progress
+            .update(cx, |progress, cx| progress.set(None, cx));
+        // Replacing the player drops the old decoder; its file stays in the video cache.
         self.menu_row = None;
         self.video_focus.focus(window, cx);
         if video_id == 0 {
@@ -6500,16 +6576,21 @@ impl AppView {
     }
 
     fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.video.as_ref().and_then(|video| video.path.clone());
+        if let Some(video) = &self.video {
+            let _ = self.commands.send(UiCommand::CancelVideo {
+                chat_id: video.chat_id,
+                message_id: video.message_id,
+            });
+        }
         self.video = None;
         self.video_pending = None;
+        self.video_progress
+            .update(cx, |progress, cx| progress.set(None, cx));
         if let Some(image) = self.video_frame.take() {
             let _ = window.drop_image(image);
         }
-        // The player is dropped with `self.video`: FFmpeg has closed the file by now.
-        if let Some(path) = path {
-            let _ = std::fs::remove_file(path);
-        }
+        // The player is dropped with `self.video`: FFmpeg has closed the file by now. The file
+        // itself belongs to the video cache and is evicted there by age and size.
         cx.notify();
     }
 
@@ -7089,7 +7170,6 @@ impl AppView {
         let muted = video.muted;
         let loading = video.loading;
         let error = video.error.clone();
-        let progress = video.progress;
         let path = video.path.clone();
         let fraction = if duration > 0 {
             position as f32 / duration as f32
@@ -7105,15 +7185,6 @@ impl AppView {
         let (shown_w, shown_h) = (image_size.0 * fit, image_size.1 * fit);
         let left = SIDE + (area.0 - shown_w) / 2.;
         let top = TOP + (area.1 - shown_h) / 2.;
-        let progress_text = match progress {
-            Some((received, Some(total))) if total > 0 => {
-                format!("Загрузка видео… {}%", received.saturating_mul(100) / total)
-            }
-            Some((received, None)) => {
-                format!("Загрузка видео… {} МБ", received / (1024 * 1024))
-            }
-            _ => "Открытие видео…".to_string(),
-        };
         let content = if let Some(error) = error {
             let mut text = v_flex()
                 .max_w(px(560.))
@@ -7189,18 +7260,11 @@ impl AppView {
                     .child(
                         v_flex()
                             .items_center()
-                            .gap_2()
                             .px_5()
                             .py_4()
                             .rounded(cx.theme().radius_tokens().lg)
                             .bg(gpui_kit::black().opacity(0.55))
-                            .child(div().text_sm().text_color(light).child(progress_text))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(dim)
-                                    .child("Первый кадр появится через несколько секунд"),
-                            ),
+                            .child(self.video_progress.clone()),
                     ),
             )
         } else {
@@ -11705,6 +11769,31 @@ impl AppView {
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(local_store_note())
+                .into_any_element(),
+        );
+        local.push(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    "Кэш хранит загруженные фото, видео, голосовые и последние сообщения, \
+                     чтобы чаты открывались сразу и оставались доступны без сети. \
+                     Размер кэша ограничен, старые файлы удаляются автоматически.",
+                )
+                .into_any_element(),
+        );
+        local.push(
+            h_flex()
+                .child(
+                    Button::new("clear-cache")
+                        .outline()
+                        .small()
+                        .label("Очистить кэш")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.commands.send(UiCommand::ClearCache);
+                            cx.notify();
+                        })),
+                )
                 .into_any_element(),
         );
         if let Some(p) = UiSettings::path() {

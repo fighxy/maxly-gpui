@@ -8,8 +8,10 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 /// What a marked range of text is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarkKind {
     Bold,
     Italic,
@@ -33,7 +35,7 @@ pub enum MarkKind {
 }
 
 /// A marked byte range of the shown text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mark {
     pub range: Range<usize>,
     pub kind: MarkKind,

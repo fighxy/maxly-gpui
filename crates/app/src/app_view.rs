@@ -4981,7 +4981,6 @@ impl AppView {
 
     /// Time, "edited", delivery checks and status for the bottom-right corner of a bubble.
     fn bubble_meta(
-        &self,
         m: &MessageRow,
         read: bool,
         checks: &str,
@@ -6869,7 +6868,7 @@ impl AppView {
                 })
                 .map(|(i, a)| {
                     let meta = voice_only.then(|| {
-                        self.bubble_meta(m, read, checks, status, dark, muted, cx)
+                        Self::bubble_meta(m, read, checks, status, dark, muted, cx)
                             .into_any_element()
                     });
                     self.attachment_view(chat_id, m, a, i, meta, cx)
@@ -6930,7 +6929,7 @@ impl AppView {
                         .gap_2()
                         .items_end()
                         .child(self.rich_text(m, message_key, cx))
-                        .child(self.bubble_meta(m, read, checks, status, dark, muted, cx)),
+                        .child(Self::bubble_meta(m, read, checks, status, dark, muted, cx)),
                 )
             })
             .when(!plain_short && !m.text.is_empty(), |this| {
@@ -6948,7 +6947,7 @@ impl AppView {
                         .w_full()
                         .justify_end()
                         .items_center()
-                        .child(self.bubble_meta(m, read, checks, status, dark, muted, cx)),
+                        .child(Self::bubble_meta(m, read, checks, status, dark, muted, cx)),
                 )
             })
             .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {

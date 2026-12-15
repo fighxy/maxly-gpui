@@ -97,6 +97,8 @@ pub enum UiEvent {
         messages: Vec<MessageRow>,
         has_more: bool,
     },
+    /// Loading an older page failed; the history stays as it is.
+    OlderFailed { chat_id: i64, error: String },
     /// Loading a chat's history failed.
     HistoryFailed { chat_id: i64, error: String },
     /// A new message in a chat: received, or ours confirmed by the server (same `cid`).
@@ -275,6 +277,7 @@ impl UiEvent {
             UiEvent::ProfileSaveFailed(_) => "profile_save_failed",
             UiEvent::History { .. } => "history",
             UiEvent::Older { .. } => "older",
+            UiEvent::OlderFailed { .. } => "older_failed",
             UiEvent::HistoryFailed { .. } => "history_failed",
             UiEvent::MessageAdded { .. } => "message_added",
             UiEvent::SendFailed { .. } => "send_failed",
@@ -2237,7 +2240,10 @@ async fn run_logged_in(
                                     let has_more = list.len() >= usize::try_from(messages::HISTORY_PAGE).unwrap_or(40);
                                     UiEvent::Older { chat_id, messages: list.iter().map(|m| names.row(m)).collect(), has_more }
                                 }
-                                Err(e) => UiEvent::Notice(format!("Не удалось загрузить ранние сообщения: {}", message(&e))),
+                                Err(e) => UiEvent::OlderFailed {
+                                    chat_id,
+                                    error: message(&e),
+                                },
                             });
                         });
                     }

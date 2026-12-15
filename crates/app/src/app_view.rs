@@ -84,9 +84,17 @@ impl Screen {
 /// Kept to a few rows: a 120 Hz frame has about 8 ms.
 const HISTORY_OVERDRAW: f32 = 240.;
 
+/// Start loading older messages when this close to the top, px. A bit more than
+/// the overdraw, so the next page is usually ready before the reader hits the edge.
+const HISTORY_PREFETCH_PX: f32 = 320.;
+
 /// How far one frame of a mouse-wheel glide may move, in pixels.
 /// The list applies a whole notch at once; the rest is spread over later frames.
 const WHEEL_FRAME_PX: f32 = 16.;
+
+/// Largest step of one glide frame, px. Keeps a big wheel notch from jumping
+/// a third of its distance in the first frame.
+const WHEEL_MAX_FRAME_PX: f32 = 32.;
 
 /// How long "typing" stays shown after the last typing event.
 const TYPING_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
@@ -308,6 +316,8 @@ struct History {
     has_more: bool,
     /// An older page is on its way.
     loading_older: bool,
+    /// The last older-page request failed; retried only by the button.
+    older_error: Option<String>,
     /// The last message id we told the server we read.
     marked: i64,
 }
@@ -769,18 +779,12 @@ impl AppView {
         history_list.set_follow_mode(FollowMode::Tail);
         // Loading the previous page has to wait until this scroll borrow ends.
         let older = cx.entity().downgrade();
-        history_list.set_scroll_handler(move |ev, _, cx| {
-            if ev.visible_range.start != 0 {
-                return;
-            }
+        history_list.set_scroll_handler(move |_ev, _, cx| {
+            // The handler runs while the list is borrowed and sees the pre-scroll range,
+            // so look at the current position after this update returns.
             let older = older.clone();
             cx.defer(move |cx| {
-                let _ = older.update(cx, |this, cx| {
-                    let Some(chat_id) = this.history_for else {
-                        return;
-                    };
-                    this.load_older(chat_id, cx);
-                });
+                let _ = older.update(cx, |this, cx| this.maybe_load_older(cx));
             });
         });
         let subscriptions = vec![
@@ -1005,6 +1009,8 @@ impl AppView {
                 h.loading = false;
                 h.error = None;
                 h.has_more = has_more;
+                h.loading_older = false;
+                h.older_error = None;
                 for m in pending {
                     h.add(m);
                 }
@@ -1038,8 +1044,11 @@ impl AppView {
                 let lotties: Vec<String> = messages.iter().flat_map(lottie_urls).collect();
                 let h = self.histories.entry(chat_id).or_default();
                 let added = h.prepend(messages);
-                h.has_more = has_more;
                 h.loading_older = false;
+                h.older_error = None;
+                // A page with nothing new (duplicates at the time boundary, or an empty
+                // tail) must not make the prefetch ask for it again in a loop.
+                h.has_more = has_more && added > 0;
                 if self.history_for == Some(chat_id) && added > 0 {
                     // Keep the row the reader was looking at; the old first row
                     // may lose its day header now that older messages sit above it.
@@ -1051,6 +1060,13 @@ impl AppView {
                 self.request_images(urls);
                 self.request_link_previews(links);
                 self.request_lotties(lotties);
+                cx.notify();
+            }
+            UiEvent::OlderFailed { chat_id, error } => {
+                let h = self.histories.entry(chat_id).or_default();
+                h.loading_older = false;
+                h.older_error = Some(error);
+                cx.notify();
             }
             UiEvent::HistoryFailed { chat_id, error } => {
                 tracing::warn!(
@@ -2043,7 +2059,13 @@ impl AppView {
 
     /// Spend a slice of the queued wheel distance. One call is one displayed frame.
     fn pump_glide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let moved = self.step_glide(true) || self.step_glide(false);
+        let moved_history = self.step_glide(true);
+        let moved_chats = self.step_glide(false);
+        if moved_history {
+            // Glide moves the list with scroll_by, which does not fire the scroll handler.
+            self.maybe_load_older(cx);
+        }
+        let moved = moved_history || moved_chats;
         if self.history_glide != 0. || self.chats_glide != 0. {
             cx.on_next_frame(window, |this, window, cx| this.pump_glide(window, cx));
         } else {
@@ -3695,6 +3717,25 @@ impl AppView {
         }
     }
 
+    /// Automatic prefetch: only near the top, and never while a failed page waits for
+    /// an explicit retry, so a dead connection or a server returning duplicates cannot
+    /// turn scrolling into a stream of requests.
+    fn maybe_load_older(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.history_for else {
+            return;
+        };
+        if list_scroll_px(&self.history_list) > HISTORY_PREFETCH_PX {
+            return;
+        }
+        let Some(h) = self.histories.get(&chat_id) else {
+            return;
+        };
+        if !h.has_more || h.loading_older || h.loading || h.older_error.is_some() {
+            return;
+        }
+        self.load_older(chat_id, cx);
+    }
+
     /// Ask for the page before the oldest message shown.
     fn load_older(&mut self, chat_id: i64, cx: &mut Context<Self>) {
         let Some(h) = self.histories.get_mut(&chat_id) else {
@@ -3712,6 +3753,7 @@ impl AppView {
             .is_ok()
         {
             h.loading_older = true;
+            h.older_error = None;
             cx.notify();
         }
     }
@@ -6943,6 +6985,7 @@ impl AppView {
         let older_state = history
             .filter(|h| h.has_more && !h.messages.is_empty())
             .map(|h| h.loading_older);
+        let older_error = history.and_then(|h| h.older_error.clone());
         // The button sits above the transcript only while the first row is in view.
         // Only the very top, so the pill neither blinks in the middle of the first
         // row nor moves the transcript while it is there.
@@ -7018,6 +7061,14 @@ impl AppView {
                             )
                             .when(older_state.is_some() && at_top, |this| {
                                 let loading = older_state == Some(true);
+                                let failed = older_error.is_some() && !loading;
+                                let label = if loading {
+                                    "Загрузка…"
+                                } else if failed {
+                                    "Повторить загрузку"
+                                } else {
+                                    "Показать более ранние"
+                                };
                                 // Floating, so showing it neither shrinks the transcript
                                 // nor moves the rows the reader is looking at.
                                 this.child(
@@ -7028,18 +7079,36 @@ impl AppView {
                                         .right(px(0.))
                                         .justify_center()
                                         .child(
-                                            Button::new("older")
-                                                .ghost()
-                                                .small()
-                                                .label(if loading {
-                                                    "Загрузка…"
-                                                } else {
-                                                    "Показать более ранние"
-                                                })
-                                                .disabled(loading)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.load_older(chat_id, cx)
-                                                })),
+                                            v_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("older")
+                                                        .ghost()
+                                                        .small()
+                                                        .label(label)
+                                                        .disabled(loading)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.load_older(chat_id, cx)
+                                                            },
+                                                        )),
+                                                )
+                                                .when_some(
+                                                    older_error.clone().filter(|_| failed),
+                                                    |this, error| {
+                                                        this.child(
+                                                            div()
+                                                                .max_w(px(420.))
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .text_color(cx.theme().danger)
+                                                                .child(format!(
+                                                                    "Не удалось загрузить: {error}"
+                                                                )),
+                                                        )
+                                                    },
+                                                ),
                                         ),
                                 )
                             })
@@ -8526,26 +8595,9 @@ impl AppView {
             .h(px(40.))
             .flex_shrink_0()
             .items_center()
-            .gap_2()
-            .pl_3()
             .bg(cx.theme().sidebar)
             .border_b_1()
             .border_color(cx.theme().border)
-            .window_control_area(WindowControlArea::Drag)
-            .child(
-                div()
-                    .size(px(20.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .bg(cx.theme().primary)
-                    .text_color(cx.theme().primary_foreground)
-                    .text_xs()
-                    .font_semibold()
-                    .child("M"),
-            )
             .child(
                 h_flex()
                     .id("titlebar-drag")
@@ -8553,12 +8605,32 @@ impl AppView {
                     .min_w_0()
                     .h_full()
                     .items_center()
+                    .gap_2()
+                    .pl_3()
+                    // The drag area must not wrap the window buttons: the platform hit-test
+                    // returns the first control area under the pointer, so a full-bar Drag
+                    // would shadow Min/Max/Close.
+                    .window_control_area(WindowControlArea::Drag)
                     .when(drag, |this| {
                         this.on_mouse_down(MouseButton::Left, |_, window, _| {
                             window.start_window_move();
                         })
                         .on_double_click(|_, window, _| window.zoom_window())
                     })
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .text_xs()
+                            .font_semibold()
+                            .child("M"),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -8624,13 +8696,13 @@ impl AppView {
                     this.bg(cx.theme().secondary_hover)
                 }
             })
-            .when(cfg!(target_os = "linux"), |this| {
-                this.on_click(move |_, window, _| match area {
-                    WindowControlArea::Min => window.minimize_window(),
-                    WindowControlArea::Max => window.zoom_window(),
-                    WindowControlArea::Close => window.remove_window(),
-                    WindowControlArea::Drag => {}
-                })
+            // Explicit actions on every platform: on Windows the native NC hit-test path is
+            // bypassed once GPUI handles the mouse-up, and on Linux there is no NC path at all.
+            .on_click(move |_, window, _| match area {
+                WindowControlArea::Min => window.minimize_window(),
+                WindowControlArea::Max => window.zoom_window(),
+                WindowControlArea::Close => window.remove_window(),
+                WindowControlArea::Drag => {}
             })
             .child(glyph)
     }
@@ -10010,14 +10082,18 @@ fn wheel_glide_extra(delta_y: f32, frame_px: f32) -> f32 {
     if extra.abs() < 0.5 { 0. } else { extra }
 }
 
-/// How far to move on this frame. A fraction of what is left, never less than
+/// How far to move on this frame. A fraction of what is left, capped at
+/// [`WHEEL_MAX_FRAME_PX`] so a big notch starts smoothly, and never less than
 /// [`WHEEL_FRAME_PX`] until the tail, so 120 Hz does not turn into a crawl.
 fn glide_step(remaining: f32) -> f32 {
     let mag = remaining.abs();
     if mag < 0.5 {
         return 0.;
     }
-    let step = (mag * 0.35).max(WHEEL_FRAME_PX).min(mag);
+    let step = (mag * 0.22)
+        .max(WHEEL_FRAME_PX)
+        .min(WHEEL_MAX_FRAME_PX)
+        .min(mag);
     remaining.signum() * step
 }
 
@@ -10180,6 +10256,7 @@ mod tests {
         // A short tail is applied whole. clamp would panic here: the floor is above the tail.
         assert_eq!(glide_step(-44.), -16.);
         assert_eq!(glide_step(-12.), -12.);
+        assert_eq!(glide_step(-300.), -32.);
         assert_eq!(glide_step(0.2), 0.);
     }
 

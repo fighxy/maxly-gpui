@@ -3513,11 +3513,6 @@ impl Names {
         }
     }
 
-    /// Whether the user `id` is known to be a bot account.
-    pub fn is_bot(&self, id: i64) -> bool {
-        self.bots.contains(&id)
-    }
-
     /// Bot flags for dialogs given as (chat id, peer id).
     pub fn bot_flags(&self, peers: &[(i64, i64)]) -> Vec<(i64, bool)> {
         peers

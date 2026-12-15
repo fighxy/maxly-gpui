@@ -437,6 +437,11 @@ fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
         } else {
             new.preview.clone()
         };
+        let preview_thumb = if new.preview.is_empty() {
+            row.preview_thumb.take()
+        } else {
+            new.preview_thumb.clone()
+        };
         let time = row.time.max(new.time);
         let peer_mark = row.peer_mark.max(new.peer_mark);
         // A dialog's photo comes from the contact, which a NOTIF_CHAT may not carry.
@@ -446,6 +451,7 @@ fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
         let muted = row.muted;
         *row = ChatRow {
             preview,
+            preview_thumb,
             time,
             peer_mark,
             avatar,
@@ -1792,6 +1798,7 @@ impl AppView {
         if let Some(pos) = chats.iter().position(|c| c.id == chat_id) {
             let mut row = chats.remove(pos);
             row.preview = message.preview();
+            row.preview_thumb = message.preview_thumb();
             row.time = row.time.max(message.time);
             if !open && !message.out && message.delivery == Delivery::Sent {
                 row.unread += 1;
@@ -3016,18 +3023,19 @@ impl AppView {
 
     /// Show the newest loaded message as the chat's preview (after an edit or a delete).
     fn refresh_preview(&mut self, chat_id: i64) {
-        let Some(last) = self
+        let Some((preview, preview_thumb)) = self
             .histories
             .get(&chat_id)
             .and_then(|h| h.messages.last())
-            .map(MessageRow::preview)
+            .map(|m| (m.preview(), m.preview_thumb()))
         else {
             return;
         };
         if let Screen::Main { chats, .. } = &mut self.screen
             && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
         {
-            row.preview = last;
+            row.preview = preview;
+            row.preview_thumb = preview_thumb;
         }
     }
 
@@ -4445,6 +4453,7 @@ impl AppView {
     }
 
     fn chat_row(
+        &self,
         row: &ChatRow,
         selected: bool,
         typing: Option<String>,
@@ -4453,6 +4462,21 @@ impl AppView {
     ) -> Stateful<Div> {
         let id = row.id;
         let muted = cx.theme().muted_foreground;
+        let thumb_state = if typing.is_none() {
+            row.preview_thumb
+                .as_ref()
+                .and_then(|url| self.images.get(url))
+        } else {
+            None
+        };
+        let thumb = match thumb_state {
+            Some(ImageState::Ready(image)) => Some(image.clone()),
+            _ => None,
+        };
+        let thumb_failed = matches!(thumb_state, Some(ImageState::Failed));
+        let show_thumb =
+            thumb.is_some() || (typing.is_none() && row.preview_thumb.is_some() && !thumb_failed);
+        let show_text = !show_thumb;
         h_flex()
             .id(("chat", u64::from_ne_bytes(id.to_ne_bytes())))
             .w_full()
@@ -4509,31 +4533,65 @@ impl AppView {
                                     .text_xs()
                                     .text_color(muted)
                                     .child(short_time(row.time)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .when(show_thumb, |this| {
+                                this.child(match thumb.clone() {
+                                    Some(image) => img(image)
+                                        .size(px(20.))
+                                        .flex_shrink_0()
+                                        .rounded(px(6.))
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element(),
+                                    None => div()
+                                        .size(px(20.))
+                                        .flex_shrink_0()
+                                        .rounded(px(6.))
+                                        .bg(cx.theme().muted)
+                                        .into_any_element(),
+                                })
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(if typing.is_some() {
+                                        cx.theme().primary
+                                    } else {
+                                        muted
+                                    })
+                                    .line_clamp(2)
+                                    .when(show_text, |this| {
+                                        this.child(
+                                            typing.clone().unwrap_or_else(|| row.preview.clone()),
+                                        )
+                                    }),
                             )
                             .when(row.unread > 0, |this| {
                                 this.child(
                                     div()
-                                        .px_2()
+                                        .flex_shrink_0()
+                                        .min_w(px(20.))
+                                        .h(px(20.))
+                                        .px(px(6.))
                                         .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(cx.theme().primary)
+                                        .text_color(cx.theme().primary_foreground)
                                         .text_xs()
-                                        .bg(cx.theme().danger)
-                                        .text_color(cx.theme().danger_foreground)
+                                        .font_semibold()
                                         .child(row.unread.to_string()),
                                 )
                             }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(if typing.is_some() {
-                                cx.theme().primary
-                            } else {
-                                muted
-                            })
-                            .line_clamp(2)
-                            .child(typing.clone().unwrap_or_else(|| row.preview.clone())),
                     ),
             )
     }
@@ -4892,12 +4950,84 @@ impl AppView {
         }
     }
 
+    /// A synthetic voice waveform: deterministic bar heights from the audio id and length,
+    /// so the bubble reads as a voice message and the same message always looks the same.
+    fn audio_waveform(&self, seed: i64, duration_ms: i64, dark: bool) -> Div {
+        let secs = (duration_ms.max(0) / 1000).clamp(1, 45) as f32;
+        let width = (140. + secs * 6.5).min(250.);
+        let count = ((width / 4.).round() as usize).max(12);
+        let phase = (seed.rem_euclid(1000) as f32) * 0.09;
+        let mut state = (seed as u64)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut bars = h_flex().items_center().gap(px(2.)).h(px(22.));
+        for i in 0..count {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let noise = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+            let envelope = 0.55 + 0.45 * ((i as f32 * 0.62 + phase).sin());
+            let height = 4. + (noise * envelope * 18.).min(18.);
+            bars = bars.child(
+                div()
+                    .w(px(2.))
+                    .h(px(height))
+                    .rounded_full()
+                    .bg(palette::link(dark).opacity(if dark { 0.5 } else { 0.32 })),
+            );
+        }
+        bars
+    }
+
+    /// Time, "edited", delivery checks and status for the bottom-right corner of a bubble.
+    fn bubble_meta(
+        &self,
+        m: &MessageRow,
+        read: bool,
+        checks: &str,
+        status: &str,
+        dark: bool,
+        muted: Hsla,
+        cx: &App,
+    ) -> Div {
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(muted).child(format!(
+                "{}{}",
+                if m.edited { "изменено · " } else { "" },
+                clock(m.time)
+            )))
+            .when(!checks.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(if read { palette::link(dark) } else { muted })
+                        .child(checks.to_string()),
+                )
+            })
+            .when(!status.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(if m.delivery == Delivery::Failed {
+                            cx.theme().danger
+                        } else {
+                            muted
+                        })
+                        .child(status.to_string()),
+                )
+            })
+    }
+
     fn attachment_view(
         &self,
         chat_id: i64,
         m: &MessageRow,
         a: &Attachment,
         index: usize,
+        meta: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match a {
@@ -4956,16 +5086,98 @@ impl AppView {
                     Some(3) => Some("Голосовое ещё обрабатывается"),
                     _ => None,
                 };
+                let dark = cx.theme().is_dark();
+                let link = palette::link(dark);
+                let label = if loading {
+                    "Расшифровка…"
+                } else if hint.is_some() {
+                    "Повторить"
+                } else {
+                    "Расшифровать"
+                };
+                let icon_color = if hint.is_some() && !loading {
+                    cx.theme().danger
+                } else {
+                    link
+                };
+                let transcribe = (message_id != 0 && text.is_none()).then(|| {
+                    Button::new((
+                        "audio-transcribe",
+                        u64::from_ne_bytes(m.id.to_ne_bytes()).wrapping_add(index as u64),
+                    ))
+                    .small()
+                    .ghost()
+                    .w(px(30.))
+                    .h(px(24.))
+                    .px_0()
+                    .rounded(px(8.))
+                    .bg(link.opacity(0.12))
+                    .tooltip(label)
+                    .disabled(loading)
+                    .child(if loading {
+                        h_flex().items_center().justify_center().child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(icon_color)
+                                .child("…"),
+                        )
+                    } else {
+                        h_flex()
+                            .gap(px(2.))
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(Lucide::ArrowRight)
+                                    .size_3()
+                                    .text_color(icon_color),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(icon_color)
+                                    .child("T"),
+                            )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.transcribe_audio(chat_id, message_id, audio_id, cx)
+                    }))
+                });
+                let waveform = self.audio_waveform(audio_id, *duration, dark);
+                let top = h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(waveform)
+                    .when_some(transcribe, |this, button| this.child(button));
+                let bottom = h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(link)
+                            .child(media_duration(*duration)),
+                    )
+                    .when_some(meta, |this, meta| this.child(meta));
                 let row = h_flex()
-                    .gap_3()
+                    .gap_2()
                     .items_center()
                     .child(
                         Button::new((
                             "audio-play",
                             u64::from_ne_bytes(m.id.to_ne_bytes()).wrapping_add(index as u64),
                         ))
-                        .small()
-                        .label("▶")
+                        .primary()
+                        .rounded_full()
+                        .w(px(36.))
+                        .h(px(36.))
+                        .flex_shrink_0()
+                        .tooltip("Слушать")
+                        .child(div().text_size(px(14.)).child("▶"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.play_audio(
                                 chat_id,
@@ -4977,40 +5189,8 @@ impl AppView {
                             )
                         })),
                     )
-                    .child(
-                        v_flex()
-                            .child(div().font_medium().child("Голосовое сообщение"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .opacity(0.7)
-                                    .child(media_duration(*duration)),
-                            ),
-                    )
-                    .when(message_id != 0 && text.is_none(), |this| {
-                        this.child(
-                            Button::new((
-                                "audio-transcribe",
-                                u64::from_ne_bytes(m.id.to_ne_bytes()).wrapping_add(index as u64),
-                            ))
-                            .xsmall()
-                            .ghost()
-                            .label(if loading {
-                                "Расшифровка…"
-                            } else if hint.is_some() {
-                                "Повторить"
-                            } else {
-                                "Расшифровать"
-                            })
-                            .disabled(loading)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.transcribe_audio(chat_id, message_id, audio_id, cx)
-                                },
-                            )),
-                        )
-                    });
-                let mut block = v_flex().gap_1().child(row);
+                    .child(v_flex().min_w_0().gap(px(2.)).child(top).child(bottom));
+                let mut block = v_flex().gap_2().child(row);
                 if let Some(text) = text {
                     block = block.child(div().w_full().text_sm().opacity(0.85).child(text));
                 }
@@ -6645,22 +6825,7 @@ impl AppView {
         let album =
             (!media.is_empty()).then(|| self.album_view(chat_id, m.id, message_key, &media, cx));
         let album_width = album.as_ref().map(|(w, _)| *w);
-        let mut attachments: Vec<AnyElement> = album.map(|(_, e)| e).into_iter().collect();
-        attachments.extend(
-            m.attachments
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| {
-                    !matches!(
-                        a,
-                        Attachment::Other { .. }
-                            | Attachment::Photo { .. }
-                            | Attachment::Video { .. }
-                            | Attachment::Share { .. }
-                    )
-                })
-                .map(|(i, a)| self.attachment_view(chat_id, m, a, i, cx)),
-        );
+        let cards = self.share_cards(m);
         let read = m.out && m.time <= peer_mark;
         let checks = match m.delivery {
             Delivery::Sent if m.out && read => "✓✓",
@@ -6676,13 +6841,47 @@ impl AppView {
         let (bg, fg, muted) = Self::bubble_colors(m.out, cx);
         let show_sender = !m.out && !m.sender.is_empty() && m.sender != chat_title;
         let accent = cx.theme().primary;
+        // A lone voice message carries its duration and time inside the voice row.
+        let voice_only = cards.is_empty()
+            && m.text.is_empty()
+            && media.is_empty()
+            && m.attachments.len() == 1
+            && matches!(m.attachments.first(), Some(Attachment::Audio { .. }));
+        // A short one-line text puts time and checks beside the text, not on a second row.
+        let plain_short = cards.is_empty()
+            && m.attachments.is_empty()
+            && !m.text.is_empty()
+            && !m.text.trim().contains('\n')
+            && m.text.trim().chars().count() <= 32;
+        let mut attachments: Vec<AnyElement> = album.map(|(_, e)| e).into_iter().collect();
+        attachments.extend(
+            m.attachments
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    !matches!(
+                        a,
+                        Attachment::Other { .. }
+                            | Attachment::Photo { .. }
+                            | Attachment::Video { .. }
+                            | Attachment::Share { .. }
+                    )
+                })
+                .map(|(i, a)| {
+                    let meta = voice_only.then(|| {
+                        self.bubble_meta(m, read, checks, status, dark, muted, cx)
+                            .into_any_element()
+                    });
+                    self.attachment_view(chat_id, m, a, i, meta, cx)
+                }),
+        );
         // With an album the caption wraps at the album's width, as in other messengers.
         let max_w = album_width.map_or(520., |w| w + 24.);
         let bubble = v_flex()
             .max_w(px(max_w))
-            .px_3()
-            .py_2()
-            .gap_1()
+            .px(px(10.))
+            .py(px(6.))
+            .gap(px(2.))
             .rounded(px(12.))
             .bg(bg)
             .text_color(fg)
@@ -6725,47 +6924,33 @@ impl AppView {
                 )
             })
             .children(attachments)
-            .when(!m.text.is_empty(), |this| {
+            .when(plain_short, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(self.rich_text(m, message_key, cx))
+                        .child(self.bubble_meta(m, read, checks, status, dark, muted, cx)),
+                )
+            })
+            .when(!plain_short && !m.text.is_empty(), |this| {
                 this.child(self.rich_text(m, message_key, cx))
             })
             .children(
-                self.share_cards(m)
+                cards
                     .into_iter()
                     .enumerate()
                     .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .items_center()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{}{}",
-                        if m.edited { "изменено · " } else { "" },
-                        clock(m.time)
-                    )))
-                    .when(!checks.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(if read { palette::link(dark) } else { muted })
-                                .child(checks),
-                        )
-                    })
-                    .when(!status.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(if m.delivery == Delivery::Failed {
-                                    cx.theme().danger
-                                } else {
-                                    muted
-                                })
-                                .child(status),
-                        )
-                    }),
-            )
+            .when(!plain_short && !voice_only, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .items_center()
+                        .child(self.bubble_meta(m, read, checks, status, dark, muted, cx)),
+                )
+            })
             .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
                 this.child(self.reaction_row(chat_id, m, message_key, window, cx))
             });
@@ -6777,7 +6962,7 @@ impl AppView {
             .id(("msg", key))
             .w_full()
             .px_4()
-            .py_1()
+            .py(px(2.))
             .when(m.out, |this| this.justify_end())
             .when(menu_open, |this| this.bg(highlight))
             .hover(move |this| this.bg(highlight))
@@ -9422,7 +9607,7 @@ impl AppView {
         let typing = self.typing_label(row);
         let avatar = self.avatar(&row.title, row.avatar.as_ref(), 48., cx);
         let menu = self.chat_menu(row, cx);
-        Self::chat_row(row, *selected == Some(row.id), typing, avatar, cx)
+        self.chat_row(row, *selected == Some(row.id), typing, avatar, cx)
             .context_menu(menu)
             .into_any_element()
     }
@@ -9522,6 +9707,7 @@ impl AppView {
             .collect();
         if let Screen::Main { chats, .. } = &self.screen {
             urls.extend(chats.iter().filter_map(|c| c.avatar.clone()));
+            urls.extend(chats.iter().filter_map(|c| c.preview_thumb.clone()));
         }
         self.request_images(urls);
     }

@@ -769,6 +769,71 @@ impl MessageRow {
             })
             .unwrap_or_default()
     }
+
+    /// Small preview image for the chat list when the message is photos or a video without
+    /// its own text. `None` for captions and for media without a preview address.
+    pub fn preview_thumb(&self) -> Option<String> {
+        if !self.text.is_empty() {
+            return None;
+        }
+        preview_media_thumb(&self.attachments)
+    }
+}
+
+/// A small thumbnail URL for the chat list: the MAX CDN takes `fn` to resize an image.
+/// Demo addresses stay as they are so their parser keeps the dimensions.
+fn preview_thumb_url(base: &str) -> String {
+    if base.starts_with("demo://")
+        || base.starts_with("demo-file://")
+        || base.contains("&fn=")
+        || base.contains("?fn=")
+    {
+        base.to_string()
+    } else {
+        format!("{base}&fn=sqr_48")
+    }
+}
+
+/// The first photo (or video poster) of a message as a low-resolution chat-list thumbnail.
+fn preview_media_thumb(attachments: &[Attachment]) -> Option<String> {
+    let base = attachments.iter().find_map(|a| match a {
+        Attachment::Photo { url, .. } if !url.is_empty() => Some(url.as_str()),
+        Attachment::Video {
+            thumbnail: Some(url),
+            ..
+        } if !url.is_empty() => Some(url.as_str()),
+        _ => None,
+    })?;
+    Some(preview_thumb_url(base))
+}
+
+/// Thumbnail for the raw `last_message` of a chat row, forwarded original included.
+fn raw_preview_thumb(message: &messages::Message) -> Option<String> {
+    if message
+        .text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return None;
+    }
+    let forward = message
+        .link
+        .as_deref()
+        .filter(|link| link.type_ == messages::LINK_FORWARD);
+    if let Some(link) = forward
+        && link
+            .message
+            .text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    {
+        return None;
+    }
+    let mut attachments = media::attachments(message);
+    if let Some(link) = forward {
+        attachments.extend(media::attachments(&link.message));
+    }
+    preview_media_thumb(&attachments)
 }
 
 /// One person in the contacts section.
@@ -933,6 +998,9 @@ pub struct ChatRow {
     pub description: String,
     /// The chat's public link (empty if none).
     pub link: String,
+    /// Low-resolution thumbnail for the chat list when the last message is a photo or
+    /// video without a caption; shown instead of the `[Фото]` placeholder.
+    pub preview_thumb: Option<String>,
     /// `favIndex` from the account config. `0` is not pinned; a larger value sorts first.
     pub pin_index: i64,
     /// Notifications for this chat are off.
@@ -1242,6 +1310,7 @@ async fn demo_flow(
             } else {
                 String::new()
             },
+            preview_thumb: (i == 4).then(|| "demo://photo/64x64".to_string()),
             // The team chat is pinned; the channel is muted.
             pin_index: if i == 1 { t } else { 0 },
             muted: i == 3,
@@ -4337,11 +4406,10 @@ fn chat_row_with(
             name.unwrap_or_else(|| format!("id {other}"))
         }
     });
-    let preview = chat
-        .last_message
-        .as_ref()
-        .map(|m| one_line(&message_text(m)))
-        .unwrap_or_default();
+    let (preview, preview_thumb) = match chat.last_message.as_ref() {
+        Some(m) => (one_line(&message_text(m)), raw_preview_thumb(m)),
+        None => (String::new(), None),
+    };
     let kind = match chat.type_.as_str() {
         "CHANNEL" => ChatKind::Channel,
         "CHAT" => ChatKind::Group,
@@ -4378,6 +4446,7 @@ fn chat_row_with(
         is_bot,
         description: chat.description.clone().unwrap_or_default(),
         link: chat.link.clone().unwrap_or_default(),
+        preview_thumb,
         pin_index: 0,
         muted: false,
         can_write,
@@ -5144,6 +5213,60 @@ mod tests {
         };
         assert_eq!(row(vec![video.clone()]).preview(), "Видео");
         assert_eq!(row(vec![photo, video]).preview(), "Альбом");
+    }
+
+    #[test]
+    fn preview_thumbs_replace_photo_labels() {
+        let photo = |url: &str| Attachment::Photo {
+            photo_id: None,
+            url: url.into(),
+            width: 0,
+            height: 0,
+        };
+        let video = Attachment::Video {
+            video_id: 9,
+            token: None,
+            thumbnail: Some("https://i.oneme.ru/t?expires=1".into()),
+            width: 0,
+            height: 0,
+            duration: 0,
+        };
+        let row = |text: &str, attachments| MessageRow {
+            text: text.into(),
+            attachments,
+            ..MessageRow::default()
+        };
+        assert_eq!(
+            row("", vec![photo("https://i.oneme.ru/p?expires=1")])
+                .preview_thumb()
+                .as_deref(),
+            Some("https://i.oneme.ru/p?expires=1&fn=sqr_48")
+        );
+        assert_eq!(
+            row(
+                "",
+                vec![photo("https://i.oneme.ru/p"), photo("https://i.oneme.ru/q")]
+            )
+            .preview_thumb()
+            .as_deref(),
+            Some("https://i.oneme.ru/p&fn=sqr_48")
+        );
+        assert_eq!(
+            row("", vec![video]).preview_thumb().as_deref(),
+            Some("https://i.oneme.ru/t?expires=1&fn=sqr_48")
+        );
+        assert_eq!(
+            row("подпись", vec![photo("https://i.oneme.ru/p")]).preview_thumb(),
+            None,
+            "a caption stays the preview text"
+        );
+        assert_eq!(
+            row("", vec![photo("demo://photo/64x64")])
+                .preview_thumb()
+                .as_deref(),
+            Some("demo://photo/64x64"),
+            "demo URLs keep their dimensions"
+        );
     }
 
     #[test]

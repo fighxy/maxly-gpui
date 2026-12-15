@@ -85,6 +85,11 @@ impl Screen {
 /// Kept to a few rows: a 120 Hz frame has about 8 ms.
 const HISTORY_OVERDRAW: f32 = 240.;
 
+/// Height of a day divider above the first message of a day, px. Fixed, so when an
+/// older page removes the divider from the old first row the anchor can be shifted
+/// by exactly this much and the reader's place does not move.
+const DAY_HEADER_H: f32 = 34.;
+
 /// Rows above and below a rendered bubble whose photos, link cards and animated
 /// emoji are requested ahead of time. The list builds only the visible rows and
 /// its overdraw; this margin starts loading media before a bubble scrolls in.
@@ -94,12 +99,12 @@ const MEDIA_PREFETCH_ROWS: usize = 4;
 /// the overdraw, so the next page is usually ready before the reader hits the edge.
 const HISTORY_PREFETCH_PX: f32 = 320.;
 
-/// How far one frame of a mouse-wheel glide may move, in pixels.
-/// The list applies a whole notch at once; the rest is spread over later frames.
+/// How far one frame of a wheel glide may move, in pixels. Wheel events queue a
+/// distance that is spent over the following frames, so a notch never lands at once.
 const WHEEL_FRAME_PX: f32 = 16.;
 
-/// Largest step of one glide frame, px. Keeps a big wheel notch from jumping
-/// a third of its distance in the first frame.
+/// Largest step of one glide frame, px. Keeps a big notch or a fast trackpad
+/// swipe from jumping a third of its distance in the first frame.
 const WHEEL_MAX_FRAME_PX: f32 = 32.;
 
 /// How long "typing" stays shown after the last typing event.
@@ -738,18 +743,11 @@ pub struct AppView {
     read_pending: Option<(i64, ReadPoint)>,
     /// Bumped when a debounce is replaced or cancelled, so an old timer does nothing.
     read_gen: u64,
-    /// Pixels of a mouse-wheel notch still waiting to be applied to the transcript.
+    /// Pixels of wheel scrolling still waiting to be applied to the transcript.
+    /// Positive moves toward newer messages (down), negative toward older ones (up).
     history_glide: f32,
     /// Same, for the chat list.
     chats_glide: f32,
-    /// Scroll offset, in pixels, at the start of this frame. A notch is measured from here,
-    /// because the list reapplies the whole wheel from that point on every event.
-    history_origin: f32,
-    /// Written again after the chat list resets its rows during render.
-    chats_origin: Cell<f32>,
-    /// Glide still queued at the start of the frame, before this frame's notches.
-    history_glide_base: f32,
-    chats_glide_base: Cell<f32>,
     /// A frame callback is already scheduled to spend the glide.
     glide_on: bool,
     /// Virtual chat list. Rows differ in height (a pin line, an unread badge).
@@ -1063,10 +1061,6 @@ impl AppView {
             read_gen: 0,
             history_glide: 0.,
             chats_glide: 0.,
-            history_origin: 0.,
-            chats_origin: Cell::new(0.),
-            history_glide_base: 0.,
-            chats_glide_base: Cell::new(0.),
             glide_on: false,
             chats_list: ListState::new(0, ListAlignment::Top, px(400.)),
             chats_stamp: Cell::new(0),
@@ -1183,6 +1177,7 @@ impl AppView {
                 messages,
                 has_more,
             } => {
+                let anchor = self.history_list.logical_scroll_top();
                 let h = self.histories.entry(chat_id).or_default();
                 let added = h.prepend(messages);
                 h.loading_older = false;
@@ -1191,10 +1186,20 @@ impl AppView {
                 // tail) must not make the prefetch ask for it again in a loop.
                 h.has_more = has_more && added > 0;
                 if self.history_for == Some(chat_id) && added > 0 {
-                    // Keep the row the reader was looking at; the old first row
-                    // may lose its day header now that older messages sit above it.
+                    // The old first row may lose its day header now that older messages
+                    // of the same day sit above it. Its divider had a fixed height, so
+                    // the anchor can give exactly that much back and the row stays put.
+                    let loses_header = added < h.messages.len()
+                        && day_label(h.messages[added - 1].time)
+                            == day_label(h.messages[added].time);
                     self.history_list.splice(0..0, added);
-                    if added < self.history_list.item_count() {
+                    if loses_header {
+                        if anchor.item_ix == 0 {
+                            self.history_list.scroll_to(ListOffset {
+                                item_ix: added,
+                                offset_in_item: anchor.offset_in_item - px(DAY_HEADER_H),
+                            });
+                        }
                         self.history_list.remeasure_items(added..added + 1);
                     }
                     self.invalidate_read_check();
@@ -1998,6 +2003,7 @@ impl AppView {
             .map(|h| h.messages.len())
             .unwrap_or(0);
         let list_count = self.history_list.item_count();
+        let was_following = self.history_list.is_following_tail();
         match stored {
             Stored::Pushed if list_count + 1 == now => {
                 self.history_list.splice(list_count..list_count, 1);
@@ -2005,9 +2011,18 @@ impl AppView {
             Stored::Updated(ix) if ix < list_count => {
                 self.history_list.remeasure_items(ix..ix + 1);
             }
-            _ => self.history_list.reset(now),
+            // A duplicate delivery changes nothing; resetting here would throw
+            // away every measured row and snap a scrolled-up reader to the top.
+            Stored::Skipped => {}
+            _ => {
+                let anchor = self.history_list.logical_scroll_top();
+                self.history_list.reset(now);
+                if !was_following && anchor.item_ix < now {
+                    self.history_list.scroll_to(anchor);
+                }
+            }
         }
-        if own || self.history_list.is_following_tail() {
+        if own || was_following {
             self.history_list.set_follow_mode(FollowMode::Tail);
         }
         // A new row at the tail may now be visible and count as read; a row
@@ -2281,59 +2296,50 @@ impl AppView {
         )
     }
 
-    /// The list already jumped by the whole notch. Keep one frame of it and
-    /// play the rest on the following frames, one slice per refresh.
-    fn glide_history(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.glide_wheel(ev, true, window, cx);
+    /// Wheel over the transcript: stop the list from applying the notch itself
+    /// and queue it for the glide instead. A jump measured from pixel offsets is
+    /// not reliable here: the pixel offset of a fixed item anchor grows while rows
+    /// above it are measured, so scrolling up would misread its own motion. The
+    /// event delta is exact.
+    fn wheel_history(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.wheel_glide(ev, true, window, cx);
+        cx.stop_propagation();
     }
 
-    fn glide_chats(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.glide_wheel(ev, false, window, cx);
+    /// Same for the chat list.
+    fn wheel_chats(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.wheel_glide(ev, false, window, cx);
+        cx.stop_propagation();
     }
 
-    fn glide_wheel(
+    fn wheel_glide(
         &mut self,
         ev: &ScrollEvent,
         history: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A trackpad already sends a small delta on each frame.
-        if ev.delta.precise() {
+        let items = if history {
+            self.history_list.item_count()
+        } else {
+            self.chats_list.item_count()
+        };
+        if items == 0 {
             return;
         }
-        let list = if history {
-            self.history_list.clone()
-        } else {
-            self.chats_list.clone()
-        };
-        if list.item_count() == 0 {
+        // The same line height the list itself uses, so a mouse notch moves the
+        // familiar distance. Positive delta points toward older messages (up).
+        let delta = f32::from(ev.delta.pixel_delta(px(20.)).y);
+        if delta == 0. {
             return;
         }
-        let origin = if history {
-            self.history_origin
-        } else {
-            self.chats_origin.get()
-        };
-        let base = if history {
-            self.history_glide_base
-        } else {
-            self.chats_glide_base.get()
-        };
-        // The list already moved. Measure that, and keep only one frame of it.
-        // A second notch in the same frame is measured from the same origin.
-        let moved = list_scroll_px(&list) - origin;
-        let extra = wheel_glide_extra(-moved, WHEEL_FRAME_PX);
         if history {
-            self.history_glide = base + extra;
+            self.history_glide -= delta;
         } else {
-            self.chats_glide = base + extra;
+            self.chats_glide -= delta;
         }
-        if extra == 0. {
-            return;
-        }
-        list.scroll_by(px(-extra));
         self.kick_glide(window, cx);
+        cx.notify();
     }
 
     fn step_glide(&mut self, history: bool) -> bool {
@@ -6116,7 +6122,13 @@ impl AppView {
         });
         match frame {
             Some(image) => img(image).w(px(28.)).h(px(28.)).into_any_element(),
+            // The placeholder takes the same box as the frame, so a row keeps its
+            // measured height once the Lottie frames arrive.
             None => div()
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_sm()
                 .child(fallback.to_string())
                 .into_any_element(),
@@ -8090,6 +8102,7 @@ impl AppView {
         let Some(message) = history.messages.get(ix) else {
             return div().into_any_element();
         };
+        let row = row_key(message);
         let day = day_label(message.time);
         let new_day = ix == 0
             || history
@@ -8097,19 +8110,31 @@ impl AppView {
                 .get(ix - 1)
                 .is_none_or(|prev| day_label(prev.time) != day);
         let bubble = self.bubble(chat, message, window, cx);
-        if !new_day {
-            return bubble;
-        }
+        // The row takes the wheel before the list sees it, so the list never jumps
+        // by a whole notch: the glide alone moves the offset, one slice per frame.
         v_flex()
+            .id(("hist-row", row))
             .w_full()
-            .child(
-                h_flex().w_full().justify_center().py_2().child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(day),
-                ),
+            .on_scroll(
+                cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                    this.wheel_history(ev, window, cx)
+                }),
             )
+            .when(new_day, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(DAY_HEADER_H))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(day),
+                        ),
+                )
+            })
             .child(bubble)
             .into_any_element()
     }
@@ -8336,9 +8361,10 @@ impl AppView {
                                             }
                                         }),
                                     )
-                                    // Runs after the list has already jumped by the whole notch.
+                                    // Rows stop the wheel before the list sees it; this
+                                    // catches the wheel over the margins beside the column.
                                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                                        this.glide_history(ev, window, cx);
+                                        this.wheel_history(ev, window, cx);
                                     }))
                                     .child(
                                         div().size_full().flex().justify_center().child(
@@ -10820,16 +10846,12 @@ impl AppView {
             }
             self.chats_stamp.set(stamp);
         }
-        // Reset and remeasure happen above, and they change the pixel offset.
-        // The wheel measures its jump from whatever the list will paint.
-        self.chats_origin.set(list_scroll_px(&self.chats_list));
-        self.chats_glide_base.set(self.chats_glide);
         div()
             .id("chat-scroll")
             .size_full()
             .relative()
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                this.glide_chats(ev, window, cx);
+                this.wheel_chats(ev, window, cx);
             }))
             .child(
                 list(
@@ -10860,6 +10882,9 @@ impl AppView {
         let avatar = self.avatar(&row.title, row.avatar.as_ref(), 48., cx);
         let menu = self.chat_menu(row, cx);
         self.chat_row(row, *selected == Some(row.id), typing, avatar, cx)
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                this.wheel_chats(ev, window, cx);
+            }))
             .context_menu(menu)
             .into_any_element()
     }
@@ -11978,13 +12003,6 @@ fn local_store_note() -> &'static str {
     }
 }
 
-fn wheel_glide_extra(delta_y: f32, frame_px: f32) -> f32 {
-    let applied = -delta_y;
-    let keep = applied.signum() * applied.abs().min(frame_px);
-    let extra = applied - keep;
-    if extra.abs() < 0.5 { 0. } else { extra }
-}
-
 /// How far to move on this frame. A fraction of what is left, capped at
 /// [`WHEEL_MAX_FRAME_PX`] so a big notch starts smoothly, and never less than
 /// [`WHEEL_FRAME_PX`] until the tail, so 120 Hz does not turn into a crawl.
@@ -12048,10 +12066,6 @@ impl Render for AppView {
             self.history_list.item_count(),
             self.chats_list.item_count(),
         );
-        self.history_origin = list_scroll_px(&self.history_list);
-        self.chats_origin.set(list_scroll_px(&self.chats_list));
-        self.history_glide_base = self.history_glide;
-        self.chats_glide_base.set(self.chats_glide);
         // Read marks follow the transcript the user is actually shown. Entering
         // or leaving that view cancels a pending mark and schedules a fresh check
         // after the frame is laid out.
@@ -12161,22 +12175,18 @@ impl Render for AppView {
 #[cfg(test)]
 mod tests {
     use super::{
-        Delivery, History, MessageRow, WHEEL_FRAME_PX, day_label_in, glide_step, normalize_phone,
-        short_time_in, wheel_glide_extra,
+        Delivery, History, MessageRow, day_label_in, glide_step, normalize_phone, short_time_in,
     };
 
     #[test]
-    fn a_wheel_notch_keeps_one_frame_and_glides_the_rest() {
-        // Three lines of 20px, toward older messages. The list jumps 60px;
-        // one frame stays, 44px is given back to the glide.
-        assert_eq!(wheel_glide_extra(60., WHEEL_FRAME_PX), -44.);
-        assert_eq!(wheel_glide_extra(-60., WHEEL_FRAME_PX), 44.);
-        assert_eq!(wheel_glide_extra(10., WHEEL_FRAME_PX), 0.);
-        assert_eq!(wheel_glide_extra(0., WHEEL_FRAME_PX), 0.);
-        // A short tail is applied whole. clamp would panic here: the floor is above the tail.
+    fn a_wheel_notch_is_spread_over_frames() {
+        // A queued notch glides in 16px slices, capped at 32px per frame, and a
+        // short tail is applied whole. clamp would panic on the tail: the floor is
+        // above it.
         assert_eq!(glide_step(-44.), -16.);
         assert_eq!(glide_step(-12.), -12.);
         assert_eq!(glide_step(-300.), -32.);
+        assert_eq!(glide_step(44.), 16.);
         assert_eq!(glide_step(0.2), 0.);
     }
 

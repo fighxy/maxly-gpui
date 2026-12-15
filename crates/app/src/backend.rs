@@ -4554,12 +4554,8 @@ mod tests {
             channel(2, None, Some(admin)).can_write,
             "admin from adminParticipants"
         );
-        let other: BTreeMap<i64, AdminParticipant> = [
-            (1, AdminParticipant::default()),
-            (3, AdminParticipant::default()),
-        ]
-        .into_iter()
-        .collect();
+        let other: BTreeMap<i64, AdminParticipant> =
+            [(3, AdminParticipant::default())].into_iter().collect();
         assert!(
             !channel(2, Some(vec![3]), Some(other)).can_write,
             "a subscriber cannot post in a channel"

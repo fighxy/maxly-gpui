@@ -241,6 +241,18 @@ pub enum UiEvent {
         query: String,
         hits: Vec<PublicHitRow>,
     },
+    /// In-chat message search page (or its failure) for `query`; `request` is the
+    /// generation the UI sent it with, `append` continues an earlier page.
+    ChatSearch {
+        chat_id: i64,
+        query: String,
+        request: u64,
+        append: bool,
+        hits: Vec<SearchHitRow>,
+        marker: Option<i64>,
+        total: Option<i32>,
+        error: Option<String>,
+    },
     /// A search hit was opened; the loaded history ends at that message.
     Jumped {
         chat_id: i64,
@@ -329,6 +341,7 @@ impl UiEvent {
             UiEvent::ChatCreated(_) => "chat_created",
             UiEvent::SearchHits { .. } => "search_hits",
             UiEvent::PublicHits { .. } => "public_hits",
+            UiEvent::ChatSearch { .. } => "chat_search",
             UiEvent::Jumped { .. } => "jumped",
             UiEvent::Members { .. } => "members",
             UiEvent::InviteLinks { .. } => "invite_links",
@@ -439,6 +452,15 @@ pub enum UiCommand {
     CreateGroup { title: String },
     /// Search messages on the server in every chat.
     SearchServer { query: String },
+    /// Search messages on the server inside one chat or channel; `marker` continues
+    /// an earlier page, `request` is echoed back with the answer.
+    SearchInChat {
+        chat_id: i64,
+        query: String,
+        marker: Option<i64>,
+        request: u64,
+        append: bool,
+    },
     /// Search public chats and people on the server.
     SearchPublic { query: String },
     /// Join a chat by its public or invite link.
@@ -561,6 +583,7 @@ impl UiCommand {
             UiCommand::RenameChat { .. } => "rename_chat",
             UiCommand::CreateGroup { .. } => "create_group",
             UiCommand::SearchServer { .. } => "search_server",
+            UiCommand::SearchInChat { .. } => "search_in_chat",
             UiCommand::SearchPublic { .. } => "search_public",
             UiCommand::JoinChat { .. } => "join_chat",
             UiCommand::AddContact { .. } => "add_contact",
@@ -1207,6 +1230,7 @@ async fn demo_flow(
             UiCommand::RenameChat { .. } => {}
             UiCommand::CreateGroup { .. } => {}
             UiCommand::SearchServer { .. } => {}
+            UiCommand::SearchInChat { .. } => {}
             UiCommand::SearchPublic { .. } => {}
             UiCommand::JoinChat { .. } => {}
             UiCommand::AddContact { .. } => {}
@@ -1392,6 +1416,48 @@ async fn demo_flow(
                     chat_id,
                     messages,
                     has_more,
+                });
+            }
+            UiCommand::SearchInChat {
+                chat_id,
+                query,
+                request,
+                append,
+                ..
+            } => {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let needle = query.trim().to_lowercase();
+                let hits: Vec<SearchHitRow> = if needle.is_empty() {
+                    Vec::new()
+                } else {
+                    demo_history(chat_id, t)
+                        .into_iter()
+                        .rev()
+                        .filter(|m| {
+                            let hay = if m.text.trim().is_empty() {
+                                m.preview()
+                            } else {
+                                m.text.clone()
+                            };
+                            hay.to_lowercase().contains(&needle)
+                        })
+                        .map(|message| SearchHitRow {
+                            chat_id,
+                            chat_title: String::new(),
+                            message,
+                        })
+                        .collect()
+                };
+                let total = i32::try_from(hits.len()).ok();
+                let _ = ui.send(UiEvent::ChatSearch {
+                    chat_id,
+                    query,
+                    request,
+                    append,
+                    hits,
+                    marker: None,
+                    total,
+                    error: None,
                 });
             }
             UiCommand::Forward { .. } => {}
@@ -2987,6 +3053,64 @@ async fn run_logged_in(
                                     message(&e)
                                 )),
                             });
+                        });
+                    }
+                    UiCommand::SearchInChat {
+                        chat_id,
+                        query,
+                        marker,
+                        request,
+                        append,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = match handle.transport() {
+                                Ok(t) => {
+                                    max_core::search::chat_messages(
+                                        &t, chat_id, &query, 20, marker,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let event = match result {
+                                Ok(page) => {
+                                    let names =
+                                        names.read().unwrap_or_else(PoisonError::into_inner);
+                                    let hits = page
+                                        .hits
+                                        .into_iter()
+                                        .map(|hit| SearchHitRow {
+                                            chat_id,
+                                            chat_title: String::new(),
+                                            message: names.row(&hit.message),
+                                        })
+                                        .collect();
+                                    UiEvent::ChatSearch {
+                                        chat_id,
+                                        query,
+                                        request,
+                                        append,
+                                        hits,
+                                        marker: page.marker,
+                                        total: page.total,
+                                        error: None,
+                                    }
+                                }
+                                Err(e) => UiEvent::ChatSearch {
+                                    chat_id,
+                                    query,
+                                    request,
+                                    append,
+                                    hits: Vec::new(),
+                                    marker: None,
+                                    total: None,
+                                    error: Some(format!(
+                                        "Не удалось выполнить поиск: {}",
+                                        message(&e)
+                                    )),
+                                },
+                            };
+                            let _ = ui.send(event);
                         });
                     }
                     UiCommand::SearchPublic { query } => {

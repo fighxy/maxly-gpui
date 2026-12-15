@@ -600,6 +600,23 @@ fn human_size(bytes: i64) -> String {
     }
 }
 
+/// One hit of the in-chat search shown in the results panel.
+#[derive(Clone)]
+struct ChatSearchHit {
+    /// The message row.
+    message: MessageRow,
+    /// Came from the server (rather than only the loaded history).
+    server: bool,
+}
+
+/// One message found by the sidebar search, before it is turned into a row.
+struct FoundMessage {
+    chat_id: i64,
+    chat_title: String,
+    chat_avatar: Option<String>,
+    message: MessageRow,
+}
+
 /// Root view of the main window.
 pub struct AppView {
     images: HashMap<String, ImageState>,
@@ -676,6 +693,36 @@ pub struct AppView {
     public_search: Option<(String, Vec<PublicHitRow>)>,
     /// A public search request is running.
     public_search_loading: bool,
+    /// Bumped on every sidebar search change; old debounces do nothing.
+    search_gen: u64,
+    /// Search inside the open chat or channel.
+    chat_search: Entity<InputState>,
+    /// The search bar replaces the chat header.
+    chat_search_open: bool,
+    /// The chat the in-chat search belongs to.
+    chat_search_chat: Option<i64>,
+    /// The query the current in-chat hits belong to.
+    chat_search_query: String,
+    /// In-chat search hits, newest first.
+    chat_search_hits: Vec<ChatSearchHit>,
+    /// The picked hit, an index into `chat_search_hits`.
+    chat_search_index: Option<usize>,
+    /// How many messages match in the chat, when the server said.
+    chat_search_total: Option<i32>,
+    /// Marker for the next server page.
+    chat_search_marker: Option<i64>,
+    /// A fresh server search page is on its way.
+    chat_search_loading: bool,
+    /// The next server page is on its way.
+    chat_search_more: bool,
+    /// Why the last server search failed.
+    chat_search_error: Option<String>,
+    /// Bumped on every query change; answers for older ones are dropped.
+    chat_search_gen: u64,
+    /// The message row tinted after a jump: (chat id, message id).
+    highlight_message: Option<(i64, i64)>,
+    /// Bumped whenever a highlight is set, so an older timer leaves a newer one.
+    highlight_gen: u64,
     /// Virtual transcript of the open chat. Only the rows on screen are built.
     history_list: ListState,
     /// Chat the transcript belongs to. `None` until a chat is open.
@@ -821,6 +868,7 @@ impl AppView {
         });
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Найти"));
+        let chat_search = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск в чате"));
         let profile_first = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
         let profile_last = cx.new(|cx| InputState::new(window, cx).placeholder("Фамилия"));
         let profile_bio = cx.new(|cx| TextareaState::new(window, cx).placeholder("О себе"));
@@ -850,12 +898,30 @@ impl AppView {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.search_open = !this.search.read(cx).value().trim().is_empty();
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, _, ev: &InputEvent, _, cx| match ev {
+                    InputEvent::Change => {
+                        this.search_open = !this.search.read(cx).value().trim().is_empty();
+                        this.search_changed(cx);
+                    }
+                    InputEvent::PressEnter { .. } => this.search_now(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &chat_search,
+                window,
+                |this, _, ev: &InputEvent, _, cx| match ev {
+                    InputEvent::Change => this.chat_search_changed(cx),
+                    InputEvent::PressEnter { shift, .. } => {
+                        let step = if *shift { -1 } else { 1 };
+                        this.chat_search_step(step, cx);
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe_in(&profile_first, window, |_, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -973,6 +1039,21 @@ impl AppView {
             server_search_loading: false,
             public_search: None,
             public_search_loading: false,
+            search_gen: 0,
+            chat_search,
+            chat_search_open: false,
+            chat_search_chat: None,
+            chat_search_query: String::new(),
+            chat_search_hits: Vec::new(),
+            chat_search_index: None,
+            chat_search_total: None,
+            chat_search_marker: None,
+            chat_search_loading: false,
+            chat_search_more: false,
+            chat_search_error: None,
+            chat_search_gen: 0,
+            highlight_message: None,
+            highlight_gen: 0,
             history_list,
             history_for: None,
             shown_transcript: None,
@@ -1363,8 +1444,15 @@ impl AppView {
                 self.sticker_catalog = None;
                 self.sticker_loading = false;
                 self.sticker_note = None;
+                self.search_gen = self.search_gen.wrapping_add(1);
+                self.server_search = None;
+                self.server_search_loading = false;
                 self.public_search = None;
                 self.public_search_loading = false;
+                self.chat_search_open = false;
+                self.chat_search_chat = None;
+                self.reset_chat_search();
+                self.highlight_message = None;
                 self.animoji_picks.clear();
                 self.screen = Screen::Status("Вы вышли из аккаунта".into());
             }
@@ -1668,12 +1756,34 @@ impl AppView {
                 self.open_chat(row.id, cx);
             }
             UiEvent::SearchHits { query, hits } => {
-                self.server_search = Some((query, hits));
-                self.server_search_loading = false;
+                if self.search.read(cx).value().trim() == query {
+                    self.server_search = Some((query, hits));
+                    self.server_search_loading = false;
+                }
             }
             UiEvent::PublicHits { query, hits } => {
-                self.public_search = Some((query, hits));
-                self.public_search_loading = false;
+                if self.search.read(cx).value().trim() == query {
+                    self.public_search = Some((query, hits));
+                    self.public_search_loading = false;
+                }
+            }
+            UiEvent::ChatSearch {
+                chat_id,
+                query,
+                request,
+                append,
+                hits,
+                marker,
+                total,
+                error,
+            } => {
+                if self.chat_search_open
+                    && self.chat_search_chat == Some(chat_id)
+                    && self.chat_search_gen == request
+                    && self.chat_search_query == query
+                {
+                    self.chat_search_apply(append, hits, marker, total, error);
+                }
             }
             UiEvent::Jumped { chat_id, messages } => {
                 if let Screen::Main {
@@ -1774,6 +1884,8 @@ impl AppView {
                 for h in self.histories.values_mut() {
                     h.loading_older = false;
                 }
+                self.server_search_loading = false;
+                self.public_search_loading = false;
             }
             UiEvent::SendFailed {
                 chat_id,
@@ -2571,199 +2683,356 @@ impl AppView {
         }
     }
 
-    /// Local search over loaded chats and their loaded history, with an optional server search.
+    /// Search over chats, channels and messages: local matches at once, server
+    /// results for the query once they arrive.
     fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let raw = self.search.read(cx).value().trim().to_string();
         let query = raw.to_lowercase();
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let primary = cx.theme().primary;
+        let hover = cx.theme().secondary_hover;
+        let mark_bg = primary.opacity(0.22);
         if query.is_empty() {
             return v_flex()
                 .p_4()
                 .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Введите имя чата или текст сообщения.")
+                .text_color(muted)
+                .child("Введите имя чата, канала или текст сообщения.")
                 .into_any_element();
         }
         let Screen::Main { chats, .. } = &self.screen else {
             return div().into_any_element();
         };
-        let muted = cx.theme().muted_foreground;
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut hits = 0;
-        for chat in chats {
-            if hits >= 40 {
-                break;
-            }
-            if chat.title.to_lowercase().contains(&query)
-                || chat.preview.to_lowercase().contains(&query)
-            {
-                let id = chat.id;
-                let title = chat.title.clone();
-                rows.push(
-                    Button::new(("search-chat", id as u64))
-                        .ghost()
-                        .w_full()
-                        .label(title)
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_search_chat(id, cx)))
-                        .into_any_element(),
-                );
-                hits += 1;
-            }
-            let Some(history) = self.histories.get(&chat.id) else {
-                continue;
-            };
-            for message in history.messages.iter().rev() {
-                if hits >= 40 {
-                    break;
-                }
-                if !message.text.to_lowercase().contains(&query)
-                    && !message.sender.to_lowercase().contains(&query)
-                {
-                    continue;
-                }
-                let id = chat.id;
-                let message_id = message.id;
-                let key = (id as u64).wrapping_mul(31).wrapping_add(message_id as u64);
-                let mut label = one_line(&message.text);
-                if label.chars().count() > 80 {
-                    label = label.chars().take(79).collect::<String>() + "…";
-                }
-                let label = if message.sender.is_empty() {
-                    format!("{} — {label}", chat.title)
-                } else {
-                    format!("{} — {}: {label}", chat.title, message.sender)
-                };
-                rows.push(
-                    Button::new(("search-message", key))
-                        .ghost()
-                        .w_full()
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_search_message(id, message_id, cx)
-                        }))
-                        .into_any_element(),
-                );
-                hits += 1;
-            }
-        }
         let mut list = v_flex()
             .id("search-results")
             .p_2()
             .gap_1()
             .overflow_y_scroll();
-        if rows.is_empty() {
+
+        // Chats and channels whose title or last-message preview matches.
+        let mut chat_rows: Vec<AnyElement> = Vec::new();
+        for chat in chats {
+            if chat_rows.len() >= 20 {
+                break;
+            }
+            if !chat.title.to_lowercase().contains(&query)
+                && !chat.preview.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let id = chat.id;
+            let title = chat.title.clone();
+            let preview = if chat.preview.is_empty() {
+                String::new()
+            } else if chat.preview_sender.is_empty() {
+                chat.preview.clone()
+            } else {
+                format!("{}: {}", chat.preview_sender, chat.preview)
+            };
+            let avatar = self.avatar(&chat.title, chat.avatar.as_ref(), 40., cx);
+            chat_rows.push(
+                h_flex()
+                    .id(("search-chat", id as u64))
+                    .w_full()
+                    .gap_3()
+                    .px_2()
+                    .py_2()
+                    .items_center()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_search_chat(id, cx)))
+                    .child(avatar)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_semibold().truncate().child(title))
+                            .when(!preview.is_empty(), |this| {
+                                this.child(
+                                    div().text_xs().text_color(muted).truncate().child(preview),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !chat_rows.is_empty() {
+            list = list
+                .child(Self::search_section("Чаты и каналы", muted))
+                .children(chat_rows);
+        }
+
+        // Messages in the loaded history, merged with the server's answer for this query.
+        let mut messages: Vec<FoundMessage> = Vec::new();
+        for chat in chats {
+            if messages.len() >= 30 {
+                break;
+            }
+            let Some(history) = self.histories.get(&chat.id) else {
+                continue;
+            };
+            for message in history.messages.iter().rev() {
+                if messages.len() >= 30 {
+                    break;
+                }
+                let hay = if message.text.trim().is_empty() {
+                    message.preview()
+                } else {
+                    message.text.clone()
+                };
+                if !hay.to_lowercase().contains(&query)
+                    && (message.sender.is_empty()
+                        || !message.sender.to_lowercase().contains(&query))
+                {
+                    continue;
+                }
+                messages.push(FoundMessage {
+                    chat_id: chat.id,
+                    chat_title: chat.title.clone(),
+                    chat_avatar: chat.avatar.clone(),
+                    message: message.clone(),
+                });
+            }
+        }
+        if let Some((found_query, found)) = &self.server_search
+            && found_query == &raw
+        {
+            let mut merged: Vec<FoundMessage> = Vec::new();
+            let mut seen: HashSet<(i64, i64)> = HashSet::new();
+            for hit in found {
+                let key = (hit.chat_id, hit.message.id);
+                if hit.message.id != 0 && !seen.insert(key) {
+                    continue;
+                }
+                let chat = chats.iter().find(|c| c.id == hit.chat_id);
+                let title = if !hit.chat_title.is_empty() {
+                    hit.chat_title.clone()
+                } else {
+                    chat.map(|c| c.title.clone())
+                        .unwrap_or_else(|| format!("Чат {}", hit.chat_id))
+                };
+                merged.push(FoundMessage {
+                    chat_id: hit.chat_id,
+                    chat_title: title,
+                    chat_avatar: chat.and_then(|c| c.avatar.clone()),
+                    message: hit.message.clone(),
+                });
+            }
+            for local in messages {
+                let key = (local.chat_id, local.message.id);
+                if local.message.id != 0 && !seen.insert(key) {
+                    continue;
+                }
+                merged.push(local);
+            }
+            messages = merged;
+        }
+        let mut message_rows: Vec<AnyElement> = Vec::new();
+        for found in &messages {
+            let chat_id = found.chat_id;
+            let message_id = found.message.id;
+            let time = found.message.time;
+            let who = if found.message.out {
+                "Вы".to_string()
+            } else {
+                found.message.sender.clone()
+            };
+            let hay = if found.message.text.trim().is_empty() {
+                found.message.preview()
+            } else {
+                found.message.text.clone()
+            };
+            let snippet = search_snippet(&hay, &raw, 120);
+            let highlighted = highlighted_text(&snippet, &raw, mark_bg, fg);
+            let avatar = self.avatar(&found.chat_title, found.chat_avatar.as_ref(), 40., cx);
+            let key = message_rows.len() as u64;
+            message_rows.push(
+                h_flex()
+                    .id(("search-message", key))
+                    .w_full()
+                    .gap_3()
+                    .px_2()
+                    .py_2()
+                    .items_start()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_search_message(chat_id, message_id, cx)
+                    }))
+                    .child(avatar)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .truncate()
+                                            .child(found.chat_title.clone()),
+                                    )
+                                    .when(!who.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(primary)
+                                                .child(who),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(hit_time(time)),
+                                    ),
+                            )
+                            .child(div().text_sm().text_color(fg).child(highlighted)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !message_rows.is_empty() {
+            list = list
+                .child(Self::search_section("Сообщения", muted))
+                .children(message_rows);
+        }
+        if self.server_search_loading || self.public_search_loading {
             list = list.child(
                 div()
-                    .p_2()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Ищем…"),
+            );
+        } else if messages.is_empty()
+            && chat_rows.is_empty()
+            && self
+                .server_search
+                .as_ref()
+                .is_some_and(|(found_query, _)| found_query == &raw)
+        {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_2()
                     .text_sm()
                     .text_color(muted)
-                    .child("В загруженных чатах ничего не найдено."),
+                    .child("Сообщений не найдено."),
             );
-        } else {
-            list = list
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("В загруженных чатах"),
-                )
-                .children(rows);
         }
-        list = list.child(div().text_xs().text_color(muted).child("На сервере"));
-        if self.server_search_loading {
-            list = list.child(div().p_2().text_sm().text_color(muted).child("Ищем…"));
-        } else if let Some((found_query, found)) = &self.server_search
-            && found_query.eq_ignore_ascii_case(&raw)
+
+        // Public chats, channels and people from SEARCH_PUBLIC.
+        if let Some((found_query, found)) = &self.public_search
+            && found_query == &raw
+            && !found.is_empty()
         {
-            if found.is_empty() {
-                list = list.child(
-                    div()
-                        .p_2()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Ничего не найдено."),
-                );
-            }
+            list = list.child(Self::search_section("Каналы и люди", muted));
             for (ix, hit) in found.iter().enumerate() {
-                let chat_title = if hit.chat_title.is_empty() {
-                    chats
-                        .iter()
-                        .find(|c| c.id == hit.chat_id)
-                        .map(|c| c.title.clone())
-                        .unwrap_or_else(|| format!("Чат {}", hit.chat_id))
-                } else {
-                    hit.chat_title.clone()
-                };
-                let mut text = one_line(&hit.message.text);
-                if text.chars().count() > 70 {
-                    text = text.chars().take(69).collect::<String>() + "…";
-                }
-                let sender = if hit.message.sender.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}: ", hit.message.sender)
-                };
-                let label = format!("{chat_title} — {sender}{text}");
-                let chat_id = hit.chat_id;
-                let time = hit.message.time;
-                let message_id = hit.message.id;
-                list = list.child(
-                    Button::new(("search-server-hit", ix as u64))
-                        .ghost()
-                        .w_full()
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_search_hit(chat_id, time, message_id, cx)
-                        })),
-                );
-            }
-        }
-        let ask = raw.clone();
-        list = list.child(
-            Button::new("search-server")
-                .ghost()
-                .small()
-                .label("Искать на сервере")
-                .on_click(cx.listener(move |this, _, _, cx| this.search_server(ask.clone(), cx))),
-        );
-        list = list.child(div().text_xs().text_color(muted).child("Публичный поиск"));
-        if self.public_search_loading {
-            list = list.child(div().p_2().text_sm().text_color(muted).child("Ищем…"));
-        } else if let Some((found_query, found)) = &self.public_search
-            && found_query.eq_ignore_ascii_case(&raw)
-        {
-            if found.is_empty() {
-                list = list.child(
-                    div()
-                        .p_2()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Ничего не найдено."),
-                );
-            }
-            for (ix, hit) in found.iter().enumerate() {
-                let label = format!("{} — {}", hit.title, hit.subtitle);
                 let link = hit.link.clone();
                 let contact_id = hit.contact_id;
+                let avatar = self.avatar(&hit.title, hit.avatar.as_ref(), 40., cx);
+                let title = hit.title.clone();
+                let subtitle = hit.subtitle.clone();
                 list = list.child(
-                    Button::new(("search-public-hit", ix as u64))
-                        .ghost()
+                    h_flex()
+                        .id(("search-public-hit", ix as u64))
                         .w_full()
-                        .label(label)
+                        .gap_3()
+                        .px_2()
+                        .py_2()
+                        .items_center()
+                        .rounded(px(10.))
+                        .cursor_pointer()
+                        .hover(move |this| this.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_public_hit(link.clone(), contact_id, cx)
-                        })),
+                        }))
+                        .child(avatar)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().font_semibold().truncate().child(title))
+                                .child(
+                                    div().text_xs().text_color(muted).truncate().child(subtitle),
+                                ),
+                        ),
                 );
             }
         }
-        let ask = raw.clone();
-        list.child(
-            Button::new("search-public")
-                .ghost()
-                .small()
-                .label("Искать людей и каналы")
-                .on_click(cx.listener(move |this, _, _, cx| this.search_public(ask.clone(), cx))),
-        )
-        .into_any_element()
+        list.into_any_element()
+    }
+
+    /// A small muted heading between groups of search results.
+    fn search_section(title: &str, muted: Hsla) -> AnyElement {
+        div()
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .text_xs()
+            .font_medium()
+            .text_color(muted)
+            .child(title.to_string())
+            .into_any_element()
+    }
+
+    /// The sidebar search text changed: local results update at once, server
+    /// queries (messages across chats and public search) wait for a pause.
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        let raw = self.search.read(cx).value().trim().to_string();
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let generation = self.search_gen;
+        self.server_search_loading = false;
+        self.public_search_loading = false;
+        if raw.is_empty() {
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.search_gen != generation {
+                    return;
+                }
+                let now = view.search.read(cx).value().trim().to_string();
+                if now != raw {
+                    return;
+                }
+                view.search_server(raw.clone(), cx);
+                view.search_public(raw, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Run both server searches for the current sidebar query right away (Enter).
+    fn search_now(&mut self, cx: &mut Context<Self>) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let raw = self.search.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.search_server(raw.clone(), cx);
+        self.search_public(raw, cx);
     }
 
     fn open_search_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
@@ -2775,6 +3044,7 @@ impl AppView {
     fn open_search_message(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
         self.search_open = false;
         self.open_chat(chat_id, cx);
+        self.flash_message(chat_id, message_id, cx);
         if let Some(history) = self.histories.get(&chat_id)
             && let Some(ix) = history.messages.iter().position(|m| m.id == message_id)
         {
@@ -2792,6 +3062,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.search_open = false;
+        self.flash_message(chat_id, message_id, cx);
         if time > 0 {
             if self
                 .commands
@@ -2815,9 +3086,6 @@ impl AppView {
             .is_ok()
         {
             self.server_search_loading = true;
-            if let Screen::Main { status, .. } = &mut self.screen {
-                *status = Some("Ищем на сервере…".into());
-            }
             cx.notify();
         }
     }
@@ -2830,9 +3098,6 @@ impl AppView {
             .is_ok()
         {
             self.public_search_loading = true;
-            if let Screen::Main { status, .. } = &mut self.screen {
-                *status = Some("Ищем людей и каналы…".into());
-            }
             cx.notify();
         }
     }
@@ -2861,6 +3126,341 @@ impl AppView {
             *status = Some("Добавляем контакт…".into());
         }
         cx.notify();
+    }
+
+    /// Tint a message row for a moment after jumping to it.
+    fn flash_message(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        if message_id == 0 {
+            return;
+        }
+        self.highlight_message = Some((chat_id, message_id));
+        self.highlight_gen = self.highlight_gen.wrapping_add(1);
+        let generation = self.highlight_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.highlight_gen == generation {
+                    view.highlight_message = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Drop in-chat search hits and make answers still on their way obsolete.
+    fn reset_chat_search(&mut self) {
+        self.chat_search_gen = self.chat_search_gen.wrapping_add(1);
+        self.chat_search_query.clear();
+        self.chat_search_hits.clear();
+        self.chat_search_index = None;
+        self.chat_search_total = None;
+        self.chat_search_marker = None;
+        self.chat_search_loading = false;
+        self.chat_search_more = false;
+        self.chat_search_error = None;
+    }
+
+    /// Open the search bar of the chat and put the caret in it.
+    fn open_chat_search(
+        &mut self,
+        chat_id: i64,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_search_open && self.chat_search_chat == Some(chat_id) {
+            let handle = self.chat_search.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            return;
+        }
+        self.chat_search_open = true;
+        self.chat_search_chat = Some(chat_id);
+        self.reset_chat_search();
+        self.chat_search.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.set_value("", window, cx);
+        });
+        let handle = self.chat_search.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Close the in-chat search bar and return focus to the composer.
+    fn close_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_search_open {
+            return;
+        }
+        self.chat_search_open = false;
+        self.chat_search_chat = None;
+        self.reset_chat_search();
+        self.chat_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// The in-chat query changed: local matches appear at once, the server is
+    /// asked once typing pauses.
+    fn chat_search_changed(&mut self, cx: &mut Context<Self>) {
+        let raw = self.chat_search.read(cx).value().trim().to_string();
+        let chat_id = self.chat_search_chat;
+        self.reset_chat_search();
+        let generation = self.chat_search_gen;
+        self.chat_search_query = raw.clone();
+        if raw.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(chat_id) = chat_id else {
+            return;
+        };
+        self.chat_search_hits = self.chat_search_local(chat_id, &raw);
+        self.chat_search_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.chat_search_gen != generation
+                    || view.chat_search_chat != Some(chat_id)
+                    || view.chat_search_query != raw
+                {
+                    return;
+                }
+                view.chat_search_request(chat_id, raw, None, false, generation, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Ask the server for the current in-chat query right away (Enter before the
+    /// debounce fired).
+    fn chat_search_now(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.chat_search_chat else {
+            return;
+        };
+        if self.chat_search_query.is_empty() {
+            return;
+        }
+        self.chat_search_gen = self.chat_search_gen.wrapping_add(1);
+        let generation = self.chat_search_gen;
+        self.chat_search_loading = true;
+        self.chat_search_more = false;
+        self.chat_search_marker = None;
+        self.chat_search_error = None;
+        let query = self.chat_search_query.clone();
+        self.chat_search_request(chat_id, query, None, false, generation, cx);
+    }
+
+    /// Send one in-chat search request: a fresh page or the next one after `marker`.
+    fn chat_search_request(
+        &mut self,
+        chat_id: i64,
+        query: String,
+        marker: Option<i64>,
+        append: bool,
+        request: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .commands
+            .send(UiCommand::SearchInChat {
+                chat_id,
+                query,
+                marker,
+                request,
+                append,
+            })
+            .is_ok()
+        {
+            if append {
+                self.chat_search_more = true;
+            } else {
+                self.chat_search_loading = true;
+            }
+            cx.notify();
+        } else {
+            if append {
+                self.chat_search_more = false;
+            } else {
+                self.chat_search_loading = false;
+            }
+            self.chat_search_error = Some("Поиск недоступен: соединение закрыто.".into());
+            cx.notify();
+        }
+    }
+
+    /// The next page of the in-chat server search.
+    fn chat_search_next_page(&mut self, cx: &mut Context<Self>) {
+        let (Some(chat_id), Some(marker)) = (self.chat_search_chat, self.chat_search_marker) else {
+            return;
+        };
+        if self.chat_search_more || self.chat_search_loading || self.chat_search_query.is_empty() {
+            return;
+        }
+        let generation = self.chat_search_gen;
+        let query = self.chat_search_query.clone();
+        self.chat_search_request(chat_id, query, Some(marker), true, generation, cx);
+    }
+
+    /// Messages in the loaded history of the chat that match the query, newest first.
+    fn chat_search_local(&self, chat_id: i64, query: &str) -> Vec<ChatSearchHit> {
+        let needle = query.to_lowercase();
+        let Some(history) = self.histories.get(&chat_id) else {
+            return Vec::new();
+        };
+        history
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| {
+                let hay = if m.text.trim().is_empty() {
+                    m.preview()
+                } else {
+                    m.text.clone()
+                };
+                hay.to_lowercase().contains(&needle)
+                    || (!m.sender.is_empty() && m.sender.to_lowercase().contains(&needle))
+            })
+            .take(40)
+            .map(|m| ChatSearchHit {
+                message: m.clone(),
+                server: false,
+            })
+            .collect()
+    }
+
+    /// Step to the next (+1, older) or previous (-1, newer) hit and jump to it.
+    fn chat_search_step(&mut self, step: isize, cx: &mut Context<Self>) {
+        let count = self.chat_search_hits.len();
+        if count == 0 {
+            if self.chat_search_loading && !self.chat_search_query.is_empty() {
+                // The debounce has not fired yet; ask right away instead of waiting.
+                self.chat_search_now(cx);
+            }
+            return;
+        }
+        let next = match self.chat_search_index {
+            Some(ix) => (ix as isize + step).rem_euclid(count as isize) as usize,
+            None if step >= 0 => 0,
+            None => count - 1,
+        };
+        self.chat_search_pick(next, cx);
+    }
+
+    /// Pick a hit: tint its row in the transcript and scroll or load to it.
+    fn chat_search_pick(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(hit) = self.chat_search_hits.get(ix).cloned() else {
+            return;
+        };
+        let Some(chat_id) = self.chat_search_chat else {
+            return;
+        };
+        self.chat_search_index = Some(ix);
+        let message_id = hit.message.id;
+        self.flash_message(chat_id, message_id, cx);
+        let loaded = self
+            .histories
+            .get(&chat_id)
+            .and_then(|h| h.messages.iter().position(|m| m.id == message_id));
+        if let Some(row) = loaded {
+            self.history_list.scroll_to_reveal_item(row);
+        } else if hit.message.time > 0
+            && self
+                .commands
+                .send(UiCommand::JumpToMessage {
+                    chat_id,
+                    time: hit.message.time,
+                })
+                .is_ok()
+        {
+            if let Screen::Main { status, .. } = &mut self.screen {
+                *status = Some("Открывается…".into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Put a server answer into the in-chat search list: the first page replaces
+    /// the list (keeping local-only hits), next pages append unseen messages.
+    fn chat_search_apply(
+        &mut self,
+        append: bool,
+        hits: Vec<SearchHitRow>,
+        marker: Option<i64>,
+        total: Option<i32>,
+        error: Option<String>,
+    ) {
+        if append {
+            self.chat_search_more = false;
+            if let Some(error) = error {
+                self.chat_search_error = Some(error);
+                return;
+            }
+            self.chat_search_error = None;
+            for hit in hits {
+                let id = hit.message.id;
+                if id != 0 && self.chat_search_hits.iter().any(|h| h.message.id == id) {
+                    continue;
+                }
+                self.chat_search_hits.push(ChatSearchHit {
+                    message: hit.message,
+                    server: true,
+                });
+            }
+            self.chat_search_marker = marker;
+            let shown = i32::try_from(self.chat_search_hits.len()).unwrap_or(i32::MAX);
+            if let Some(total) = total {
+                self.chat_search_total = Some(total.max(shown));
+            }
+            return;
+        }
+        self.chat_search_loading = false;
+        if let Some(error) = error {
+            self.chat_search_error = Some(error);
+            return;
+        }
+        self.chat_search_error = None;
+        let selected_id = self
+            .chat_search_index
+            .and_then(|ix| self.chat_search_hits.get(ix))
+            .map(|h| h.message.id)
+            .filter(|id| *id != 0);
+        let mut merged: Vec<ChatSearchHit> = Vec::new();
+        let mut seen: HashSet<i64> = HashSet::new();
+        for hit in hits {
+            let id = hit.message.id;
+            if id != 0 && !seen.insert(id) {
+                continue;
+            }
+            merged.push(ChatSearchHit {
+                message: hit.message,
+                server: true,
+            });
+        }
+        let local: Vec<ChatSearchHit> = self
+            .chat_search_hits
+            .iter()
+            .filter(|h| !h.server)
+            .cloned()
+            .collect();
+        for hit in local {
+            let id = hit.message.id;
+            if id != 0 && !seen.insert(id) {
+                continue;
+            }
+            merged.push(hit);
+        }
+        let shown = i32::try_from(merged.len()).unwrap_or(i32::MAX);
+        self.chat_search_total = total.map(|t| t.max(shown));
+        self.chat_search_marker = marker;
+        self.chat_search_index =
+            selected_id.and_then(|id| merged.iter().position(|h| h.message.id == id));
+        self.chat_search_hits = merged;
     }
 
     fn set_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
@@ -2982,6 +3582,22 @@ impl AppView {
 
     fn open_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
         tracing::debug!(target: "ui", chat = chat_id, "open chat");
+        let current = match &self.screen {
+            Screen::Main { selected, .. } => *selected,
+            _ => None,
+        };
+        if current != Some(chat_id) {
+            self.compose = None;
+            self.emoji_open = false;
+            self.sticker_open = false;
+            self.info_menu_open = false;
+            if self.chat_search_open && self.chat_search_chat != Some(chat_id) {
+                self.chat_search_open = false;
+                self.chat_search_chat = None;
+                self.reset_chat_search();
+            }
+            self.highlight_message = None;
+        }
         if self.members_chat != Some(chat_id) {
             self.members.clear();
             self.members_chat = None;
@@ -2995,12 +3611,6 @@ impl AppView {
         else {
             return;
         };
-        if *selected != Some(chat_id) {
-            self.compose = None;
-            self.emoji_open = false;
-            self.sticker_open = false;
-            self.info_menu_open = false;
-        }
         if self.read_paused_for == Some(chat_id) {
             self.read_paused_for = None;
         }
@@ -7009,6 +7619,8 @@ impl AppView {
         let key = message_key;
         // The row under the mouse, and the row whose menu is open, are tinted across the width.
         let highlight = cx.theme().foreground.opacity(0.06);
+        let found = self.highlight_message == Some((chat_id, m.id));
+        let found_tint = cx.theme().primary.opacity(0.18);
         let menu_open = self.menu_row == Some(key);
         h_flex()
             .id(("msg", key))
@@ -7016,6 +7628,7 @@ impl AppView {
             .px_4()
             .py(px(2.))
             .when(m.out, |this| this.justify_end())
+            .when(found, |this| this.bg(found_tint))
             .when(menu_open, |this| this.bg(highlight))
             .hover(move |this| this.bg(highlight))
             .on_mouse_down(
@@ -7941,13 +8554,298 @@ impl AppView {
                                             }),
                                     ),
                             ),
+                    )
+                    .when(
+                        self.chat_search_open && self.chat_search_chat == Some(chat_id),
+                        |this| this.child(self.chat_search_panel(chat, cx)),
                     ),
             )
+    }
+
+    /// The chat header while the in-chat search is open: a back button, the
+    /// search pill, the match counter and previous/next/close buttons.
+    fn chat_search_header(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Stateful<Div> {
+        let total = self.chat_search_hits.len();
+        let counter = if self.chat_search_query.is_empty() {
+            String::new()
+        } else if let Some(ix) = self.chat_search_index {
+            format!("{} из {total}", ix + 1)
+        } else if total > 0 {
+            format!("Найдено: {total}")
+        } else if self.chat_search_loading {
+            "Ищем…".to_string()
+        } else {
+            String::new()
+        };
+        let has_hits = total > 0;
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .id("chat-search-header")
+            .gap_2()
+            .px_4()
+            .py_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                Button::new("chat-search-back")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::ArrowLeft)
+                    .tooltip("Закрыть поиск")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.close_chat_search(window, cx)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(36.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(10.))
+                    .bg(cx.theme().muted)
+                    .child(Icon::new(Lucide::Search).size_4().text_color(muted))
+                    .child(
+                        Input::new(&self.chat_search)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(34.))
+                            .w_full(),
+                    ),
+            )
+            .when(!counter.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(counter),
+                )
+            })
+            .child(
+                Button::new("chat-search-prev")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::ChevronUp)
+                    .tooltip("Предыдущее совпадение")
+                    .disabled(!has_hits)
+                    .on_click(cx.listener(|this, _, _, cx| this.chat_search_step(-1, cx))),
+            )
+            .child(
+                Button::new("chat-search-next")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::ChevronDown)
+                    .tooltip("Следующее совпадение")
+                    .disabled(!has_hits)
+                    .on_click(cx.listener(|this, _, _, cx| this.chat_search_step(1, cx))),
+            )
+            .child(
+                Button::new("chat-search-close")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::X)
+                    .tooltip("Закрыть поиск")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.close_chat_search(window, cx)),
+                    ),
+            )
+    }
+
+    /// The floating results card of the in-chat search under the header.
+    fn chat_search_panel(&self, chat: &ChatRow, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.chat_search_query.clone();
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let primary = cx.theme().primary;
+        let hover = cx.theme().secondary_hover;
+        let selected_bg = palette::selected_row(cx.theme().is_dark());
+        let mark_bg = primary.opacity(0.24);
+        let count_label = if query.is_empty() {
+            String::new()
+        } else {
+            match self.chat_search_total {
+                Some(total) => format!("Найдено: {total}"),
+                None if self.chat_search_hits.is_empty() => String::new(),
+                None => format!("Найдено: {}", self.chat_search_hits.len()),
+            }
+        };
+        let mut body = v_flex()
+            .id("chat-search-body")
+            .w_full()
+            .max_h(px(340.))
+            .overflow_y_scroll();
+        if query.is_empty() {
+            body = body.child(
+                div()
+                    .px_4()
+                    .py_4()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Введите слово или фразу — поиск идёт по сообщениям этого чата."),
+            );
+        } else if self.chat_search_hits.is_empty() {
+            let text = if self.chat_search_loading {
+                "Ищем…".to_string()
+            } else if let Some(error) = &self.chat_search_error {
+                error.clone()
+            } else {
+                "Ничего не найдено.".to_string()
+            };
+            body = body.child(div().px_4().py_4().text_sm().text_color(muted).child(text));
+        } else {
+            for (ix, hit) in self.chat_search_hits.iter().enumerate() {
+                let m = &hit.message;
+                let time = m.time;
+                let selected = self.chat_search_index == Some(ix);
+                let who = if m.out {
+                    "Вы".to_string()
+                } else {
+                    m.sender.clone()
+                };
+                let hay = if m.text.trim().is_empty() {
+                    m.preview()
+                } else {
+                    m.text.clone()
+                };
+                let snippet = search_snippet(&hay, &query, 120);
+                let highlighted = highlighted_text(&snippet, &query, mark_bg, fg);
+                body = body.child(
+                    h_flex()
+                        .id(("chat-search-hit", ix as u64))
+                        .w_full()
+                        .gap_3()
+                        .px_4()
+                        .py_2()
+                        .items_start()
+                        .cursor_pointer()
+                        .when(selected, |this| this.bg(selected_bg))
+                        .hover(move |this| this.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.chat_search_pick(ix, cx)))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(!who.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(primary)
+                                                    .child(who),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(hit_time(time)),
+                                        ),
+                                )
+                                .child(div().text_sm().text_color(fg).child(highlighted)),
+                        ),
+                );
+            }
+        }
+        let heading = if query.is_empty() {
+            "Поиск по сообщениям".to_string()
+        } else if count_label.is_empty() {
+            format!("Поиск: «{query}»")
+        } else {
+            count_label
+        };
+        let mut card = v_flex()
+            .id("chat-search-card")
+            .w(px(CANVAS_W))
+            .max_w_full()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .overflow_hidden()
+            .occlude()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(heading),
+                    )
+                    .when(self.chat_search_loading || self.chat_search_more, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Ищем…"),
+                        )
+                    })
+                    .when(self.chat_search_marker.is_some(), |this| {
+                        this.child(
+                            Button::new("chat-search-more")
+                                .ghost()
+                                .xsmall()
+                                .label("Показать ещё")
+                                .disabled(self.chat_search_loading || self.chat_search_more)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.chat_search_next_page(cx)),
+                                ),
+                        )
+                    }),
+            );
+        if let Some(error) = &self.chat_search_error
+            && !self.chat_search_hits.is_empty()
+        {
+            card = card.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        card = card.child(body);
+        h_flex()
+            .absolute()
+            .top(px(8.))
+            .left_0()
+            .right_0()
+            .justify_center()
+            .px_4()
+            .child(card)
+            .into_any_element()
     }
 
     /// The bar above the history: back, photo, title, and typing or subscribers under it.
     /// A click on the title opens or closes the profile panel.
     fn chat_header(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Stateful<Div> {
+        if self.chat_search_open && self.chat_search_chat == Some(chat.id) {
+            return self.chat_search_header(chat, cx);
+        }
         let (subtitle, highlight) = match self.typing_label(chat) {
             Some(typing) => (Some(typing), true),
             None => (chat.members_line(), false),
@@ -7980,6 +8878,10 @@ impl AppView {
                         this.sticker_open = false;
                         this.compose = None;
                         this.menu_row = None;
+                        this.chat_search_open = false;
+                        this.chat_search_chat = None;
+                        this.reset_chat_search();
+                        this.highlight_message = None;
                         cx.notify();
                     })),
             )
@@ -8039,10 +8941,18 @@ impl AppView {
                     .ghost()
                     .small()
                     .icon(Lucide::Search)
-                    .tooltip("Поиск")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let handle = this.search.read(cx).focus_handle(cx);
-                        handle.focus(window, cx);
+                    .tooltip(if chat.kind == ChatKind::Channel {
+                        "Поиск в канале"
+                    } else {
+                        "Поиск в чате"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let placeholder = if channel {
+                            "Поиск в канале"
+                        } else {
+                            "Поиск в чате"
+                        };
+                        this.open_chat_search(chat_id, placeholder, window, cx);
                     })),
             )
     }
@@ -9268,7 +10178,7 @@ impl AppView {
     ) -> Stateful<Div> {
         let unread: i32 = chats.iter().map(|c| c.unread.max(0)).sum();
         let (title, list): (&str, AnyElement) = match self.section {
-            Section::Chats if self.search_open => ("Чаты", self.search_results(cx)),
+            Section::Chats if self.search_open => ("Поиск", self.search_results(cx)),
             Section::Chats => ("Чаты", self.chat_list(cx)),
             Section::Contacts => ("Контакты", self.contact_list(cx).into_any_element()),
             Section::Calls => (
@@ -10958,6 +11868,96 @@ fn clock(ms: i64) -> String {
     zoned(ms, &jiff::tz::TimeZone::system())
         .map(|z| z.strftime("%H:%M").to_string())
         .unwrap_or_default()
+}
+
+/// "14.12 09:30" for messages of this year, with the year for older ones.
+fn hit_time(ms: i64) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    let Some(at) = zoned(ms, &tz) else {
+        return String::new();
+    };
+    let now = jiff::Timestamp::now().to_zoned_datetime(tz);
+    if at.year() == now.year() {
+        at.strftime("%d.%m %H:%M").to_string()
+    } else {
+        at.strftime("%d.%m.%Y %H:%M").to_string()
+    }
+}
+
+/// Byte ranges of `text` where `query` occurs, ignoring case.
+fn query_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let lower = text.to_lowercase();
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while from < lower.len() {
+        let Some(found) = lower[from..].find(&needle) else {
+            break;
+        };
+        let start = from + found;
+        let end = (start + needle.len()).min(text.len());
+        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            ranges.push(start..end);
+        }
+        from = start + needle.len();
+    }
+    ranges
+}
+
+/// `text` on one line, cut to at most `max` characters around the first match of `query`.
+fn search_snippet(text: &str, query: &str, max: usize) -> String {
+    let line = one_line(text);
+    let total = line.chars().count();
+    if total <= max || max == 0 {
+        return line;
+    }
+    let needle = query.trim().to_lowercase();
+    let lower = line.to_lowercase();
+    let at = if needle.is_empty() {
+        0
+    } else {
+        lower
+            .find(&needle)
+            .map(|byte| lower[..byte].chars().count())
+            .unwrap_or(0)
+    };
+    let start = at.saturating_sub(max / 3).min(total - max);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    let room = if start > 0 {
+        max.saturating_sub(1)
+    } else {
+        max
+    };
+    out.extend(line.chars().skip(start).take(room));
+    if start + room < total {
+        out.push('…');
+    }
+    out
+}
+
+/// `text` with every occurrence of `query` highlighted in `bg`.
+fn highlighted_text(text: &str, query: &str, bg: Hsla, color: Hsla) -> StyledText {
+    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = query_ranges(text, query)
+        .into_iter()
+        .map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(color),
+                    font_weight: Some(FontWeight::BOLD),
+                    background_color: Some(bg),
+                    ..HighlightStyle::default()
+                },
+            )
+        })
+        .collect();
+    StyledText::new(text.to_string()).with_highlights(highlights)
 }
 
 /// The part of a wheel notch the list applied beyond one frame.

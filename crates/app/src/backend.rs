@@ -48,11 +48,11 @@ impl UiSink {
         UiSink { tx, cache }
     }
 
-    fn send(&self, event: UiEvent) -> Result<(), SendError<UiEvent>> {
+    fn send(&self, event: UiEvent) -> Result<(), Box<SendError<UiEvent>>> {
         if let Some(cache) = &self.cache {
             cache.observe(&event);
         }
-        self.tx.send(event)
+        self.tx.send(event).map_err(Box::new)
     }
 }
 

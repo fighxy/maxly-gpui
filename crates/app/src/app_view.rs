@@ -8750,7 +8750,7 @@ impl AppView {
 
     /// The "Ещё" dropdown of the info page: pin, unread, archive, clear history,
     /// block and leave or delete — the same actions as the chat's right-click menu.
-    fn info_more_menu(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
+    fn info_more_menu(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Stateful<Div> {
         let chat_id = chat.id;
         let pinned = chat.pin_index > 0;
         let unread = chat.unread;

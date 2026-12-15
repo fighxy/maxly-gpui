@@ -2759,7 +2759,8 @@ impl AppView {
                     .into_any_element(),
             );
         }
-        if !chat_rows.is_empty() {
+        let had_chats = !chat_rows.is_empty();
+        if had_chats {
             list = list
                 .child(Self::search_section("Чаты и каналы", muted))
                 .children(chat_rows);
@@ -2920,7 +2921,7 @@ impl AppView {
                     .child("Ищем…"),
             );
         } else if messages.is_empty()
-            && chat_rows.is_empty()
+            && !had_chats
             && self
                 .server_search
                 .as_ref()
@@ -3377,10 +3378,9 @@ impl AppView {
                     time: hit.message.time,
                 })
                 .is_ok()
+            && let Screen::Main { status, .. } = &mut self.screen
         {
-            if let Screen::Main { status, .. } = &mut self.screen {
-                *status = Some("Открывается…".into());
-            }
+            *status = Some("Открывается…".into());
         }
         cx.notify();
     }
@@ -8557,14 +8557,14 @@ impl AppView {
                     )
                     .when(
                         self.chat_search_open && self.chat_search_chat == Some(chat_id),
-                        |this| this.child(self.chat_search_panel(chat, cx)),
+                        |this| this.child(self.chat_search_panel(cx)),
                     ),
             )
     }
 
     /// The chat header while the in-chat search is open: a back button, the
     /// search pill, the match counter and previous/next/close buttons.
-    fn chat_search_header(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn chat_search_header(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let total = self.chat_search_hits.len();
         let counter = if self.chat_search_query.is_empty() {
             String::new()
@@ -8657,7 +8657,7 @@ impl AppView {
     }
 
     /// The floating results card of the in-chat search under the header.
-    fn chat_search_panel(&self, chat: &ChatRow, cx: &mut Context<Self>) -> AnyElement {
+    fn chat_search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let query = self.chat_search_query.clone();
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
@@ -8844,7 +8844,7 @@ impl AppView {
     /// A click on the title opens or closes the profile panel.
     fn chat_header(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Stateful<Div> {
         if self.chat_search_open && self.chat_search_chat == Some(chat.id) {
-            return self.chat_search_header(chat, cx);
+            return self.chat_search_header(cx);
         }
         let (subtitle, highlight) = match self.typing_label(chat) {
             Some(typing) => (Some(typing), true),

@@ -3070,7 +3070,9 @@ impl AppView {
                                 .rounded_full()
                                 .bg(cx.theme().primary)
                                 .cursor_pointer()
-                                .tooltip("Сменить фото")
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Сменить фото").build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.profile_note =
                                         Some("Смена фото профиля пока недоступна".into());

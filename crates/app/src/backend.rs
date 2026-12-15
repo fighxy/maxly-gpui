@@ -132,6 +132,8 @@ pub enum UiEvent {
     ChatTitles(Vec<ChatTitle>),
     /// Bot flags learned for dialog chats: `(chat id, is bot)`.
     ChatBots(Vec<(i64, bool)>),
+    /// Group preview authors learned after the chat list was shown: `(chat id, name)`.
+    ChatSenders(Vec<(i64, String)>),
     /// The account's active sessions.
     Sessions(Vec<SessionRow>),
     /// The sessions could not be loaded or closed.
@@ -291,6 +293,7 @@ impl UiEvent {
             UiEvent::Notice(_) => "notice",
             UiEvent::ChatTitles(_) => "chat_titles",
             UiEvent::ChatBots(_) => "chat_bots",
+            UiEvent::ChatSenders(_) => "chat_senders",
             UiEvent::Sessions(_) => "sessions",
             UiEvent::SessionsFailed(_) => "sessions_failed",
             UiEvent::LoggedOut => "logged_out",
@@ -1001,6 +1004,9 @@ pub struct ChatRow {
     /// Low-resolution thumbnail for the chat list when the last message is a photo or
     /// video without a caption; shown instead of the `[Фото]` placeholder.
     pub preview_thumb: Option<String>,
+    /// Author of the last message in a group chat: their name, or "Вы" for our own.
+    /// Empty for dialogs, channels and unknown authors.
+    pub preview_sender: String,
     /// `favIndex` from the account config. `0` is not pinned; a larger value sorts first.
     pub pin_index: i64,
     /// Notifications for this chat are off.
@@ -1311,6 +1317,11 @@ async fn demo_flow(
                 String::new()
             },
             preview_thumb: (i == 4).then(|| "demo://photo/64x64".to_string()),
+            preview_sender: if i == 1 {
+                "Иван".to_string()
+            } else {
+                String::new()
+            },
             // The team chat is pinned; the channel is muted.
             pin_index: if i == 1 { t } else { 0 },
             muted: i == 3,
@@ -1982,18 +1993,28 @@ async fn run_logged_in(
                         let (me, chats) = rows_from_login(&login);
                         let peers = dialog_peers(&login);
                         let all_peers = all_dialog_peers(&login);
+                        let preview_senders = group_preview_senders(&login);
                         let (folders_handle, folders_ui) = (handle.clone(), ui.clone());
                         let (blocked_handle, blocked_ui) = (handle.clone(), ui.clone());
                         let (handle, names, ui) = (handle.clone(), names.clone(), ui.clone());
                         tokio::spawn(async move {
                             if let Ok(t) = handle.transport() {
-                                resolve_names(&t, &names, all_peers.iter().map(|p| p.1)).await;
-                                let (titles, contacts, bots) = {
+                                resolve_names(
+                                    &t,
+                                    &names,
+                                    all_peers
+                                        .iter()
+                                        .map(|p| p.1)
+                                        .chain(preview_senders.iter().map(|p| p.1)),
+                                )
+                                .await;
+                                let (titles, contacts, bots, senders) = {
                                     let names = names.read().unwrap_or_else(PoisonError::into_inner);
                                     (
                                         names.titles(&peers),
                                         names.contact_rows(&peers),
                                         names.bot_flags(&all_peers),
+                                        names.preview_senders(&preview_senders),
                                     )
                                 };
                                 if !titles.is_empty() {
@@ -2001,6 +2022,9 @@ async fn run_logged_in(
                                 }
                                 if !bots.is_empty() {
                                     let _ = ui.send(UiEvent::ChatBots(bots));
+                                }
+                                if !senders.is_empty() {
+                                    let _ = ui.send(UiEvent::ChatSenders(senders));
                                 }
                                 let _ = ui.send(UiEvent::Contacts(contacts));
                             }
@@ -3590,6 +3614,14 @@ impl Names {
             .collect()
     }
 
+    /// Known names of group preview authors given as (chat id, user id).
+    pub fn preview_senders(&self, senders: &[(i64, i64)]) -> Vec<(i64, String)> {
+        senders
+            .iter()
+            .filter_map(|(chat, user)| self.contacts.get(user).map(|name| (*chat, name.clone())))
+            .collect()
+    }
+
     /// Replace the display name of a contact after a rename.
     pub fn rename(&mut self, contact_id: i64, name: String) {
         self.contacts.insert(contact_id, name);
@@ -4322,6 +4354,21 @@ pub fn all_dialog_peers(login: &LoginResponse) -> Vec<(i64, i64)> {
         .collect()
 }
 
+/// Authors of the last messages in group chats, as (chat id, user id), so their names
+/// can be fetched and shown in the chat list preview right after login.
+pub fn group_preview_senders(login: &LoginResponse) -> Vec<(i64, i64)> {
+    let me = login.profile.contact.id;
+    login
+        .chats
+        .iter()
+        .filter(|c| c.type_ == "CHAT")
+        .filter_map(|c| {
+            let sender = c.last_message.as_ref()?.sender?;
+            (sender != 0 && sender != me).then_some((c.id, sender))
+        })
+        .collect()
+}
+
 /// Whether the contact's raw server options contain `name` (e.g. `BOT`).
 fn contact_option(c: &Contact, name: &str) -> bool {
     c.options
@@ -4406,10 +4453,6 @@ fn chat_row_with(
             name.unwrap_or_else(|| format!("id {other}"))
         }
     });
-    let (preview, preview_thumb) = match chat.last_message.as_ref() {
-        Some(m) => (one_line(&message_text(m)), raw_preview_thumb(m)),
-        None => (String::new(), None),
-    };
     let kind = match chat.type_.as_str() {
         "CHANNEL" => ChatKind::Channel,
         "CHAT" => ChatKind::Group,
@@ -4418,6 +4461,29 @@ fn chat_row_with(
         // An unknown type: a title means a group, none a dialog.
         _ if chat.title.as_deref().is_some_and(|t| !t.is_empty()) => ChatKind::Group,
         _ => ChatKind::Dialog,
+    };
+    let (preview, preview_thumb, preview_sender) = match chat.last_message.as_ref() {
+        Some(m) => {
+            let sender = if kind == ChatKind::Group {
+                match m.sender {
+                    Some(id) if id == me_id => "Вы".to_string(),
+                    Some(id) => {
+                        let name = peer(id).0.unwrap_or_default();
+                        let title = chat.title.as_deref().unwrap_or("");
+                        if !name.is_empty() && name != title {
+                            name
+                        } else {
+                            String::new()
+                        }
+                    }
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            (one_line(&message_text(m)), raw_preview_thumb(m), sender)
+        }
+        None => (String::new(), None, String::new()),
     };
     let members = match kind {
         // A channel's `participants` lists only some members: trust the count alone.
@@ -4447,6 +4513,7 @@ fn chat_row_with(
         description: chat.description.clone().unwrap_or_default(),
         link: chat.link.clone().unwrap_or_default(),
         preview_thumb,
+        preview_sender,
         pin_index: 0,
         muted: false,
         can_write,
@@ -4725,6 +4792,72 @@ mod tests {
             !row(13).is_bot,
             "a group with a bot member is not a bot dialog"
         );
+    }
+
+    #[test]
+    fn group_preview_names_the_last_sender() {
+        let login = LoginResponse {
+            profile: ProfileT {
+                contact: contact(1, "Я"),
+                ..ProfileT::default()
+            },
+            contacts: vec![contact(2, "Анна")],
+            ..LoginResponse::default()
+        };
+        let names = Names::from_login(&login);
+        let group = |sender: i64| {
+            names.chat_row(&Chat {
+                id: 30,
+                type_: "CHAT".into(),
+                title: Some("Семья".into()),
+                participants: [(1, 0), (2, 0)].into_iter().collect(),
+                last_message: Some(Message {
+                    sender: Some(sender),
+                    text: Some("Привет".into()),
+                    ..Message::default()
+                }),
+                ..Chat::default()
+            })
+        };
+        assert_eq!(group(2).preview_sender, "Анна");
+        assert_eq!(group(1).preview_sender, "Вы");
+        let channel = names.chat_row(&Chat {
+            id: 31,
+            type_: "CHANNEL".into(),
+            title: Some("Новости".into()),
+            last_message: Some(Message {
+                sender: Some(2),
+                text: Some("Пост".into()),
+                ..Message::default()
+            }),
+            ..Chat::default()
+        });
+        assert_eq!(channel.preview_sender, "", "channels have no author line");
+
+        let with_posts = LoginResponse {
+            chats: vec![
+                Chat {
+                    id: 30,
+                    type_: "CHAT".into(),
+                    last_message: Some(Message {
+                        sender: Some(2),
+                        ..Message::default()
+                    }),
+                    ..Chat::default()
+                },
+                Chat {
+                    id: 32,
+                    type_: "CHAT".into(),
+                    last_message: Some(Message {
+                        sender: Some(1),
+                        ..Message::default()
+                    }),
+                    ..Chat::default()
+                },
+            ],
+            ..login
+        };
+        assert_eq!(group_preview_senders(&with_posts), vec![(30, 2)]);
     }
 
     #[test]

@@ -442,6 +442,11 @@ fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
         } else {
             new.preview_thumb.clone()
         };
+        let preview_sender = if new.preview.is_empty() {
+            std::mem::take(&mut row.preview_sender)
+        } else {
+            new.preview_sender.clone()
+        };
         let time = row.time.max(new.time);
         let peer_mark = row.peer_mark.max(new.peer_mark);
         // A dialog's photo comes from the contact, which a NOTIF_CHAT may not carry.
@@ -452,6 +457,7 @@ fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
         *row = ChatRow {
             preview,
             preview_thumb,
+            preview_sender,
             time,
             peer_mark,
             avatar,
@@ -1743,6 +1749,19 @@ impl AppView {
                     }
                 }
             }
+            UiEvent::ChatSenders(senders) => {
+                if let Screen::Main { chats, .. } = &mut self.screen {
+                    for (chat_id, name) in senders {
+                        if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
+                            && row.kind == ChatKind::Group
+                            && !name.is_empty()
+                            && name != row.title
+                        {
+                            row.preview_sender = name;
+                        }
+                    }
+                }
+            }
             UiEvent::Notice(text) => {
                 if let Screen::Main { status, .. } = &mut self.screen {
                     *status = Some(text);
@@ -1799,6 +1818,17 @@ impl AppView {
             let mut row = chats.remove(pos);
             row.preview = message.preview();
             row.preview_thumb = message.preview_thumb();
+            row.preview_sender = if row.kind == ChatKind::Group {
+                if message.out {
+                    "Вы".to_string()
+                } else if !message.sender.is_empty() && message.sender != row.title {
+                    message.sender.clone()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             row.time = row.time.max(message.time);
             if !open && !message.out && message.delivery == Delivery::Sent {
                 row.unread += 1;
@@ -3023,11 +3053,11 @@ impl AppView {
 
     /// Show the newest loaded message as the chat's preview (after an edit or a delete).
     fn refresh_preview(&mut self, chat_id: i64) {
-        let Some((preview, preview_thumb)) = self
+        let Some((preview, preview_thumb, sender, out)) = self
             .histories
             .get(&chat_id)
             .and_then(|h| h.messages.last())
-            .map(|m| (m.preview(), m.preview_thumb()))
+            .map(|m| (m.preview(), m.preview_thumb(), m.sender.clone(), m.out))
         else {
             return;
         };
@@ -3036,6 +3066,18 @@ impl AppView {
         {
             row.preview = preview;
             row.preview_thumb = preview_thumb;
+            if row.kind == ChatKind::Group {
+                let title = row.title.clone();
+                row.preview_sender = if out {
+                    "Вы".to_string()
+                } else if !sender.is_empty() && sender != title {
+                    sender
+                } else {
+                    String::new()
+                };
+            } else {
+                row.preview_sender.clear();
+            }
         }
     }
 
@@ -4462,12 +4504,13 @@ impl AppView {
     ) -> Stateful<Div> {
         let id = row.id;
         let muted = cx.theme().muted_foreground;
-        let thumb_state = if typing.is_none() {
+        let is_typing = typing.is_some();
+        let thumb_state = if is_typing {
+            None
+        } else {
             row.preview_thumb
                 .as_ref()
                 .and_then(|url| self.images.get(url))
-        } else {
-            None
         };
         let thumb = match thumb_state {
             Some(ImageState::Ready(image)) => Some(image.clone()),
@@ -4475,8 +4518,21 @@ impl AppView {
         };
         let thumb_failed = matches!(thumb_state, Some(ImageState::Failed));
         let show_thumb =
-            thumb.is_some() || (typing.is_none() && row.preview_thumb.is_some() && !thumb_failed);
+            thumb.is_some() || (!is_typing && row.preview_thumb.is_some() && !thumb_failed);
         let show_text = !show_thumb;
+        let sender = row.preview_sender.as_str();
+        let preview_text = if let Some(t) = typing {
+            t
+        } else if show_text {
+            match (sender.is_empty(), row.preview.is_empty()) {
+                (true, _) => row.preview.clone(),
+                (false, true) => sender.to_string(),
+                (false, false) => format!("{sender}: {}", row.preview),
+            }
+        } else {
+            sender.to_string()
+        };
+        let show_preview_line = show_text || !sender.is_empty();
         h_flex()
             .id(("chat", u64::from_ne_bytes(id.to_ne_bytes())))
             .w_full()
@@ -4562,17 +4618,9 @@ impl AppView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(if typing.is_some() {
-                                        cx.theme().primary
-                                    } else {
-                                        muted
-                                    })
+                                    .text_color(if is_typing { cx.theme().primary } else { muted })
                                     .line_clamp(2)
-                                    .when(show_text, |this| {
-                                        this.child(
-                                            typing.clone().unwrap_or_else(|| row.preview.clone()),
-                                        )
-                                    }),
+                                    .when(show_preview_line, |this| this.child(preview_text)),
                             )
                             .when(row.unread > 0, |this| {
                                 this.child(

@@ -16,6 +16,7 @@ mod logging;
 mod motion;
 mod palette;
 mod qr;
+mod read_marks;
 mod rich;
 mod settings;
 mod trace;

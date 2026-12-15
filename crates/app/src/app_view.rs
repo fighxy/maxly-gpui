@@ -29,6 +29,7 @@ use crate::backend::{
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
+use crate::read_marks::{self, ReadPoint};
 use crate::settings::{FONT_SIZES, ThemeChoice, UiSettings};
 use crate::video;
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
@@ -83,6 +84,11 @@ impl Screen {
 /// does not paint empty space while the next rows are measured.
 /// Kept to a few rows: a 120 Hz frame has about 8 ms.
 const HISTORY_OVERDRAW: f32 = 240.;
+
+/// Rows above and below a rendered bubble whose photos, link cards and animated
+/// emoji are requested ahead of time. The list builds only the visible rows and
+/// its overdraw; this margin starts loading media before a bubble scrolls in.
+const MEDIA_PREFETCH_ROWS: usize = 6;
 
 /// Start loading older messages when this close to the top, px. A bit more than
 /// the overdraw, so the next page is usually ready before the reader hits the edge.
@@ -318,8 +324,11 @@ struct History {
     loading_older: bool,
     /// The last older-page request failed; retried only by the button.
     older_error: Option<String>,
-    /// The last message id we told the server we read.
-    marked: i64,
+    /// The newest message we already told the server we read: `(time, id)`.
+    read_marked: Option<ReadPoint>,
+    /// Message keys whose media (photos, link cards, animated emoji) was
+    /// already requested, so only rows coming near the viewport ask for more.
+    prepared: HashSet<u64>,
 }
 
 impl History {
@@ -336,18 +345,6 @@ impl History {
         added
     }
 
-    /// The newest incoming message, if it is newer than the last read mark. Our own messages
-    /// need no mark: the server moves it on send (`MSG_SEND` answers with `mark`).
-    fn unread_mark(&self) -> Option<i64> {
-        let newest = self
-            .messages
-            .iter()
-            .rev()
-            .find(|m| !m.out && m.id != 0 && m.delivery == Delivery::Sent)?
-            .id;
-        (newest != self.marked).then_some(newest)
-    }
-
     /// Add a message, or replace our pending copy with the same `cid`; skip known ids. A
     /// confirmed reply keeps the pending copy's quote if the server's copy has none.
     fn add(&mut self, mut message: MessageRow) -> Stored {
@@ -357,6 +354,13 @@ impl History {
                 .iter()
                 .position(|m| m.out && m.cid == Some(cid))
         {
+            // The pending copy's key was its client id; the confirmed one's is
+            // the server id. Keep its media marked as requested.
+            let old_key = row_key(&self.messages[ix]);
+            let new_key = row_key(&message);
+            if old_key != new_key && self.prepared.remove(&old_key) {
+                self.prepared.insert(new_key);
+            }
             if message.reply.is_none() {
                 message.reply = self.messages[ix].reply.take();
             }
@@ -389,6 +393,9 @@ impl History {
             new.attachments = std::mem::take(&mut old.attachments);
         }
         new.cid = new.cid.or(old.cid);
+        // Edited text can bring a new link or animated emoji; ask for it again
+        // when the row is rendered near the viewport.
+        self.prepared.remove(&row_key(&new));
         *old = new;
     }
 }
@@ -646,6 +653,17 @@ pub struct AppView {
     history_list: ListState,
     /// Chat the transcript belongs to. `None` until a chat is open.
     history_for: Option<i64>,
+    /// The chat whose transcript was actually on screen in the last frame.
+    shown_transcript: Option<i64>,
+    /// The chat was marked unread while open; it is not marked read again
+    /// until the reader opens it anew.
+    read_paused_for: Option<i64>,
+    /// Visibility changed; check read marks after the next frame is laid out.
+    read_check_pending: bool,
+    /// The newest visible bubble waiting out the read debounce: (chat, point).
+    read_pending: Option<(i64, ReadPoint)>,
+    /// Bumped when a debounce is replaced or cancelled, so an old timer does nothing.
+    read_gen: u64,
     /// Pixels of a mouse-wheel notch still waiting to be applied to the transcript.
     history_glide: f32,
     /// Same, for the chat list.
@@ -784,7 +802,11 @@ impl AppView {
             // so look at the current position after this update returns.
             let older = older.clone();
             cx.defer(move |cx| {
-                let _ = older.update(cx, |this, cx| this.maybe_load_older(cx));
+                let _ = older.update(cx, |this, cx| {
+                    this.maybe_load_older(cx);
+                    this.invalidate_read_check();
+                    cx.notify();
+                });
             });
         });
         let subscriptions = vec![
@@ -825,10 +847,17 @@ impl AppView {
                 }
             }),
             // Notifications are for messages the user is not looking at.
-            cx.observe_window_activation(window, |this, window, _| {
-                this.window_active = window.is_window_active();
-                if this.window_active {
-                    desktop::note_shown();
+            cx.observe_window_activation(window, |this, window, cx| {
+                let active = window.is_window_active();
+                if this.window_active != active {
+                    this.window_active = active;
+                    if active {
+                        desktop::note_shown();
+                        this.invalidate_read_check();
+                    } else {
+                        this.cancel_pending_read();
+                    }
+                    cx.notify();
                 }
             }),
         ];
@@ -915,6 +944,11 @@ impl AppView {
             public_search_loading: false,
             history_list,
             history_for: None,
+            shown_transcript: None,
+            read_paused_for: None,
+            read_check_pending: false,
+            read_pending: None,
+            read_gen: 0,
             history_glide: 0.,
             chats_glide: 0.,
             history_origin: 0.,
@@ -1011,15 +1045,12 @@ impl AppView {
                 h.has_more = has_more;
                 h.loading_older = false;
                 h.older_error = None;
+                // The full page replaces the rows; media is requested again for
+                // the bubbles that come near the viewport.
+                h.prepared.clear();
                 for m in pending {
                     h.add(m);
                 }
-                let urls: Vec<String> = h.messages.iter().flat_map(image_urls).collect();
-                let links: Vec<String> = h.messages.iter().flat_map(uncovered_max_links).collect();
-                let lotties: Vec<String> = h.messages.iter().flat_map(lottie_urls).collect();
-                self.request_images(urls);
-                self.request_link_previews(links);
-                self.request_lotties(lotties);
                 // `--demo-walk` sends a history without a click: open that chat.
                 if let Screen::Main {
                     selected, chats, ..
@@ -1032,16 +1063,12 @@ impl AppView {
                     }
                 }
                 self.stick_history(chat_id);
-                self.mark_read(chat_id);
             }
             UiEvent::Older {
                 chat_id,
                 messages,
                 has_more,
             } => {
-                let urls: Vec<String> = messages.iter().flat_map(image_urls).collect();
-                let links: Vec<String> = messages.iter().flat_map(uncovered_max_links).collect();
-                let lotties: Vec<String> = messages.iter().flat_map(lottie_urls).collect();
                 let h = self.histories.entry(chat_id).or_default();
                 let added = h.prepend(messages);
                 h.loading_older = false;
@@ -1056,10 +1083,8 @@ impl AppView {
                     if added < self.history_list.item_count() {
                         self.history_list.remeasure_items(added..added + 1);
                     }
+                    self.invalidate_read_check();
                 }
-                self.request_images(urls);
-                self.request_link_previews(links);
-                self.request_lotties(lotties);
                 cx.notify();
             }
             UiEvent::OlderFailed { chat_id, error } => {
@@ -1083,14 +1108,8 @@ impl AppView {
                 if !message.out {
                     self.typing.remove(&chat_id);
                 }
-                self.request_images(image_urls(&message));
-                let links = uncovered_max_links(&message);
-                let lotties = lottie_urls(&message);
-                self.request_link_previews(links);
-                self.request_lotties(lotties);
                 self.notify_message(chat_id, &message, cx);
                 self.message_added(chat_id, message);
-                self.mark_read(chat_id);
             }
             UiEvent::Image { url, bytes } => {
                 let state = match image_format(&bytes) {
@@ -1101,11 +1120,13 @@ impl AppView {
                 };
                 self.images.insert(url.clone(), state);
                 self.remeasure_open_image(&url);
+                self.invalidate_read_check();
             }
             UiEvent::ImageFailed { url } => {
                 tracing::debug!(target: "net", "image failed");
                 self.images.insert(url.clone(), ImageState::Failed);
                 self.remeasure_open_image(&url);
+                self.invalidate_read_check();
             }
             UiEvent::VideoProgress {
                 message_id,
@@ -1157,15 +1178,24 @@ impl AppView {
                 {
                     self.request_images(vec![image.clone()]);
                 }
-                self.link_cards.insert(url, card);
-                self.remeasure_open_history();
+                let has_card = card.is_some();
+                self.link_cards.insert(url.clone(), card);
+                // A page without a card changes no bubble height; one with a card
+                // only changes the messages whose text links to `url`.
+                if has_card {
+                    self.remeasure_open_link(&url);
+                    self.invalidate_read_check();
+                }
             }
             UiEvent::Reactions {
                 chat_id,
                 message_id,
                 info,
                 known_yours,
-            } => self.apply_reactions(chat_id, message_id, &info, known_yours),
+            } => {
+                self.apply_reactions(chat_id, message_id, &info, known_yours);
+                self.invalidate_read_check();
+            }
             UiEvent::ReactionChoices { chat_id, emojis } => {
                 self.reaction_choices.insert(chat_id, emojis);
             }
@@ -1280,6 +1310,10 @@ impl AppView {
                 self.transcribing.clear();
                 self.histories.clear();
                 self.history_for = None;
+                self.shown_transcript = None;
+                self.read_paused_for = None;
+                self.read_check_pending = false;
+                self.cancel_pending_read();
                 self.history_list.reset(0);
                 self.images.clear();
                 self.link_cards.clear();
@@ -1300,15 +1334,12 @@ impl AppView {
                 self.screen = Screen::Status("Вы вышли из аккаунта".into());
             }
             UiEvent::MessageEdited { chat_id, message } => {
-                let links = uncovered_max_links(&message);
-                let lotties = lottie_urls(&message);
-                self.request_link_previews(links);
-                self.request_lotties(lotties);
                 let message_id = message.id;
                 if let Some(h) = self.histories.get_mut(&chat_id) {
                     h.edit(message);
                 }
                 self.remeasure_id(chat_id, message_id);
+                self.invalidate_read_check();
                 self.refresh_preview(chat_id);
             }
             UiEvent::MessagesDeleted { chat_id, ids } => {
@@ -1392,12 +1423,28 @@ impl AppView {
                     }
                 }
                 self.histories.remove(&chat_id);
+                if self
+                    .read_pending
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == chat_id)
+                {
+                    self.cancel_pending_read();
+                }
             }
             UiEvent::MarkedUnread { chat_id, unread } => {
                 if let Screen::Main { chats, .. } = &mut self.screen
                     && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
                 {
                     row.unread = unread.max(1);
+                }
+                if let Some(history) = self.histories.get_mut(&chat_id) {
+                    history.read_marked = None;
+                }
+                // Keeping this chat open must not undo the explicit "unread":
+                // read marks stay paused until the chat is opened again.
+                if self.shown_transcript == Some(chat_id) {
+                    self.read_paused_for = Some(chat_id);
+                    self.cancel_pending_read();
                 }
             }
             UiEvent::Pinned { chat_id, message } => {
@@ -1423,9 +1470,18 @@ impl AppView {
                     history.error = None;
                     history.loading_older = false;
                     history.older_error = None;
+                    history.read_marked = None;
+                    history.prepared.clear();
                 }
                 if self.pinned.as_ref().is_some_and(|(id, _)| *id == chat_id) {
                     self.pinned = None;
+                }
+                if self
+                    .read_pending
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == chat_id)
+                {
+                    self.cancel_pending_read();
                 }
                 if self.history_for == Some(chat_id) {
                     self.history_list.reset(0);
@@ -1595,12 +1651,7 @@ impl AppView {
                 h.loading = false;
                 h.error = None;
                 h.has_more = true;
-                let urls: Vec<String> = h.messages.iter().flat_map(image_urls).collect();
-                let links: Vec<String> = h.messages.iter().flat_map(uncovered_max_links).collect();
-                let lotties: Vec<String> = h.messages.iter().flat_map(lottie_urls).collect();
-                self.request_images(urls);
-                self.request_link_previews(links);
-                self.request_lotties(lotties);
+                h.prepared.clear();
                 self.stick_history(chat_id);
             }
             UiEvent::Members { chat_id, members } => {
@@ -1676,6 +1727,7 @@ impl AppView {
                     h.messages[ix].sender = error;
                     if self.history_for == Some(chat_id) {
                         self.history_list.remeasure_items(ix..ix + 1);
+                        self.invalidate_read_check();
                     }
                 }
             }
@@ -1727,9 +1779,14 @@ impl AppView {
             .get(&chat_id)
             .map(|h| h.messages.len())
             .unwrap_or(0);
+        let changed = self.history_for != Some(chat_id);
         self.history_list.reset(count);
         self.history_list.set_follow_mode(FollowMode::Tail);
         self.history_for = Some(chat_id);
+        if changed {
+            self.cancel_pending_read();
+        }
+        self.invalidate_read_check();
     }
 
     /// Keep the virtual transcript in step with one added or replaced message.
@@ -1757,6 +1814,9 @@ impl AppView {
         if own || self.history_list.is_following_tail() {
             self.history_list.set_follow_mode(FollowMode::Tail);
         }
+        // A new row at the tail may now be visible and count as read; a row
+        // added below a scrolled-up viewport is not visible and is not marked.
+        self.invalidate_read_check();
     }
 
     /// Drop rows `keep` rejects, and the same indexes from the open transcript.
@@ -1774,10 +1834,13 @@ impl AppView {
             return;
         }
         h.messages.retain(|m| keep(m));
+        let live: HashSet<u64> = h.messages.iter().map(row_key).collect();
+        h.prepared.retain(|key| live.contains(key));
         if self.history_for == Some(chat_id) {
             for ix in removed.into_iter().rev() {
                 self.history_list.splice(ix..ix + 1, 0);
             }
+            self.invalidate_read_check();
         }
     }
 
@@ -1814,10 +1877,67 @@ impl AppView {
         }
     }
 
-    fn remeasure_open_history(&self) {
-        if self.history_for.is_some() {
-            self.history_list.remeasure();
+    /// A link card arrived: only the bubbles linking to `url` change height.
+    fn remeasure_open_link(&self, url: &str) {
+        let Some(chat_id) = self.history_for else {
+            return;
+        };
+        let Some(history) = self.histories.get(&chat_id) else {
+            return;
+        };
+        for (ix, message) in history.messages.iter().enumerate() {
+            if uncovered_max_links(message).iter().any(|u| u == url) {
+                self.history_list.remeasure_items(ix..ix + 1);
+            }
         }
+    }
+
+    /// Ask for the media of the rows around a rendered bubble. The list builds
+    /// only the rows on screen and its overdraw, so this runs progressively as
+    /// the reader scrolls; every message is requested at most once per content
+    /// version (`History::prepared`, cleared on an edit or a history reload).
+    fn prefetch_media(&mut self, chat_id: i64, ix: usize) {
+        let (keys, images, links, lotties) = {
+            let Some(history) = self.histories.get(&chat_id) else {
+                return;
+            };
+            let len = history.messages.len();
+            if len == 0 {
+                return;
+            }
+            let start = ix.saturating_sub(MEDIA_PREFETCH_ROWS);
+            let end = (ix + MEDIA_PREFETCH_ROWS + 1).min(len);
+            let Some(window) = history.messages.get(start..end) else {
+                return;
+            };
+            if window
+                .iter()
+                .all(|m| history.prepared.contains(&row_key(m)))
+            {
+                return;
+            }
+            let mut keys = Vec::new();
+            let mut images = Vec::new();
+            let mut links = Vec::new();
+            let mut lotties = Vec::new();
+            for message in window {
+                let key = row_key(message);
+                if history.prepared.contains(&key) {
+                    continue;
+                }
+                keys.push(key);
+                images.extend(image_urls(message));
+                links.extend(uncovered_max_links(message));
+                lotties.extend(lottie_urls(message));
+            }
+            (keys, images, links, lotties)
+        };
+        if let Some(history) = self.histories.get_mut(&chat_id) {
+            history.prepared.extend(keys);
+        }
+        self.request_images(images);
+        self.request_link_previews(links);
+        self.request_lotties(lotties);
     }
 
     fn request_images(&mut self, urls: Vec<String>) {
@@ -2066,6 +2186,7 @@ impl AppView {
         if moved_history {
             // Glide moves the list with scroll_by, which does not fire the scroll handler.
             self.maybe_load_older(cx);
+            self.invalidate_read_check();
         }
         let moved = moved_history || moved_chats;
         if self.history_glide != 0. || self.chats_glide != 0. {
@@ -2779,6 +2900,10 @@ impl AppView {
         if *selected != Some(chat_id) {
             self.compose = None;
             self.emoji_open = false;
+            self.sticker_open = false;
+        }
+        if self.read_paused_for == Some(chat_id) {
+            self.read_paused_for = None;
         }
         *selected = Some(chat_id);
         self.section = Section::Chats;
@@ -2812,10 +2937,24 @@ impl AppView {
         if self.history_for != Some(chat_id) {
             self.history_list.reset(count);
             self.history_for = Some(chat_id);
+            self.cancel_pending_read();
         }
         self.history_list.set_follow_mode(FollowMode::Tail);
-        self.mark_read(chat_id);
+        // The read mark is sent by the visibility check after the transcript is
+        // laid out and the newest bubble has been visible for the debounce.
+        self.invalidate_read_check();
         cx.notify();
+    }
+
+    /// Whether we may post in `chat_id`: channel subscribers only read.
+    fn chat_writable(&self, chat_id: i64) -> bool {
+        let Screen::Main { chats, .. } = &self.screen else {
+            return false;
+        };
+        chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .is_some_and(|c| c.kind != ChatKind::Channel || c.can_write)
     }
 
     /// Show the newest loaded message as the chat's preview (after an edit or a delete).
@@ -2845,6 +2984,9 @@ impl AppView {
         else {
             return;
         };
+        if !self.chat_writable(chat_id) {
+            return;
+        }
         let text = self.composer.read(cx).value().to_string();
         self.animoji_picks = max_core::assets::claim_animoji(&text, &self.animoji_picks);
         if text.trim().is_empty() {
@@ -2979,6 +3121,7 @@ impl AppView {
         apply_ui(&self.ui, window, cx);
         self.history_list.remeasure();
         self.chats_list.remeasure();
+        self.invalidate_read_check();
         if let Err(e) = self.ui.save()
             && let Screen::Main { status, .. } = &mut self.screen
         {
@@ -3699,24 +3842,142 @@ impl AppView {
         )
     }
 
-    /// Tell the server the open chat is read up to its newest message.
-    fn mark_read(&mut self, chat_id: i64) {
-        let open = matches!(self.screen, Screen::Main { selected: Some(id), .. } if id == chat_id);
-        if !open {
+    /// The open chat whose transcript is really on screen now: right section and
+    /// page, no photo or video overlay, and the window has focus. Read marks
+    /// only move while this is `Some`.
+    fn shown_chat(&self) -> Option<i64> {
+        if !self.window_active || self.viewer.is_some() || self.video.is_some() {
+            return None;
+        }
+        if self.section != Section::Chats || self.page != ChatPage::Chat {
+            return None;
+        }
+        let Screen::Main {
+            selected: Some(id), ..
+        } = &self.screen
+        else {
+            return None;
+        };
+        (self.history_for == Some(*id) && self.read_paused_for != Some(*id)).then_some(*id)
+    }
+
+    /// Ask for a read-mark check after the next rendered frame, when the list
+    /// has laid out its rows. Cheap to call repeatedly: one check is coalesced.
+    fn invalidate_read_check(&mut self) {
+        self.read_check_pending = true;
+    }
+
+    /// Drop the debounced mark waiting to be sent (chat switched, window lost
+    /// focus, overlay opened): a message never seen for the full delay is not
+    /// marked read.
+    fn cancel_pending_read(&mut self) {
+        self.read_pending = None;
+        self.read_gen = self.read_gen.wrapping_add(1);
+    }
+
+    /// The newest incoming message that is visible enough to count as read.
+    fn visible_read_candidate(&self, chat_id: i64) -> Option<ReadPoint> {
+        let history = self.histories.get(&chat_id)?;
+        let count = history.messages.len().min(self.history_list.item_count());
+        if count == 0 {
+            return None;
+        }
+        // At the tail the newest incoming message counts even if a tall bubble
+        // fills more than the viewport.
+        if self.history_list.is_following_tail() {
+            return read_marks::newest_in_tail(&history.messages[..count]);
+        }
+        let viewport = self.history_list.viewport_bounds();
+        let (view_top, view_bottom) = (f32::from(viewport.top()), f32::from(viewport.bottom()));
+        if view_bottom <= view_top {
+            return None;
+        }
+        let top = self.history_list.logical_scroll_top().item_ix.min(count);
+        let mut rows = Vec::new();
+        for ix in top..count {
+            let Some(bounds) = self.history_list.bounds_for_item(ix) else {
+                break;
+            };
+            if bounds.top() >= viewport.bottom() {
+                break;
+            }
+            let fraction = read_marks::visible_fraction(
+                f32::from(bounds.top()),
+                f32::from(bounds.size.height),
+                view_top,
+                view_bottom,
+            );
+            rows.push((ix, fraction));
+        }
+        read_marks::newest_visible(&history.messages[..count], rows)
+    }
+
+    /// Runs after a frame is laid out: propose the newest visible bubble as the
+    /// read mark. Already marked or pending-newer bubbles are skipped.
+    fn check_read_mark(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.shown_chat() else {
+            return;
+        };
+        let Some(candidate) = self.visible_read_candidate(chat_id) else {
+            return;
+        };
+        let Some(history) = self.histories.get(&chat_id) else {
+            return;
+        };
+        if !read_marks::is_newer(candidate, history.read_marked) {
             return;
         }
-        if let Some(h) = self.histories.get_mut(&chat_id)
-            && let Some(message_id) = h.unread_mark()
-            && self
-                .commands
-                .send(UiCommand::MarkRead {
-                    chat_id,
-                    message_id,
-                })
-                .is_ok()
+        if let Some((pending_chat, pending)) = self.read_pending
+            && pending_chat == chat_id
+            && pending >= candidate
         {
-            h.marked = message_id;
+            return;
         }
+        self.read_gen = self.read_gen.wrapping_add(1);
+        let generation = self.read_gen;
+        self.read_pending = Some((chat_id, candidate));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(read_marks::DEBOUNCE).await;
+            let _ = this.update(cx, |view, cx| {
+                view.flush_read_mark(chat_id, candidate, generation, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The debounce elapsed: tell the server the candidate was read, unless a
+    /// newer bubble replaced it, the chat was left, or it was marked already.
+    fn flush_read_mark(
+        &mut self,
+        chat_id: i64,
+        point: ReadPoint,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.read_gen || self.read_pending != Some((chat_id, point)) {
+            return;
+        }
+        self.read_pending = None;
+        if self.shown_chat() != Some(chat_id) {
+            return;
+        }
+        let Some(history) = self.histories.get_mut(&chat_id) else {
+            return;
+        };
+        if !read_marks::is_newer(point, history.read_marked) {
+            return;
+        }
+        if self
+            .commands
+            .send(UiCommand::MarkRead {
+                chat_id,
+                message_id: point.1,
+            })
+            .is_ok()
+        {
+            history.read_marked = Some(point);
+        }
+        cx.notify();
     }
 
     /// Automatic prefetch: only near the top, and never while a failed page waits for
@@ -3768,6 +4029,9 @@ impl AppView {
         else {
             return;
         };
+        if !self.chat_writable(chat_id) {
+            return;
+        }
         let text = self.composer.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
@@ -6295,8 +6559,7 @@ impl AppView {
             .iter()
             .filter(|a| matches!(a, Attachment::Photo { .. } | Attachment::Video { .. }))
             .collect();
-        let message_key =
-            u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes());
+        let message_key = row_key(m);
         let album =
             (!media.is_empty()).then(|| self.album_view(chat_id, m.id, message_key, &media, cx));
         let album_width = album.as_ref().map(|(w, _)| *w);
@@ -6424,8 +6687,7 @@ impl AppView {
             .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
                 this.child(self.reaction_row(chat_id, m, message_key, window, cx))
             });
-        let key =
-            u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes());
+        let key = message_key;
         // The row under the mouse, and the row whose menu is open, are tinted across the width.
         let highlight = cx.theme().foreground.opacity(0.06);
         let menu_open = self.menu_row == Some(key);
@@ -6459,11 +6721,12 @@ impl AppView {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let chat_id = chat.id;
         let who = chat.kind != ChatKind::Channel;
+        let writable = chat.kind != ChatKind::Channel || chat.can_write;
         let view = cx.entity().downgrade();
         let row = m.clone();
         let title = chat.title.clone();
         let on_server = m.id != 0 && m.delivery == Delivery::Sent;
-        let can_edit = editable(m);
+        let can_edit = writable && editable(m);
         let pinned_id = self
             .pinned
             .as_ref()
@@ -6472,7 +6735,7 @@ impl AppView {
         let is_pinned = pinned_id == Some(m.id);
         move |menu, _, _| {
             let mut menu = menu;
-            if on_server {
+            if on_server && writable {
                 let (view, row, title) = (view.clone(), row.clone(), title.clone());
                 menu = menu.item(
                     PopupMenuItem::new("Ответить")
@@ -6870,10 +7133,18 @@ impl AppView {
 
     /// One transcript row. A day header rides on the first message of that day,
     /// so the virtual list stays one row per message.
-    fn history_item(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn history_item(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(chat_id) = self.history_for else {
             return div().into_any_element();
         };
+        // The list calls this only for rows on screen plus its overdraw; media
+        // for the rows around them starts loading here, as the reader scrolls.
+        self.prefetch_media(chat_id, ix);
         let Screen::Main { chats, .. } = &self.screen else {
             return div().into_any_element();
         };
@@ -6969,6 +7240,7 @@ impl AppView {
         let history = self.histories.get(&chat.id);
         let count = history.map(|h| h.messages.len()).unwrap_or(0);
         let chat_id = chat.id;
+        let can_write = chat.kind != ChatKind::Channel || chat.can_write;
         // The pickers above the composer keep their content while closed, so
         // both directions of the reveal play, and a toggle mid-flight reverses.
         let emoji = motion::presence(
@@ -7171,168 +7443,183 @@ impl AppView {
                                             .w(px(CANVAS_W))
                                             .max_w_full()
                                             .gap_2()
-                                            .children(self.compose_reveal(window, cx))
-                                            .when(emoji.should_render(), |this| {
-                                                this.child(motion::reveal(
-                                                    "emoji-panel",
-                                                    emoji.progress,
-                                                    div()
+                                            .when(can_write, |this| {
+                                                this.children(self.compose_reveal(window, cx))
+                                                .when(emoji.should_render(), |this| {
+                                                    this.child(motion::reveal(
+                                                        "emoji-panel",
+                                                        emoji.progress,
+                                                        div()
+                                                            .w_full()
+                                                            .rounded(px(12.))
+                                                            .overflow_hidden()
+                                                            .shadow_sm()
+                                                            .child(self.emoji_panel(cx))
+                                                            .into_any_element(),
+                                                    ))
+                                                })
+                                                .when(stickers.should_render(), |this| {
+                                                    this.child(motion::reveal(
+                                                        "sticker-panel",
+                                                        stickers.progress,
+                                                        div()
+                                                            .w_full()
+                                                            .rounded(px(12.))
+                                                            .overflow_hidden()
+                                                            .shadow_sm()
+                                                            .child(self.sticker_panel(cx))
+                                                            .into_any_element(),
+                                                    ))
+                                                })
+                                                .child(
+                                                    h_flex()
                                                         .w_full()
-                                                        .rounded(px(12.))
-                                                        .overflow_hidden()
-                                                        .shadow_sm()
-                                                        .child(self.emoji_panel(cx))
-                                                        .into_any_element(),
-                                                ))
-                                            })
-                                            .when(stickers.should_render(), |this| {
-                                                this.child(motion::reveal(
-                                                    "sticker-panel",
-                                                    stickers.progress,
-                                                    div()
-                                                        .w_full()
-                                                        .rounded(px(12.))
-                                                        .overflow_hidden()
-                                                        .shadow_sm()
-                                                        .child(self.sticker_panel(cx))
-                                                        .into_any_element(),
-                                                ))
-                                            })
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .gap_1()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .items_center()
-                                                    .rounded(px(14.))
-                                                    .bg(cx.theme().popover)
-                                                    .shadow_md()
-                                                    .child(
-                                                        Button::new("attach")
-                                                            .ghost()
-                                                            .icon(Lucide::Paperclip)
-                                                            .tooltip("Прикрепить файл")
-                                                            .disabled(matches!(
-                                                                self.compose,
-                                                                Some(Compose::Edit { .. })
-                                                            ))
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| this.pick_file(cx),
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div().flex_1().min_w_0().child(
-                                                            Input::new(&self.composer)
-                                                                .appearance(false)
-                                                                .bordered(false)
-                                                                .h(px(38.)),
-                                                        ),
-                                                    )
-                                                    .when(chat.kind != ChatKind::Channel, |this| {
-                                                        let open = self.emoji_open;
-                                                        this.child(
-                                                            Button::new("emoji")
+                                                        .gap_1()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .items_center()
+                                                        .rounded(px(14.))
+                                                        .bg(cx.theme().popover)
+                                                        .shadow_md()
+                                                        .child(
+                                                            Button::new("attach")
                                                                 .ghost()
-                                                                .selected(open)
-                                                                .icon(Lucide::FaceGrinning)
-                                                                .tooltip("Смайлики")
+                                                                .icon(Lucide::Paperclip)
+                                                                .tooltip("Прикрепить файл")
+                                                                .disabled(matches!(
+                                                                    self.compose,
+                                                                    Some(Compose::Edit { .. })
+                                                                ))
                                                                 .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.emoji_open =
-                                                                            !this.emoji_open;
-                                                                        if this.emoji_open {
-                                                                            this.sticker_open =
-                                                                                false;
-                                                                        }
-                                                                        if this.emoji_open
-                                                && this.animoji.is_none()
-                                                && !this.animoji_loading
-                                                && this
-                                                    .commands
-                                                    .send(UiCommand::LoadAnimoji)
-                                                    .is_ok()
-                                            {
-                                                this.animoji_loading = true;
-                                            }
-                                                                        cx.notify();
-                                                                    },
+                                                                    |this, _, _, cx| this.pick_file(cx),
                                                                 )),
                                                         )
                                                         .child(
-                                                            Button::new("stickers")
-                                                                .ghost()
-                                                                .selected(self.sticker_open)
-                                                                .icon(Lucide::Sticker)
-                                                                .tooltip("Стикеры")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.sticker_open =
-                                                                            !this.sticker_open;
-                                                                        if this.sticker_open {
-                                                                            this.emoji_open = false;
-                                                                        }
-                                                                        if this.sticker_open
-                                                && this.sticker_catalog.is_none()
-                                                && !this.sticker_loading
-                                                && this
-                                                    .commands
-                                                    .send(UiCommand::LoadStickers)
-                                                    .is_ok()
-                                            {
-                                                this.sticker_loading = true;
-                                            }
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
+                                                            div().flex_1().min_w_0().child(
+                                                                Input::new(&self.composer)
+                                                                    .appearance(false)
+                                                                    .bordered(false)
+                                                                    .h(px(38.)),
+                                                            ),
                                                         )
-                                                    })
-                                                    .when(
-                                                        chat.kind != ChatKind::Channel && !has_text,
-                                                        |this| {
+                                                        .when(chat.kind != ChatKind::Channel, |this| {
+                                                            let open = self.emoji_open;
                                                             this.child(
-                                    Button::new("voice")
-                                        .ghost()
-                                        .icon(Lucide::Mic)
-                                        .tooltip("Отправить голосовое из файла")
-                                        .disabled(matches!(
-                                            self.compose,
-                                            Some(Compose::Edit { .. })
-                                        ))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.pick_voice(cx)),
-                                        ),
-                                )
-                                                        },
-                                                    )
-                                                    .when(has_text, |this| {
-                                                        this.child(
-                                                            Button::new("send")
-                                                                .primary()
-                                                                .rounded_full()
-                                                                .w(px(34.))
-                                                                .h(px(34.))
-                                                                .icon(Lucide::Send)
-                                                                .tooltip(
-                                                                    if matches!(
-                                                                        self.compose,
-                                                                        Some(Compose::Edit { .. })
-                                                                    ) {
-                                                                        "Сохранить"
-                                                                    } else {
-                                                                        "Отправить"
-                                                                    },
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        this.send_message(
-                                                                            window, cx,
-                                                                        )
-                                                                    },
-                                                                )),
-                                                        )
-                                                    }),
+                                                                Button::new("emoji")
+                                                                    .ghost()
+                                                                    .selected(open)
+                                                                    .icon(Lucide::FaceGrinning)
+                                                                    .tooltip("Смайлики")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.emoji_open =
+                                                                                !this.emoji_open;
+                                                                            if this.emoji_open {
+                                                                                this.sticker_open =
+                                                                                    false;
+                                                                            }
+                                                                            if this.emoji_open
+                                                    && this.animoji.is_none()
+                                                    && !this.animoji_loading
+                                                    && this
+                                                        .commands
+                                                        .send(UiCommand::LoadAnimoji)
+                                                        .is_ok()
+                                                {
+                                                    this.animoji_loading = true;
+                                                }
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("stickers")
+                                                                    .ghost()
+                                                                    .selected(self.sticker_open)
+                                                                    .icon(Lucide::Sticker)
+                                                                    .tooltip("Стикеры")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.sticker_open =
+                                                                                !this.sticker_open;
+                                                                            if this.sticker_open {
+                                                                                this.emoji_open = false;
+                                                                            }
+                                                                            if this.sticker_open
+                                                    && this.sticker_catalog.is_none()
+                                                    && !this.sticker_loading
+                                                    && this
+                                                        .commands
+                                                        .send(UiCommand::LoadStickers)
+                                                        .is_ok()
+                                                {
+                                                    this.sticker_loading = true;
+                                                }
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        })
+                                                        .when(
+                                                            chat.kind != ChatKind::Channel && !has_text,
+                                                            |this| {
+                                                                this.child(
+                                        Button::new("voice")
+                                            .ghost()
+                                            .icon(Lucide::Mic)
+                                            .tooltip("Отправить голосовое из файла")
+                                            .disabled(matches!(
+                                                self.compose,
+                                                Some(Compose::Edit { .. })
+                                            ))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.pick_voice(cx)),
                                             ),
+                                    )
+                                                            },
+                                                        )
+                                                        .when(has_text, |this| {
+                                                            this.child(
+                                                                Button::new("send")
+                                                                    .primary()
+                                                                    .rounded_full()
+                                                                    .w(px(34.))
+                                                                    .h(px(34.))
+                                                                    .icon(Lucide::Send)
+                                                                    .tooltip(
+                                                                        if matches!(
+                                                                            self.compose,
+                                                                            Some(Compose::Edit { .. })
+                                                                        ) {
+                                                                            "Сохранить"
+                                                                        } else {
+                                                                            "Отправить"
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, window, cx| {
+                                                                            this.send_message(
+                                                                                window, cx,
+                                                                            )
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        }),
+                                                )
+                                            })
+                                            .when(!can_write, |this| {
+                                                this.child(
+                                                    div()
+                                                        .w_full()
+                                                        .py_2()
+                                                        .text_xs()
+                                                        .text_center()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(
+                                                            "В этом канале писать могут только владелец и модераторы",
+                                                        ),
+                                                )
+                                            }),
                                     ),
                             ),
                     ),
@@ -9960,6 +10247,11 @@ impl AppView {
     }
 }
 
+/// Stable key of a message row: its server id, or the client id while pending.
+fn row_key(m: &MessageRow) -> u64 {
+    u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes())
+}
+
 /// Image addresses a message needs.
 fn image_urls(m: &MessageRow) -> Vec<String> {
     m.attachments
@@ -10092,8 +10384,7 @@ fn glide_step(remaining: f32) -> f32 {
         return 0.;
     }
     let step = (mag * 0.22)
-        .max(WHEEL_FRAME_PX)
-        .min(WHEEL_MAX_FRAME_PX)
+        .clamp(WHEEL_FRAME_PX, WHEEL_MAX_FRAME_PX)
         .min(mag);
     remaining.signum() * step
 }
@@ -10150,6 +10441,23 @@ impl Render for AppView {
         self.chats_origin.set(list_scroll_px(&self.chats_list));
         self.history_glide_base = self.history_glide;
         self.chats_glide_base.set(self.chats_glide);
+        // Read marks follow the transcript the user is actually shown. Entering
+        // or leaving that view cancels a pending mark and schedules a fresh check
+        // after the frame is laid out.
+        let shown = self.shown_chat();
+        if self.shown_transcript != shown {
+            self.shown_transcript = shown;
+            self.cancel_pending_read();
+            if shown.is_some() {
+                self.invalidate_read_check();
+            }
+        }
+        if self.read_check_pending {
+            self.read_check_pending = false;
+            if shown.is_some() {
+                cx.on_next_frame(window, |this, _window, cx| this.check_read_mark(cx));
+            }
+        }
         if self.video.is_none()
             && let Some(image) = self.video_frame.take()
         {
@@ -10438,25 +10746,20 @@ mod paging_tests {
     }
 
     #[test]
-    fn read_mark_follows_the_newest_server_message_once() {
-        let mut h = History {
-            messages: vec![
-                row(1, Delivery::Sent),
-                row(2, Delivery::Sent),
-                row(0, Delivery::Pending),
-            ],
-            ..History::default()
-        };
-        assert_eq!(h.unread_mark(), Some(2), "pending copies have no server id");
-        h.marked = 2;
-        assert_eq!(h.unread_mark(), None);
-        h.messages.push(row(3, Delivery::Sent));
-        assert_eq!(h.unread_mark(), Some(3));
-        h.marked = 3;
-        let mut mine = row(4, Delivery::Sent);
-        mine.out = true;
-        h.messages.push(mine);
-        assert_eq!(h.unread_mark(), None, "our own message needs no read mark");
+    fn an_edited_message_is_checked_for_media_again() {
+        let mut h = History::default();
+        h.add(row(5, Delivery::Sent));
+        let key = super::row_key(&h.messages[0]);
+        h.prepared.insert(key);
+        assert!(h.prepared.contains(&key));
+        h.edit(MessageRow {
+            text: "новый текст".into(),
+            ..row(5, Delivery::Sent)
+        });
+        assert!(
+            !h.prepared.contains(&key),
+            "an edit can bring a new link or animated emoji"
+        );
     }
 }
 

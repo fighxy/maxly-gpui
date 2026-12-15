@@ -932,6 +932,8 @@ pub struct ChatRow {
     pub pin_index: i64,
     /// Notifications for this chat are off.
     pub muted: bool,
+    /// Whether the composer is offered: channel subscribers cannot post.
+    pub can_write: bool,
 }
 
 /// Put `row` where the list keeps pinned chats above the rest, each group newest-pin or
@@ -1237,6 +1239,8 @@ async fn demo_flow(
             // The team chat is pinned; the channel is muted.
             pin_index: if i == 1 { t } else { 0 },
             muted: i == 3,
+            // The demo account owns its channel, so the composer stays available.
+            can_write: true,
         })
         .collect();
     order_chats(&mut chats);
@@ -4273,6 +4277,10 @@ fn chat_row_with(
         }),
         ChatKind::Dialog | ChatKind::Saved => None,
     };
+    let can_write = match kind {
+        ChatKind::Channel => channel_can_write(chat, me_id),
+        ChatKind::Dialog | ChatKind::Saved | ChatKind::Group => true,
+    };
     ChatRow {
         id: chat.id,
         title,
@@ -4287,7 +4295,21 @@ fn chat_row_with(
         link: chat.link.clone().unwrap_or_default(),
         pin_index: 0,
         muted: false,
+        can_write,
     }
+}
+
+/// In a channel only the owner and moderators (admins) may post; subscribers read.
+fn channel_can_write(chat: &Chat, me_id: i64) -> bool {
+    chat.owner == me_id
+        || chat
+            .admins
+            .as_ref()
+            .is_some_and(|admins| admins.contains(&me_id))
+        || chat
+            .admin_participants
+            .as_ref()
+            .is_some_and(|admins| admins.contains_key(&me_id))
 }
 
 /// A contact's profile photo address, if it has one.
@@ -4500,6 +4522,55 @@ mod tests {
             (ChatKind::Dialog, None)
         );
         assert_eq!(row("DIALOG", None, None, &[1]).kind, ChatKind::Saved);
+    }
+
+    #[test]
+    fn channel_posting_is_for_the_owner_and_moderators_only() {
+        use max_proto::schema::types::AdminParticipant;
+
+        let names = Names::from_login(&login_with(vec![]));
+        let channel =
+            |owner: i64,
+             admins: Option<Vec<i64>>,
+             participants: Option<BTreeMap<i64, AdminParticipant>>| {
+                names.chat_row(&Chat {
+                    id: 1,
+                    type_: "CHANNEL".into(),
+                    title: Some("Канал".into()),
+                    owner,
+                    admins,
+                    admin_participants: participants,
+                    ..Chat::default()
+                })
+            };
+        assert!(channel(1, None, None).can_write, "owner");
+        assert!(
+            channel(2, Some(vec![1]), None).can_write,
+            "admin from the admins list"
+        );
+        let admin = [(1, AdminParticipant::default())].into_iter().collect();
+        assert!(
+            channel(2, None, Some(admin)).can_write,
+            "admin from adminParticipants"
+        );
+        let other = [
+            (1, AdminParticipant::default()),
+            (3, AdminParticipant::default()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            !channel(2, Some(vec![3]), Some(other)).can_write,
+            "a subscriber cannot post in a channel"
+        );
+        let group = names.chat_row(&Chat {
+            id: 2,
+            type_: "CHAT".into(),
+            title: Some("Группа".into()),
+            owner: 2,
+            ..Chat::default()
+        });
+        assert!(group.can_write, "a group member keeps the composer");
     }
 
     #[test]

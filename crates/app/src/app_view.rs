@@ -88,7 +88,7 @@ const HISTORY_OVERDRAW: f32 = 240.;
 /// Rows above and below a rendered bubble whose photos, link cards and animated
 /// emoji are requested ahead of time. The list builds only the visible rows and
 /// its overdraw; this margin starts loading media before a bubble scrolls in.
-const MEDIA_PREFETCH_ROWS: usize = 6;
+const MEDIA_PREFETCH_ROWS: usize = 4;
 
 /// Start loading older messages when this close to the top, px. A bit more than
 /// the overdraw, so the next page is usually ready before the reader hits the edge.

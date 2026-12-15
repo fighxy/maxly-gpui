@@ -4548,12 +4548,13 @@ mod tests {
             channel(2, Some(vec![1]), None).can_write,
             "admin from the admins list"
         );
-        let admin = [(1, AdminParticipant::default())].into_iter().collect();
+        let admin: BTreeMap<i64, AdminParticipant> =
+            [(1, AdminParticipant::default())].into_iter().collect();
         assert!(
             channel(2, None, Some(admin)).can_write,
             "admin from adminParticipants"
         );
-        let other = [
+        let other: BTreeMap<i64, AdminParticipant> = [
             (1, AdminParticipant::default()),
             (3, AdminParticipant::default()),
         ]

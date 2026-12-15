@@ -132,6 +132,12 @@ Amendment (2026-12-07): gpui-kit updated to 0.12.0, which brings `gpui-pre =0.3.
 `notify 9`. `WindowBounds::centered` now takes an optional display id; the main window passes
 `None`, which means the primary display.
 
+Amendment (2026-12-15): gpui-kit updated to 1.0.0. The default backend is now the official
+standalone GPUI 0.3.0 family instead of the `gpui-pre` snapshot; the `gpui-pre` feature name
+kept by the Kit now selects those crates. No application code changes were needed; Linux and
+Windows CI (check, tests, clippy) passed after the lockfile update. The Kit's own API follows
+semver from 1.0, while GPUI API changes may come in minor 1.x releases.
+
 ## ADR-011: Trust the Russian Trusted Root CA for MAX hosts only
 Status: accepted (2026-11-19)
 Context: `api2.oneme.ru` presents `*.oneme.ru` (MAX LLC) issued by "Russian Trusted Sub CA",

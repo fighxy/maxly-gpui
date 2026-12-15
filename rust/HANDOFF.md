@@ -6,7 +6,7 @@
 
 - Репозиторий: `C:\Users\user\Documents\Проект по умолчанию\maxly-gpui`
 - GitHub: https://github.com/fighxy/maxly-gpui
-- Неофициальный клиент MAX на Rust + GPUI (gpui-kit `=0.13.0`, gpui-pre 0.3.16).
+- Неофициальный клиент MAX на Rust + GPUI (gpui-kit `=1.0.0`, официальный GPUI 0.3.0).
 - Без телеметрии. Диагностика только локальная (`logs`, `--trace`).
 - Пользователь общается по-русски, проверяет **release-сборки** на Windows, присылает скриншоты; по ним идёт итерация по UI.
 - **Локально не собирать.** Проверка — через GitHub Actions. Локально можно `cargo fmt`.

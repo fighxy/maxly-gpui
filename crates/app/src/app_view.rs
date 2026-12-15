@@ -3032,6 +3032,7 @@ impl AppView {
         if raw.is_empty() {
             return;
         }
+        self.search_open = true;
         self.search_server(raw.clone(), cx);
         self.search_public(raw, cx);
     }
@@ -8610,11 +8611,13 @@ impl AppView {
                     .bg(cx.theme().muted)
                     .child(Icon::new(Lucide::Search).size_4().text_color(muted))
                     .child(
-                        Input::new(&self.chat_search)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(px(34.))
-                            .w_full(),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.chat_search)
+                                .appearance(false)
+                                .bordered(false)
+                                .h(px(34.))
+                                .w_full(),
+                        ),
                     ),
             )
             .when(!counter.is_empty(), |this| {

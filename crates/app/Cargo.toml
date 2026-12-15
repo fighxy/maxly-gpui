@@ -1,6 +1,6 @@
 [package]
 name = "maxly-gpui"
-version = "0.4.4"
+version = "0.4.5"
 description = "Telemetry-free MAX desktop client (gpui + gpui-kit)"
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,9 @@ workspace = true
 [[bin]]
 name = "maxly-gpui"
 path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3.0.12"
 
 [dependencies]
 bytes = "1.12.2"

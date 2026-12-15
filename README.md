@@ -8,7 +8,7 @@
 
 ## Скачать
 
-Готовые сборки для Windows и Linux — в [Releases](https://github.com/fighxy/maxly-gpui/releases). Для Windows это zip с `maxly-gpui.exe` и `ffmpeg.exe`, для Linux — tar.gz с бинарником, `ffmpeg`, `.desktop` и иконкой.
+Готовые сборки для Windows и Linux — в [Releases](https://github.com/fighxy/maxly-gpui/releases). Для Windows это установщик `maxly-gpui-…-setup.exe` (ставится в папку пользователя, создаёт ярлыки) или zip с `maxly-gpui.exe` и `ffmpeg.exe`, для Linux — tar.gz с бинарником, `ffmpeg`, `.desktop` и иконкой.
 
 ## Диагностика
 

@@ -32,6 +32,22 @@ writes; it is ignored by default:
 cargo test -p max-store --test os_secrets -- --ignored
 ```
 
+### Windows installer
+
+The installer is an NSIS script, `packaging/windows/maxly-gpui.nsi`; the release workflow
+builds it on Windows with NSIS 3. It packages the same files as the portable zip, so `dist\`
+must contain `maxly-gpui.exe`, `ffmpeg.exe`, the FFmpeg notice and license files, and
+`README.md`. To build it by hand from the repository root (`makensis` must be on `PATH`):
+
+```powershell
+makensis /DAPP_VERSION=0.4.5 /DAPP_VERSION_4=0.4.5.0 packaging\windows\maxly-gpui.nsi
+```
+
+The result is `maxly-gpui-0.4.5-x86_64-pc-windows-msvc-setup.exe`. The installer is per-user
+(`%LOCALAPPDATA%\Programs\maxly-gpui`), so it needs no administrator rights. The application
+icon and version info in `maxly-gpui.exe` come from `packaging/windows/maxly-gpui.rc` through
+`embed-resource` in `crates/app/build.rs`; bump the version in that `.rc` file with the crate.
+
 ## Running the client
 
 ```sh

@@ -70,10 +70,40 @@ jobs:
           Copy-Item README.md dist\
           Compress-Archive -Path dist\* -DestinationPath "maxly-gpui-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip"
 
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Unexpected release version: $version"
+          }
+          $version4 = "$version.0"
+          $sizeKb = [int](((Get-ChildItem dist -File | Measure-Object Length -Sum).Sum + (Get-Item packaging\windows\maxly-gpui.ico).Length) / 1KB)
+          $candidates = @(
+            'C:\Program Files (x86)\NSIS\makensis.exe',
+            'C:\Program Files\NSIS\makensis.exe'
+          )
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $makensis) { throw 'makensis was not found' }
+          & $makensis "/DAPP_VERSION=$version" "/DAPP_VERSION_4=$version4" "/DAPP_SIZE_KB=$sizeKb" packaging\windows\maxly-gpui.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+          $setup = "maxly-gpui-$version-x86_64-pc-windows-msvc-setup.exe"
+          if (-not (Test-Path $setup)) { throw "installer was not created: $setup" }
+          Get-Item $setup | Select-Object Name, Length
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: "maxly-gpui-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip"
+          path: |
+            maxly-gpui-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
+            maxly-gpui-*-x86_64-pc-windows-msvc-setup.exe
 
   linux:
     name: Linux (x86_64)
@@ -149,22 +179,19 @@ jobs:
           body: |
             Неофициальный клиент MAX на Rust и GPUI. Без телеметрии.
 
-            **Что нового в 0.4.4**
+            **Что нового в 0.4.5**
 
-            - обновлён `gpui-kit` до 1.0.0;
-            - исправлено управление окном: перетаскивание за шапку, кнопки свернуть / развернуть / закрыть, закрытие в трей по настройке;
-            - плавная прокрутка истории и списка чатов, постепенная подгрузка медиа баблов по мере прокрутки;
-            - переработаны отметки о прочтении: сообщения читаются постепенно по положению ленты, с задержкой и только когда чат реально на экране;
-            - в каналах без прав владельца или модератора скрыто поле ввода сообщения;
-            - папка «Боты» показывает только ботов; закреплённые чаты берутся из папки «Все чаты» и отображаются сверху, закрепление работает через `FOLDERS_UPDATE`;
-            - компактные баблы, увеличенные реакции, голосовые сообщения с волновой дорожкой и кнопкой-иконкой расшифровки;
-            - в строках чатов: миниатюры фото вместо надписей, иконки закрепа и тихого режима, значок непрочитанного внизу, автор последнего сообщения в группах;
-            - всё из 0.4.1: новое меню настроек, редактор профиля через `PROFILE` 16, страница «Инфо» с медиа-вкладками, отрисованная шапка окна;
-            - всё из 0.4: встроенный видеоплеер с FFmpeg, расшифровка голосовых, обои и светлые пузыри, FFmpeg отдельным LGPL-файлом.
+            - установщик для Windows (NSIS): ставится в папку пользователя без прав администратора, создаёт ярлыки в меню «Пуск» и на рабочем столе, добавляет удаление через «Приложения и возможности»; portable zip с `maxly-gpui.exe` и `ffmpeg.exe` по-прежнему в комплекте;
+            - значок приложения для Windows: у `maxly-gpui.exe`, ярлыков и установщика теперь свой значок и сведения о версии;
+            - поиск по чатам, каналам и сообщениям: кнопка поиска в шапке открывает поиск внутри текущего чата или канала — совпадения из загруженной истории показываются сразу, серверный `SEARCH_MESSAGE` добавляет старые сообщения с догрузкой страниц, клик или Enter переходит к сообщению и подсвечивает его;
+            - общий поиск в списке чатов: секции «Чаты и каналы», «Сообщения», «Каналы и люди», автоматические серверные запросы после паузы, подсветка совпадений и строка «Ищем…»;
+            - переработана страница «Инфо»: плитки действий (Чат, Звонок, Видео, Звук, Ещё), выпадающее меню «Ещё», вкладки с подчёркиванием, отдельные карточки секций, недостающие иконки;
+            - исправлена прокрутка ленты чата: колесо больше не даёт скачков при движении вверх, плавный доводчик работает по точной дельте события, подгрузка старых страниц не сдвигает ленту, анимированные эмодзи не меняют высоту строки после загрузки;
+            - всё из 0.4.4: `gpui-kit` 1.0, управление окном и трей, постепенные отметки о прочтении, папка «Боты», закрепы из `favorites`, компактные баблы, реакции, голосовые с расшифровкой, видео с FFmpeg.
 
             **Windows**
 
-            Скачайте zip, распакуйте и запустите `maxly-gpui.exe` (рядом должен лежать `ffmpeg.exe` из архива).
+            Скачайте `maxly-gpui-0.4.5-x86_64-pc-windows-msvc-setup.exe` и запустите установщик — он поставит клиент в папку пользователя и создаст ярлыки. Или скачайте zip, распакуйте и запустите `maxly-gpui.exe` (рядом должен лежать `ffmpeg.exe` из архива).
 
             **Linux (x86_64)**
 

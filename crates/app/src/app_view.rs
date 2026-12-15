@@ -1421,6 +1421,8 @@ impl AppView {
                     history.has_more = false;
                     history.loading = false;
                     history.error = None;
+                    history.loading_older = false;
+                    history.older_error = None;
                 }
                 if self.pinned.as_ref().is_some_and(|(id, _)| *id == chat_id) {
                     self.pinned = None;
@@ -8639,32 +8641,18 @@ impl AppView {
                             .child(self.title.clone()),
                     ),
             )
-            .child(Self::window_button(
-                "titlebar-min",
-                WindowControlArea::Min,
-                false,
-                cx,
-            ))
-            .child(Self::window_button(
-                "titlebar-max",
-                WindowControlArea::Max,
-                false,
-                cx,
-            ))
-            .child(Self::window_button(
-                "titlebar-close",
-                WindowControlArea::Close,
-                true,
-                cx,
-            ))
+            .child(self.window_button("titlebar-min", WindowControlArea::Min, false, cx))
+            .child(self.window_button("titlebar-max", WindowControlArea::Max, false, cx))
+            .child(self.window_button("titlebar-close", WindowControlArea::Close, true, cx))
     }
 
     /// One button of the title bar: minimize, maximize, or close.
     fn window_button(
+        &self,
         id: &'static str,
         area: WindowControlArea,
         close: bool,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let fg = cx.theme().foreground;
         let glyph: AnyElement = match area {
@@ -8681,6 +8669,11 @@ impl AppView {
                 .into_any_element(),
             WindowControlArea::Drag => div().into_any_element(),
         };
+        let hover_bg = if close {
+            cx.theme().danger
+        } else {
+            cx.theme().secondary_hover
+        };
         h_flex()
             .id(id)
             .w(px(46.))
@@ -8689,22 +8682,30 @@ impl AppView {
             .items_center()
             .justify_center()
             .window_control_area(area)
-            .hover(move |this| {
-                if close {
-                    this.bg(cx.theme().danger)
-                } else {
-                    this.bg(cx.theme().secondary_hover)
-                }
-            })
+            .hover(move |this| this.bg(hover_bg))
             // Explicit actions on every platform: on Windows the native NC hit-test path is
             // bypassed once GPUI handles the mouse-up, and on Linux there is no NC path at all.
-            .on_click(move |_, window, _| match area {
-                WindowControlArea::Min => window.minimize_window(),
-                WindowControlArea::Max => window.zoom_window(),
-                WindowControlArea::Close => window.remove_window(),
-                WindowControlArea::Drag => {}
-            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => this.close_window(window, cx),
+                    WindowControlArea::Drag => {}
+                }
+                // The Windows backend would otherwise also run the native NC action.
+                cx.stop_propagation();
+            }))
             .child(glyph)
+    }
+
+    /// Close the window the same way as its native close button: hide to the tray when
+    /// that setting is on, otherwise quit the client.
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.close_to_tray && self.desktop.has_tray() {
+            desktop::conceal(window);
+        } else {
+            cx.quit();
+        }
     }
 
     /// The navigation rail: chats, calls, contacts, and settings at the bottom.

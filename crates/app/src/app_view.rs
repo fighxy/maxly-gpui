@@ -1756,13 +1756,13 @@ impl AppView {
                 self.open_chat(row.id, cx);
             }
             UiEvent::SearchHits { query, hits } => {
-                if self.search.read(cx).value().trim() == query {
+                if self.search.read(cx).value().trim() == query.as_str() {
                     self.server_search = Some((query, hits));
                     self.server_search_loading = false;
                 }
             }
             UiEvent::PublicHits { query, hits } => {
-                if self.search.read(cx).value().trim() == query {
+                if self.search.read(cx).value().trim() == query.as_str() {
                     self.public_search = Some((query, hits));
                     self.public_search_loading = false;
                 }

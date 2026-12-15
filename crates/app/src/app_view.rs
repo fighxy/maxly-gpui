@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::base::MotionReveal;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -23,9 +23,9 @@ use max_core::media::Attachment;
 
 use crate::album;
 use crate::backend::{
-    ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, PublicHitRow,
-    Quote, ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent, element_marks, one_line,
-    place_row, reaction_counts,
+    ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, OwnProfile,
+    PublicHitRow, Quote, ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent,
+    element_marks, one_line, place_row, reaction_counts,
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
@@ -126,16 +126,91 @@ enum Section {
 /// A page of the settings section.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
-    /// Who we are, sessions, logout.
-    Account,
+    /// Own name, about-me and logout.
+    Profile,
     /// System notifications and the tray.
     Notifications,
+    /// Account security notes.
+    Security,
+    /// Active sessions.
+    Devices,
+    /// Stories placeholder.
+    Stories,
+    /// Chat folders.
+    Folders,
     /// Theme and font size.
     Appearance,
+    /// Interface language.
+    Language,
+    /// Keyboard shortcuts.
+    Shortcuts,
     /// Where files and the profile are kept.
     Data,
+    /// MAX for business.
+    Business,
+    /// Help and links.
+    Help,
     /// Version and what the client does not send.
     About,
+}
+
+impl SettingsPage {
+    /// Menu groups, separated by thin lines as in the desktop reference.
+    const GROUPS: [&'static [SettingsPage]; 4] = [
+        &[
+            SettingsPage::Notifications,
+            SettingsPage::Security,
+            SettingsPage::Devices,
+        ],
+        &[SettingsPage::Stories, SettingsPage::Folders],
+        &[
+            SettingsPage::Appearance,
+            SettingsPage::Language,
+            SettingsPage::Shortcuts,
+            SettingsPage::Data,
+        ],
+        &[
+            SettingsPage::Business,
+            SettingsPage::Help,
+            SettingsPage::About,
+        ],
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            SettingsPage::Profile => "Редактировать профиль",
+            SettingsPage::Notifications => "Уведомления",
+            SettingsPage::Security => "Безопасность",
+            SettingsPage::Devices => "Устройства",
+            SettingsPage::Stories => "Мои истории",
+            SettingsPage::Folders => "Папки",
+            SettingsPage::Appearance => "Оформление",
+            SettingsPage::Language => "Язык приложения",
+            SettingsPage::Shortcuts => "Сочетания клавиш",
+            SettingsPage::Data => "Данные",
+            SettingsPage::Business => "MAX для бизнеса",
+            SettingsPage::Help => "Помощь",
+            SettingsPage::About => "О приложении",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            SettingsPage::Profile => Icon::new(Lucide::User),
+            SettingsPage::Notifications => Icon::new(IconName::Bell),
+            SettingsPage::Security => Icon::new(Lucide::Shield),
+            SettingsPage::Devices => Icon::new(Lucide::Laptop),
+            SettingsPage::Stories => Icon::new(Lucide::Clock),
+            SettingsPage::Folders => Icon::new(Lucide::Folder),
+            SettingsPage::Appearance => Icon::new(IconName::Palette),
+            SettingsPage::Language => Icon::new(Lucide::Languages),
+            SettingsPage::Shortcuts => Icon::new(Lucide::Keyboard),
+            SettingsPage::Data => Icon::new(IconName::HardDrive),
+            SettingsPage::Business => Icon::new(Lucide::Briefcase),
+            SettingsPage::Help => Icon::new(Lucide::CircleQuestionMark),
+            SettingsPage::About => Icon::new(IconName::Info),
+        }
+    }
 }
 
 /// The page filling the column beside the chat list.
@@ -158,36 +233,6 @@ enum InfoTab {
     Voice,
     /// Links from the messages.
     Links,
-}
-
-impl SettingsPage {
-    const ALL: [SettingsPage; 5] = [
-        SettingsPage::Account,
-        SettingsPage::Notifications,
-        SettingsPage::Appearance,
-        SettingsPage::Data,
-        SettingsPage::About,
-    ];
-
-    fn title(self) -> &'static str {
-        match self {
-            SettingsPage::Account => "Аккаунт и устройства",
-            SettingsPage::Notifications => "Уведомления",
-            SettingsPage::Appearance => "Оформление",
-            SettingsPage::Data => "Данные и память",
-            SettingsPage::About => "О программе",
-        }
-    }
-
-    fn icon(self) -> Icon {
-        match self {
-            SettingsPage::Account => Icon::new(Lucide::Laptop),
-            SettingsPage::Notifications => Icon::new(IconName::Bell),
-            SettingsPage::Appearance => Icon::new(IconName::Palette),
-            SettingsPage::Data => Icon::new(IconName::HardDrive),
-            SettingsPage::About => Icon::new(IconName::Info),
-        }
-    }
 }
 
 /// Corner radius of photo and video thumbnails in bubbles, px.
@@ -655,6 +700,20 @@ pub struct AppView {
     section: Section,
     /// The open settings page.
     settings_page: SettingsPage,
+    /// Our own profile; `None` until the backend sends it.
+    own_profile: Option<OwnProfile>,
+    /// Profile editor inputs.
+    profile_first: Entity<InputState>,
+    profile_last: Entity<InputState>,
+    profile_bio: Entity<TextareaState>,
+    /// A profile save is on its way.
+    profile_saving: bool,
+    /// Notice under the profile editor: saved, error or avatar hint.
+    profile_note: Option<String>,
+    /// The note is an error (red) rather than a confirmation.
+    profile_note_error: bool,
+    /// The logout button on the profile page awaits its second click.
+    profile_logout_confirm: bool,
     /// Theme and font size.
     ui: UiSettings,
     /// People for the contacts section.
@@ -703,6 +762,9 @@ impl AppView {
         });
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Найти"));
+        let profile_first = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
+        let profile_last = cx.new(|cx| InputState::new(window, cx).placeholder("Фамилия"));
+        let profile_bio = cx.new(|cx| TextareaState::new(window, cx).placeholder("О себе"));
         let history_list = ListState::new(0, ListAlignment::Top, px(HISTORY_OVERDRAW));
         history_list.set_follow_mode(FollowMode::Tail);
         // Loading the previous page has to wait until this scroll borrow ends.
@@ -734,6 +796,21 @@ impl AppView {
             cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.search_open = !this.search.read(cx).value().trim().is_empty();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&profile_first, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&profile_last, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&profile_bio, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
             }),
@@ -879,7 +956,15 @@ impl AppView {
             video_frame: None,
             video_focus: cx.focus_handle(),
             section: Section::Chats,
-            settings_page: SettingsPage::Account,
+            settings_page: SettingsPage::Profile,
+            own_profile: None,
+            profile_first,
+            profile_last,
+            profile_bio,
+            profile_saving: false,
+            profile_note: None,
+            profile_note_error: false,
+            profile_logout_confirm: false,
             ui,
             contacts: Vec::new(),
             members: Vec::new(),
@@ -1155,7 +1240,12 @@ impl AppView {
                 self.video_pending = None;
                 self.account = None;
                 self.section = Section::Chats;
-                self.settings_page = SettingsPage::Account;
+                self.settings_page = SettingsPage::Profile;
+                self.own_profile = None;
+                self.profile_saving = false;
+                self.profile_note = None;
+                self.profile_note_error = false;
+                self.profile_logout_confirm = false;
                 self.search_open = false;
                 self.contacts.clear();
                 self.members.clear();
@@ -1343,6 +1433,39 @@ impl AppView {
                 } else if entry.0.is_none() {
                     entry.1 = status;
                 }
+            }
+            UiEvent::OwnProfile(profile) => {
+                if let Some(url) = &profile.avatar {
+                    self.request_images(vec![url.clone()]);
+                }
+                let name = profile.full_name();
+                if !name.is_empty()
+                    && let Screen::Main { me, .. } = &mut self.screen
+                {
+                    *me = name;
+                }
+                self.own_profile = Some(profile);
+            }
+            UiEvent::ProfileSaved(profile) => {
+                if let Some(url) = &profile.avatar {
+                    self.request_images(vec![url.clone()]);
+                }
+                let name = profile.full_name();
+                if !name.is_empty()
+                    && let Screen::Main { me, .. } = &mut self.screen
+                {
+                    *me = name;
+                }
+                self.own_profile = Some(profile);
+                self.profile_saving = false;
+                self.profile_note = Some("Профиль сохранён".into());
+                self.profile_note_error = false;
+                self.profile_logout_confirm = false;
+            }
+            UiEvent::ProfileSaveFailed(error) => {
+                self.profile_saving = false;
+                self.profile_note = Some(format!("Не удалось сохранить профиль: {error}"));
+                self.profile_note_error = true;
             }
             UiEvent::Contacts(rows) => {
                 self.contacts = rows;
@@ -2730,20 +2853,93 @@ impl AppView {
         }
     }
 
-    /// Switch the rail section; the account page loads the sessions each time it is shown.
-    fn switch_section(&mut self, section: Section, cx: &mut Context<Self>) {
+    /// Switch the rail section; the devices page loads the sessions when shown.
+    fn switch_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.section = section;
-        if section == Section::Settings && self.settings_page == SettingsPage::Account {
-            self.open_account(cx);
+        if section == Section::Settings {
+            self.open_settings_page(self.settings_page, window, cx);
+            return;
         }
         cx.notify();
     }
 
-    fn open_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+    fn open_settings_page(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_page = page;
-        if page == SettingsPage::Account {
-            self.open_account(cx);
+        self.profile_note = None;
+        self.profile_note_error = false;
+        self.profile_logout_confirm = false;
+        match page {
+            SettingsPage::Profile => self.sync_profile_inputs(window, cx),
+            SettingsPage::Devices => self.open_account(cx),
+            _ => {}
         }
+        cx.notify();
+    }
+
+    /// Copy the stored profile into the editor fields.
+    fn sync_profile_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.own_profile.clone() else {
+            return;
+        };
+        self.profile_first.update(cx, |state, cx| {
+            state.set_value(profile.first_name, window, cx);
+        });
+        self.profile_last.update(cx, |state, cx| {
+            state.set_value(profile.last_name, window, cx);
+        });
+        self.profile_bio.update(cx, |state, cx| {
+            state.set_value(profile.description, window, cx);
+        });
+    }
+
+    /// Validate and send the profile editor values.
+    fn save_profile(&mut self, cx: &mut Context<Self>) {
+        if self.profile_saving {
+            return;
+        }
+        let first = self.profile_first.read(cx).value().trim().to_string();
+        let last = self.profile_last.read(cx).value().trim().to_string();
+        let bio = self.profile_bio.read(cx).value().trim().to_string();
+        if first.is_empty() && last.is_empty() {
+            self.profile_note = Some("Укажите имя или фамилию".into());
+            self.profile_note_error = true;
+            cx.notify();
+            return;
+        }
+        if first.chars().count() > 59 || last.chars().count() > 59 || bio.chars().count() > 400 {
+            self.profile_note = Some("Слишком длинное имя или описание".into());
+            self.profile_note_error = true;
+            cx.notify();
+            return;
+        }
+        self.profile_note = None;
+        self.profile_saving = true;
+        if self
+            .commands
+            .send(UiCommand::SaveProfile {
+                first_name: first,
+                last_name: last,
+                description: bio,
+            })
+            .is_err()
+        {
+            self.profile_saving = false;
+            self.profile_note = Some("Клиент не запущен".into());
+            self.profile_note_error = true;
+        }
+        cx.notify();
+    }
+
+    fn cancel_profile_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_profile_inputs(window, cx);
+        self.profile_note = None;
+        self.profile_note_error = false;
+        self.profile_logout_confirm = false;
         cx.notify();
     }
 
@@ -2789,29 +2985,318 @@ impl AppView {
         cx.notify();
     }
 
-    fn render_account(&self, me: &str, panel: &AccountPanel, cx: &mut Context<Self>) -> Div {
+    /// The white top bar centered over settings pages.
+    fn settings_header(title: &str, cx: &App) -> Div {
+        h_flex()
+            .w_full()
+            .h(px(56.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(div().font_semibold().child(title.to_string()))
+    }
+
+    /// One white rounded field of the profile editor with its character counter.
+    fn profile_field(input: AnyElement, count: usize, max: usize, cx: &App) -> Div {
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .rounded(px(12.))
+            .bg(cx.theme().background)
+            .child(div().flex_1().min_w_0().child(input))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if count > max {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(format!("{count}/{max}")),
+            )
+    }
+
+    /// The profile editor page: avatar, name, surname, about-me, logout and bottom actions.
+    fn render_profile_settings(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let profile = self.own_profile.clone().unwrap_or_default();
+        let name = {
+            let full = profile.full_name();
+            if full.is_empty() {
+                "Профиль".to_string()
+            } else {
+                full
+            }
+        };
+        let first = self.profile_first.read(cx).value().trim().to_string();
+        let last = self.profile_last.read(cx).value().trim().to_string();
+        let bio = self.profile_bio.read(cx).value().trim().to_string();
+        let (first_count, last_count, bio_count) = (
+            first.chars().count(),
+            last.chars().count(),
+            bio.chars().count(),
+        );
+        let over = first_count > 59 || last_count > 59 || bio_count > 400;
+        let saving = self.profile_saving;
+        let note = self.profile_note.clone();
+        let note_error = self.profile_note_error;
+        let logout_confirm = self.profile_logout_confirm;
+        let phone = profile.phone.clone();
+        let avatar = self.avatar(&name, profile.avatar.as_ref(), 96., cx);
+        let content = v_flex()
+            .w(px(640.))
+            .max_w_full()
+            .gap_3()
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().relative().child(avatar).child(
+                            div()
+                                .id("profile-avatar")
+                                .absolute()
+                                .right_0()
+                                .bottom_0()
+                                .size(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(cx.theme().primary)
+                                .cursor_pointer()
+                                .tooltip("Сменить фото")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.profile_note =
+                                        Some("Смена фото профиля пока недоступна".into());
+                                    this.profile_note_error = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(Lucide::Camera)
+                                        .size_4()
+                                        .text_color(cx.theme().primary_foreground),
+                                ),
+                        ),
+                    )
+                    .when(!phone.is_empty(), |this| {
+                        this.child(div().text_sm().text_color(muted).child(phone))
+                    }),
+            )
+            .child(Self::profile_field(
+                Input::new(&self.profile_first)
+                    .appearance(false)
+                    .bordered(false)
+                    .h(px(46.))
+                    .into_any_element(),
+                first_count,
+                59,
+                cx,
+            ))
+            .child(Self::profile_field(
+                Input::new(&self.profile_last)
+                    .appearance(false)
+                    .bordered(false)
+                    .h(px(46.))
+                    .into_any_element(),
+                last_count,
+                59,
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .px_4()
+                    .py_3()
+                    .rounded(px(12.))
+                    .bg(cx.theme().background)
+                    .child(
+                        Textarea::new(&self.profile_bio)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(150.))
+                            .w_full(),
+                    )
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            div()
+                                .text_xs()
+                                .text_color(if bio_count > 400 {
+                                    cx.theme().danger
+                                } else {
+                                    muted
+                                })
+                                .child(format!("{bio_count}/400")),
+                        ),
+                    ),
+            )
+            .when_some(note, |this, note| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(if note_error {
+                            cx.theme().danger
+                        } else {
+                            cx.theme().success
+                        })
+                        .child(note),
+                )
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().flex_1().child(
+                            Button::new("profile-logout")
+                                .when(logout_confirm, |this| this.danger())
+                                .when(!logout_confirm, |this| this.secondary())
+                                .w_full()
+                                .h(px(44.))
+                                .rounded(px(12.))
+                                .label(if logout_confirm {
+                                    "Нажмите ещё раз, чтобы выйти"
+                                } else {
+                                    "Выйти из профиля"
+                                })
+                                .disabled(saving)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.profile_logout_confirm {
+                                        if this.commands.send(UiCommand::Logout).is_ok() {
+                                            this.profile_logout_confirm = false;
+                                        }
+                                    } else {
+                                        this.profile_logout_confirm = true;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new("profile-more")
+                            .secondary()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .rounded_full()
+                            .icon(Lucide::Ellipsis)
+                            .tooltip("Скопировать ID профиля")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let id = this.own_profile.as_ref().map(|p| p.id).unwrap_or(0);
+                                cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
+                                this.profile_note = Some("ID профиля скопирован".into());
+                                this.profile_note_error = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(Self::settings_header("Редактировать профиль", cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(cx.theme().muted)
+                    .child(
+                        div()
+                            .id("profile-settings")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_center()
+                                    .px_4()
+                                    .pt_6()
+                                    .pb_5()
+                                    .child(content),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .justify_center()
+                            .px_4()
+                            .pb_5()
+                            .child(
+                                h_flex()
+                                    .w(px(640.))
+                                    .max_w_full()
+                                    .gap_3()
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("profile-save")
+                                                .primary()
+                                                .w_full()
+                                                .h(px(44.))
+                                                .rounded(px(12.))
+                                                .label(if saving {
+                                                    "Сохранение…"
+                                                } else {
+                                                    "Сохранить"
+                                                })
+                                                .disabled(saving || over)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_profile(cx)
+                                                })),
+                                        ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("profile-cancel")
+                                                .secondary()
+                                                .w_full()
+                                                .h(px(44.))
+                                                .rounded(px(12.))
+                                                .label("Отмена")
+                                                .disabled(saving)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cancel_profile_edit(window, cx)
+                                                })),
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    /// Active sessions, closing the other ones and logout.
+    fn render_devices(&self, me: &str, panel: &AccountPanel, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let others = panel
             .sessions
             .as_ref()
             .is_some_and(|list| list.iter().any(|s| !s.current));
-        let list: Vec<AnyElement> = match &panel.sessions {
-            None => vec![
+        let mut rows: Vec<AnyElement> = vec![Self::info_row("Вы вошли как", me.to_string(), cx)];
+        match &panel.sessions {
+            None => rows.push(
                 div()
                     .text_sm()
                     .text_color(muted)
                     .child("Загрузка…")
                     .into_any_element(),
-            ],
-            Some(list) => list
-                .iter()
-                .map(|s| {
+            ),
+            Some(list) => {
+                for s in list {
                     let details = [s.info.as_str(), s.location.as_str()]
                         .into_iter()
                         .filter(|t| !t.is_empty())
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    v_flex()
+                    let mut row = v_flex()
                         .py_2()
                         .gap_0p5()
                         .border_b_1()
@@ -2825,115 +3310,367 @@ impl AppView {
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().success)
-                                            .child("этот клиент"),
+                                            .child("этот сеанс"),
                                     )
                                 }),
                         )
-                        .child(div().text_sm().text_color(muted).child(details))
-                        .when(!s.current && s.time > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("Активность: {}", short_time(s.time))),
-                            )
-                        })
-                        .into_any_element()
-                })
-                .collect(),
-        };
+                        .child(div().text_sm().text_color(muted).child(details));
+                    if !s.current && s.time > 0 {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("Активность: {}", short_time(s.time))),
+                        );
+                    }
+                    rows.push(row.into_any_element());
+                }
+            }
+        }
         let confirm_text = match panel.confirm {
             Some(AccountAction::CloseOthers) => {
-                Some("Завершить все другие сеансы? На тех устройствах придётся войти заново.")
+                Some("Закроются все другие входы в аккаунт. На этом устройстве вход сохранится.")
             }
             Some(AccountAction::Logout) => Some(
-                "Выйти из аккаунта на этом компьютере? Для входа понадобится QR-код или код из SMS.",
+                "Выйти из аккаунта на этом устройстве? Понадобится снова войти по QR-коду или по SMS.",
             ),
             None => None,
         };
-        let busy = panel.busy;
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
+        if let Some(error) = panel.error.clone() {
+            rows.push(
                 div()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .font_semibold()
-                    .child("Аккаунт и устройства"),
-            )
-            .child(
-                v_flex()
-                    .id("account")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .py_4()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error)
+                    .into_any_element(),
+            );
+        }
+        if let Some(text) = confirm_text {
+            rows.push(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        let busy = panel.busy;
+        rows.push(
+            h_flex()
+                .gap_2()
+                .pt_2()
+                .flex_wrap()
+                .child(
+                    Button::new("close-others")
+                        .label(if panel.confirm == Some(AccountAction::CloseOthers) {
+                            "Да, завершить"
+                        } else {
+                            "Завершить другие сеансы"
+                        })
+                        .warning()
+                        .disabled(busy || !others)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.account_action(AccountAction::CloseOthers, cx)
+                        })),
+                )
+                .child(
+                    Button::new("logout")
+                        .label(if panel.confirm == Some(AccountAction::Logout) {
+                            "Да, выйти"
+                        } else {
+                            "Выйти"
+                        })
+                        .danger()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.account_action(AccountAction::Logout, cx)
+                        })),
+                )
+                .when(panel.confirm.is_some(), |this| {
+                    this.child(
+                        Button::new("account-cancel")
+                            .ghost()
+                            .label("Отмена")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(panel) = &mut this.account {
+                                    panel.confirm = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element(),
+        );
+        Self::page(
+            "devices",
+            SettingsPage::Devices.title(),
+            vec![Self::group("Сеансы", rows, cx)],
+            cx,
+        )
+    }
+
+    /// Security notes; the actual password/2FA settings live in the official client.
+    fn render_security(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let line = |text: &str| {
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child(text.to_string())
+                .into_any_element()
+        };
+        Self::page(
+            "security",
+            SettingsPage::Security.title(),
+            vec![
+                Self::group(
+                    "Защита аккаунта",
+                    vec![
+                        line(
+                            "Пароль и двухфакторная защита настраиваются в официальном клиенте MAX.",
+                        ),
+                        line(
+                            "Выход из всех сеансов и завершение других устройств — в разделе «Устройства».",
+                        ),
+                        h_flex()
+                            .child(
+                                Button::new("security-devices")
+                                    .outline()
+                                    .small()
+                                    .label("Открыть устройства")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings_page(SettingsPage::Devices, window, cx)
+                                    })),
+                            )
+                            .into_any_element(),
+                    ],
+                    cx,
+                ),
+                Self::group(
+                    "Данные",
+                    vec![line(
+                        "Ключ базы и токен входа хранятся в системном хранилище (Диспетчер учётных данных Windows или Secret Service на Linux).",
+                    )],
+                    cx,
+                ),
+            ],
+            cx,
+        )
+    }
+
+    /// Stories are not supported yet.
+    fn render_stories(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        Self::page(
+            "stories",
+            SettingsPage::Stories.title(),
+            vec![Self::group(
+                "Истории",
+                vec![
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Публикация и просмотр историй пока не поддерживаются.")
+                        .into_any_element(),
+                ],
+                cx,
+            )],
+            cx,
+        )
+    }
+
+    /// The folders known to the client, read-only for now.
+    fn render_folders(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for folder in &self.folders {
+            rows.push(
+                h_flex()
+                    .w_full()
                     .gap_3()
-                    .max_w(px(640.))
+                    .py_1()
+                    .items_center()
                     .child(
+                        Icon::new(Lucide::Folder)
+                            .size_4()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().flex_1().child(folder.title.clone()))
+                    .into_any_element(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Папок пока нет.")
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child("Папки показываются вкладками в списке чатов; редактирование папок пока недоступно.")
+                .into_any_element(),
+        );
+        Self::page(
+            "folders",
+            SettingsPage::Folders.title(),
+            vec![Self::group("Папки чатов", rows, cx)],
+            cx,
+        )
+    }
+
+    /// The interface is Russian only.
+    fn render_language(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        Self::page(
+            "language",
+            SettingsPage::Language.title(),
+            vec![Self::group(
+                "Язык интерфейса",
+                vec![
+                    Self::info_row("Текущий язык", "Русский".into(), cx),
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Выбор другого языка пока недоступен.")
+                        .into_any_element(),
+                ],
+                cx,
+            )],
+            cx,
+        )
+    }
+
+    /// Keyboard shortcuts that work in the client.
+    fn render_shortcuts(&self, cx: &mut Context<Self>) -> Div {
+        let shortcut = |keys: &str, action: &str, cx: &App| {
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_4()
+                .child(div().text_sm().child(action.to_string()))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted)
+                        .text_xs()
+                        .child(keys.to_string()),
+                )
+                .into_any_element()
+        };
+        Self::page(
+            "shortcuts",
+            SettingsPage::Shortcuts.title(),
+            vec![
+                Self::group(
+                    "Чат",
+                    vec![
+                        shortcut("Enter", "Отправить сообщение", cx),
+                        shortcut("Esc", "Закрыть меню, просмотрщик или плеер", cx),
+                    ],
+                    cx,
+                ),
+                Self::group(
+                    "Фото и видео",
+                    vec![
+                        shortcut(
+                            "← / →",
+                            "Листать фото или перематывать видео на 5 секунд",
+                            cx,
+                        ),
+                        shortcut("Space", "Пауза и продолжение видео", cx),
+                        shortcut("M", "Выключить или включить звук видео", cx),
+                        shortcut("R", "Повернуть фото", cx),
+                        shortcut("+ / − / 0", "Масштаб фото и сброс", cx),
+                        shortcut("Ctrl+S", "Сохранить фото в Загрузки", cx),
+                    ],
+                    cx,
+                ),
+            ],
+            cx,
+        )
+    }
+
+    /// Business features are not in this client.
+    fn render_business(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        Self::page(
+            "business",
+            SettingsPage::Business.title(),
+            vec![Self::group(
+                "MAX для бизнеса",
+                vec![
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Бизнес-аккаунты, боты и каталог организаций пока не поддерживаются в maxly-gpui.")
+                        .into_any_element(),
+                ],
+                cx,
+            )],
+            cx,
+        )
+    }
+
+    /// Links to the repository and local diagnostics.
+    fn render_help(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        Self::page(
+            "help",
+            SettingsPage::Help.title(),
+            vec![
+                Self::group(
+                    "Справка",
+                    vec![
                         div()
                             .text_sm()
                             .text_color(muted)
-                            .child(format!("Вы вошли как {me}")),
-                    )
-                    .child(div().font_semibold().child("Активные сеансы"))
-                    .child(v_flex().children(list))
-                    .when_some(panel.error.clone(), |this, e| {
-                        this.child(div().text_sm().text_color(cx.theme().danger).child(e))
-                    })
-                    .when_some(confirm_text, |this, text| {
-                        this.child(div().text_sm().text_color(cx.theme().warning).child(text))
-                    })
-                    .child(
+                            .child("maxly-gpui — неофициальный клиент MAX. Исходный код и сообщения об ошибках — на GitHub.")
+                            .into_any_element(),
                         h_flex()
                             .gap_2()
-                            .pt_2()
+                            .flex_wrap()
                             .child(
-                                Button::new("close-others")
-                                    .label(if panel.confirm == Some(AccountAction::CloseOthers) {
-                                        "Да, завершить"
-                                    } else {
-                                        "Завершить другие сеансы"
-                                    })
-                                    .warning()
-                                    .disabled(busy || !others)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.account_action(AccountAction::CloseOthers, cx)
-                                    })),
+                                Button::new("help-github")
+                                    .outline()
+                                    .small()
+                                    .label("Открыть GitHub")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url("https://github.com/fighxy/maxly-gpui")
+                                    }),
                             )
                             .child(
-                                Button::new("logout")
-                                    .label(if panel.confirm == Some(AccountAction::Logout) {
-                                        "Да, выйти"
-                                    } else {
-                                        "Выйти"
-                                    })
-                                    .danger()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.account_action(AccountAction::Logout, cx)
+                                Button::new("help-data")
+                                    .outline()
+                                    .small()
+                                    .label("Данные и журналы")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings_page(SettingsPage::Data, window, cx)
                                     })),
                             )
-                            .when(panel.confirm.is_some(), |this| {
-                                this.child(
-                                    Button::new("account-cancel")
-                                        .ghost()
-                                        .label("Отмена")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(panel) = &mut this.account {
-                                                panel.confirm = None;
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    ),
-            )
+                            .into_any_element(),
+                    ],
+                    cx,
+                ),
+                Self::group(
+                    "Версия",
+                    vec![Self::info_row(
+                        "Сборка",
+                        env!("CARGO_PKG_VERSION").to_string(),
+                        cx,
+                    )],
+                    cx,
+                ),
+            ],
+            cx,
+        )
     }
 
     /// Tell the server the open chat is read up to its newest message.
@@ -7698,13 +8435,32 @@ impl AppView {
                 cx,
             ),
             Section::Settings => match self.settings_page {
-                SettingsPage::Account => match &self.account {
-                    Some(panel) => self.render_account(me, panel, cx),
-                    None => Self::placeholder("Загрузка…", None, cx),
-                },
+                SettingsPage::Profile => self.render_profile_settings(cx),
                 SettingsPage::Notifications => self.render_notifications(cx),
+                SettingsPage::Security => self.render_security(cx),
+                SettingsPage::Devices => match &self.account {
+                    Some(panel) => self.render_devices(me, panel, cx),
+                    None => Self::page(
+                        "devices",
+                        SettingsPage::Devices.title(),
+                        vec![
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Загрузка…")
+                                .into_any_element(),
+                        ],
+                        cx,
+                    ),
+                },
+                SettingsPage::Stories => self.render_stories(cx),
+                SettingsPage::Folders => self.render_folders(cx),
                 SettingsPage::Appearance => self.render_appearance(cx),
+                SettingsPage::Language => self.render_language(cx),
+                SettingsPage::Shortcuts => self.render_shortcuts(cx),
                 SettingsPage::Data => self.render_data(cx),
+                SettingsPage::Business => self.render_business(cx),
+                SettingsPage::Help => self.render_help(cx),
                 SettingsPage::About => self.render_about(cx),
             },
         };
@@ -7938,7 +8694,9 @@ impl AppView {
             .when(active, |this| this.bg(cx.theme().accent))
             .hover(|this| this.bg(cx.theme().secondary_hover))
             .text_color(color)
-            .on_click(cx.listener(move |this, _, _, cx| this.switch_section(section, cx)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.switch_section(section, window, cx)),
+            )
             .child(
                 div()
                     .relative()
@@ -8005,36 +8763,33 @@ impl AppView {
             .flex_1()
             .min_w_0()
             .h_full()
+            .child(Self::settings_header(title, cx))
             .child(
                 div()
-                    .px_6()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .font_semibold()
-                    .child(title.to_string()),
-            )
-            .child(
-                v_flex()
                     .id(id)
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
-                    .px_6()
-                    .py_4()
-                    .gap_4()
-                    .max_w(px(680.))
-                    .children(body),
+                    .bg(cx.theme().muted)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .px_4()
+                            .py_6()
+                            .child(v_flex().w(px(640.)).max_w_full().gap_4().children(body)),
+                    ),
             )
     }
 
-    /// A titled group of settings.
+    /// A titled group of settings: a white card on the grey page.
     fn group(title: &str, rows: Vec<AnyElement>, cx: &App) -> AnyElement {
         v_flex()
             .gap_2()
             .child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .font_semibold()
                     .text_color(cx.theme().muted_foreground)
                     .child(title.to_string()),
@@ -8043,9 +8798,8 @@ impl AppView {
                 v_flex()
                     .p_4()
                     .gap_3()
-                    .rounded(cx.theme().radius_lg)
-                    .border_1()
-                    .border_color(cx.theme().border)
+                    .rounded(px(14.))
+                    .bg(cx.theme().background)
                     .children(rows),
             )
             .into_any_element()
@@ -8066,27 +8820,110 @@ impl AppView {
     }
 
     fn settings_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        v_flex()
+        let (name, phone, avatar) = match &self.own_profile {
+            Some(profile) => {
+                let full = profile.full_name();
+                (
+                    if full.is_empty() {
+                        "Профиль".to_string()
+                    } else {
+                        full
+                    },
+                    profile.phone.clone(),
+                    profile.avatar.clone(),
+                )
+            }
+            None => ("Профиль".to_string(), String::new(), None),
+        };
+        let profile_active = self.settings_page == SettingsPage::Profile;
+        let avatar = self.avatar(&name, avatar.as_ref(), 48., cx);
+        let mut list = v_flex()
             .id("settings-list")
             .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .p_2()
-            .gap_1()
-            .children(SettingsPage::ALL.into_iter().map(|page| {
-                let active = self.settings_page == page;
+            .child(
                 h_flex()
-                    .id(page.title())
+                    .id("settings-profile")
+                    .w_full()
                     .gap_3()
-                    .px_3()
-                    .py_2p5()
+                    .px_4()
+                    .py_3()
                     .items_center()
-                    .rounded(cx.theme().radius)
-                    .when(active, |this| this.bg(cx.theme().accent))
+                    .when(profile_active, |this| {
+                        this.bg(palette::selected_row(cx.theme().is_dark()))
+                    })
                     .hover(|this| this.bg(cx.theme().secondary_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_settings_page(page, cx)))
-                    .child(page.icon().size_4().text_color(cx.theme().muted_foreground))
-                    .child(div().child(page.title()))
-            }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings_page(SettingsPage::Profile, window, cx)
+                    }))
+                    .child(avatar)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_semibold().truncate().child(name))
+                            .when(!phone.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(phone),
+                                )
+                            }),
+                    )
+                    .child(
+                        Icon::new(Lucide::ChevronRight)
+                            .size_4()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            );
+        for (group_index, group) in SettingsPage::GROUPS.iter().enumerate() {
+            if group_index > 0 {
+                list = list.child(div().mx_4().my_1().h(px(1.)).bg(cx.theme().border));
+            }
+            for &page in group.iter() {
+                let active = self.settings_page == page;
+                let color = if active {
+                    cx.theme().primary
+                } else {
+                    cx.theme().foreground
+                };
+                list = list.child(
+                    h_flex()
+                        .id(page.title())
+                        .w_full()
+                        .gap_3()
+                        .px_4()
+                        .py_2p5()
+                        .items_center()
+                        .when(active, |this| this.bg(cx.theme().accent))
+                        .hover(|this| this.bg(cx.theme().secondary_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_settings_page(page, window, cx)
+                        }))
+                        .child(page.icon().size_5().text_color(if active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(color)
+                                .child(page.title()),
+                        )
+                        .child(
+                            Icon::new(Lucide::ChevronRight)
+                                .size_4()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                );
+            }
+        }
+        list.child(div().h(px(8.)))
     }
 
     /// Chat rows built only for what is on screen. A pin line and an unread

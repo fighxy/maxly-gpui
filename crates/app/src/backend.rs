@@ -28,6 +28,34 @@ static VIDEO_REQUEST: AtomicU64 = AtomicU64::new(0);
 /// A two-second clip with a tone: the demo opens it in the video player without a network.
 const DEMO_VIDEO: &[u8] = include_bytes!("../assets/demo-video.mp4");
 
+/// The account's own profile, as shown and edited in settings.
+#[derive(Debug, Clone, Default)]
+pub struct OwnProfile {
+    /// Account id.
+    pub id: i64,
+    /// First name.
+    pub first_name: String,
+    /// Last name.
+    pub last_name: String,
+    /// Phone number as typed for display (with `+7`).
+    pub phone: String,
+    /// Profile photo address, if any.
+    pub avatar: Option<String>,
+    /// About-me text.
+    pub description: String,
+}
+
+impl OwnProfile {
+    /// First and last name joined; empty when both are blank.
+    pub fn full_name(&self) -> String {
+        [self.first_name.trim(), self.last_name.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 /// What the UI shows next.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -51,6 +79,12 @@ pub enum UiEvent {
     },
     /// Logged in: who we are and the chat list.
     LoggedIn { me: String, chats: Vec<ChatRow> },
+    /// The account's own profile, after login or after a change on another device.
+    OwnProfile(OwnProfile),
+    /// The profile was saved on the server.
+    ProfileSaved(OwnProfile),
+    /// Saving the profile failed.
+    ProfileSaveFailed(String),
     /// The history of a chat, oldest first; `has_more` when older messages exist.
     History {
         chat_id: i64,
@@ -236,6 +270,9 @@ impl UiEvent {
             UiEvent::AskCode { .. } => "ask_code",
             UiEvent::NeedPassword { .. } => "need_password",
             UiEvent::LoggedIn { .. } => "logged_in",
+            UiEvent::OwnProfile(_) => "own_profile",
+            UiEvent::ProfileSaved(_) => "profile_saved",
+            UiEvent::ProfileSaveFailed(_) => "profile_save_failed",
             UiEvent::History { .. } => "history",
             UiEvent::Older { .. } => "older",
             UiEvent::HistoryFailed { .. } => "history_failed",
@@ -429,6 +466,12 @@ pub enum UiCommand {
     CloseOtherSessions,
     /// End this session and forget the token.
     Logout,
+    /// Save the account's own first/last name and about-me text.
+    SaveProfile {
+        first_name: String,
+        last_name: String,
+        description: String,
+    },
     /// We are typing in a chat.
     Typing { chat_id: i64 },
     /// Ask what a `max.ru` link points at.
@@ -523,6 +566,7 @@ impl UiCommand {
             UiCommand::DeleteInviteLink { .. } => "delete_invite_link",
             UiCommand::CloseOtherSessions => "close_other_sessions",
             UiCommand::Logout => "logout",
+            UiCommand::SaveProfile { .. } => "save_profile",
             UiCommand::Typing { .. } => "typing",
             UiCommand::LinkInfo(_) => "link_info",
             UiCommand::React { .. } => "react",
@@ -1026,6 +1070,14 @@ async fn demo_flow(
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
     let mut phone = String::new();
+    let mut demo_profile = OwnProfile {
+        id: 1,
+        first_name: "Демо".into(),
+        last_name: "режим".into(),
+        phone: "+7 900 000-00-00".into(),
+        avatar: Some("demo://avatar/0".into()),
+        description: "Демо-профиль maxly-gpui".into(),
+    };
     while !walk && let Some(cmd) = commands.recv().await {
         match cmd {
             UiCommand::UsePhone => {
@@ -1085,6 +1137,16 @@ async fn demo_flow(
             UiCommand::DeleteInviteLink { .. } => {}
             UiCommand::LoadOlder { .. } | UiCommand::MarkRead { .. } => {}
             UiCommand::LoadSessions | UiCommand::CloseOtherSessions | UiCommand::Logout => {}
+            UiCommand::SaveProfile {
+                first_name,
+                last_name,
+                description,
+            } => {
+                demo_profile.first_name = first_name;
+                demo_profile.last_name = last_name;
+                demo_profile.description = description;
+                let _ = ui.send(UiEvent::ProfileSaved(demo_profile.clone()));
+            }
             UiCommand::Typing { .. } => {}
             UiCommand::LoadVideo { message_id, .. } => {
                 let path = std::env::temp_dir().join(format!(
@@ -1175,6 +1237,7 @@ async fn demo_flow(
         })
         .collect();
     order_chats(&mut chats);
+    let _ = ui.send(UiEvent::OwnProfile(demo_profile.clone()));
     let _ = ui.send(UiEvent::LoggedIn {
         me: "Демо-режим".into(),
         chats,
@@ -1831,6 +1894,9 @@ async fn run_logged_in(
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = login.config.hash.clone();
                         *names.write().unwrap_or_else(PoisonError::into_inner) = Names::from_login(&login);
+                        let _ = ui.send(UiEvent::OwnProfile(own_profile_from_contact(
+                            &login.profile.contact,
+                        )));
                         let (me, chats) = rows_from_login(&login);
                         let peers = dialog_peers(&login);
                         let (folders_handle, folders_ui) = (handle.clone(), ui.clone());
@@ -3143,6 +3209,31 @@ async fn run_logged_in(
                             });
                         });
                     }
+                    UiCommand::SaveProfile {
+                        first_name,
+                        last_name,
+                        description,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::account::update_profile(
+                                    &t,
+                                    Some(first_name),
+                                    Some(last_name),
+                                    Some(description),
+                                )
+                                .await
+                            }
+                            .await;
+                            let _ = ui.send(match result {
+                                Ok(profile) => UiEvent::ProfileSaved(own_profile_from_contact(
+                                    &profile.contact,
+                                )),
+                                Err(e) => UiEvent::ProfileSaveFailed(message(&e)),
+                            });
+                        });
+                    }
                     UiCommand::LoadSessions => {
                         tokio::spawn(async move {
                             let result = match handle.transport() {
@@ -4017,6 +4108,36 @@ fn contact_name(c: &Contact) -> String {
         })
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("id {}", c.id))
+}
+
+/// Own profile fields for the settings editor.
+fn own_profile_from_contact(c: &Contact) -> OwnProfile {
+    let name = c.names.as_ref().and_then(|names| names.first());
+    OwnProfile {
+        id: c.id,
+        first_name: name.and_then(|n| n.first_name.clone()).unwrap_or_default(),
+        last_name: name.and_then(|n| n.last_name.clone()).unwrap_or_default(),
+        phone: c.phone.map(formatted_phone).unwrap_or_default(),
+        avatar: contact_avatar(c),
+        description: c.description.clone().unwrap_or_default(),
+    }
+}
+
+/// `+7 900 123-45-67` from the server's phone number; the raw digits when it is not Russian.
+fn formatted_phone(phone: i64) -> String {
+    let digits = phone.to_string();
+    let ten = match digits.len() {
+        11 if digits.starts_with('7') || digits.starts_with('8') => &digits[1..],
+        10 => &digits[..],
+        _ => return format!("+{digits}"),
+    };
+    format!(
+        "+7 {} {}-{}-{}",
+        &ten[0..3],
+        &ten[3..6],
+        &ten[6..8],
+        &ten[8..10]
+    )
 }
 
 /// Fetch names for ids we do not know yet; a failure leaves them as ids.

@@ -7,7 +7,7 @@ pkgrel=1
 pkgdesc='Telemetry-free desktop client for the MAX messenger'
 arch=('x86_64' 'aarch64')
 url='https://github.com/fighxy/maxly-gpui'
-license=('LicenseRef-AllRightsReserved')
+license=('LicenseRef-AllRightsReserved' 'OFL-1.1')
 depends=(
   'dbus'
   'fontconfig'
@@ -59,4 +59,10 @@ package() {
     "$pkgdir/usr/share/applications/maxly-gpui.desktop"
   install -Dm644 packaging/arch/maxly-gpui.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/maxly-gpui.svg"
+  install -Dm644 crates/app/assets/fonts/OFL-GolosText.txt \
+    "$pkgdir/usr/share/licenses/$pkgname/OFL-GolosText.txt"
+  install -Dm644 crates/app/assets/fonts/OFL-PTSans.txt \
+    "$pkgdir/usr/share/licenses/$pkgname/OFL-PTSans.txt"
+  install -Dm644 crates/app/assets/fonts/OFL-PTSerif.txt \
+    "$pkgdir/usr/share/licenses/$pkgname/OFL-PTSerif.txt"
 }

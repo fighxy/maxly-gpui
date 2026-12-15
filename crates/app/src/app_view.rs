@@ -12,6 +12,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, *};
@@ -30,7 +31,7 @@ use crate::backend::{
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
 use crate::read_marks::{self, ReadPoint};
-use crate::settings::{FONT_SIZES, ThemeChoice, UiSettings};
+use crate::settings::{FONT_SIZE_MAX, FONT_SIZE_MIN, FontChoice, ThemeChoice, UiSettings};
 use crate::video;
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
 use crate::{motion, palette, qr, rich};
@@ -286,15 +287,30 @@ fn notification_text(chat: &ChatRow, m: &MessageRow, preview: bool) -> (String, 
     (title, body)
 }
 
-/// Apply the theme and font size to the app.
+/// Apply the theme, font family and font size to the app.
 fn apply_ui(ui: &UiSettings, window: &mut Window, cx: &mut App) {
     match ui.theme {
         ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
         ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
         ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
-    Theme::global_mut(cx).font_size = px(f32::from(ui.font_size));
+    let family = crate::fonts::family(ui.font);
+    let size = px(f32::from(ui.font_size));
+    // Theme::update keeps the tokens and the Base layer in step with font_family and
+    // font_size and refreshes every window; editing fields through global_mut would skip that.
+    Theme::update(cx, |theme| {
+        theme.font_family = family;
+        theme.font_size = size;
+    });
     window.refresh();
+}
+
+/// Whole pixels a slider value stands for, inside the allowed font size range.
+fn slider_font_size(value: SliderValue) -> u8 {
+    value
+        .end()
+        .round()
+        .clamp(f32::from(FONT_SIZE_MIN), f32::from(FONT_SIZE_MAX)) as u8
 }
 
 /// What the composer does besides writing a new message.
@@ -852,6 +868,8 @@ pub struct AppView {
     profile_first: Entity<InputState>,
     profile_last: Entity<InputState>,
     profile_bio: Entity<TextareaState>,
+    /// Slider of the base font size on the appearance page.
+    font_slider: Entity<SliderState>,
     /// A profile save is on its way.
     profile_saving: bool,
     /// Notice under the profile editor: saved, error or avatar hint.
@@ -917,6 +935,14 @@ impl AppView {
         let profile_last = cx.new(|cx| InputState::new(window, cx).placeholder("Фамилия"));
         let profile_bio = cx.new(|cx| TextareaState::new(window, cx).placeholder("О себе"));
         let video_progress = cx.new(|_| VideoProgressView { progress: None });
+        let ui = UiSettings::load();
+        let font_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(FONT_SIZE_MIN))
+                .max(f32::from(FONT_SIZE_MAX))
+                .step(1.)
+                .default_value(f32::from(ui.font_size))
+        });
         let history_list = ListState::new(0, ListAlignment::Top, px(HISTORY_OVERDRAW));
         history_list.set_follow_mode(FollowMode::Tail);
         // Loading the previous page has to wait until this scroll borrow ends.
@@ -982,6 +1008,18 @@ impl AppView {
                     cx.notify();
                 }
             }),
+            // The font size slider previews while dragging and saves when the drag ends.
+            cx.subscribe_in(
+                &font_slider,
+                window,
+                |this, _, event: &SliderEvent, window, cx| {
+                    let (size, save) = match event {
+                        SliderEvent::Change(value) => (slider_font_size(*value), false),
+                        SliderEvent::Release(value) => (slider_font_size(*value), true),
+                    };
+                    this.change_font_size(size, save, window, cx);
+                },
+            ),
             // "Как в системе" follows the system switching between light and dark.
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.ui.theme == ThemeChoice::System {
@@ -1003,7 +1041,6 @@ impl AppView {
                 }
             }),
         ];
-        let ui = UiSettings::load();
         apply_ui(&ui, window, cx);
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
@@ -1153,6 +1190,7 @@ impl AppView {
             profile_first,
             profile_last,
             profile_bio,
+            font_slider,
             profile_saving: false,
             profile_note: None,
             profile_note_error: false,
@@ -3918,24 +3956,61 @@ impl AppView {
 
     /// Change and save the interface settings.
     fn set_ui(&mut self, ui: UiSettings, window: &mut Window, cx: &mut Context<Self>) {
-        tracing::info!(
-            target: "ui",
-            theme = ?ui.theme,
-            font_size = ui.font_size,
-            "settings changed"
-        );
-        self.ui = ui;
-        apply_ui(&self.ui, window, cx);
-        self.history_list.remeasure();
-        self.chats_list.remeasure();
-        self.invalidate_read_check();
-        if let Err(e) = self.ui.save()
+        self.apply_ui_settings(ui, true, window, cx);
+    }
+
+    /// Take a new base font size from the appearance slider. While dragging only the live
+    /// preview changes; `save` is set when the drag or key step finishes.
+    fn change_font_size(
+        &mut self,
+        size: u8,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ui = UiSettings {
+            font_size: size,
+            ..self.ui
+        };
+        self.apply_ui_settings(ui, save, window, cx);
+    }
+
+    /// Apply interface settings to the running window and, when asked, write them to disk.
+    fn apply_ui_settings(
+        &mut self,
+        ui: UiSettings,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = ui != self.ui;
+        if !changed && !save {
+            return;
+        }
+        if changed {
+            tracing::info!(
+                target: "ui",
+                theme = ?ui.theme,
+                font = ?ui.font,
+                font_size = ui.font_size,
+                "settings changed"
+            );
+            self.ui = ui;
+            apply_ui(&self.ui, window, cx);
+            self.history_list.remeasure();
+            self.chats_list.remeasure();
+            self.invalidate_read_check();
+        }
+        if save
+            && let Err(e) = self.ui.save()
             && let Screen::Main { status, .. } = &mut self.screen
         {
             tracing::warn!(target: "ui", error = %e, "cannot save ui settings");
             *status = Some(format!("Настройки не сохранились: {e}"));
         }
-        cx.notify();
+        if changed || save {
+            cx.notify();
+        }
     }
 
     /// First click asks for confirmation, the second one acts.
@@ -11694,48 +11769,134 @@ impl AppView {
                     b.outline()
                 }
             }));
-        let size_buttons = h_flex().gap_2().children(FONT_SIZES.into_iter().map(|n| {
-            let b = Button::new(("font", u64::from(n)))
-                .label(format!("{n}"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let ui = UiSettings {
-                        font_size: n,
-                        ..this.ui
-                    };
-                    this.set_ui(ui, window, cx)
-                }));
-            if ui.font_size == n {
-                b.primary()
-            } else {
-                b.outline()
-            }
-        }));
-        let sample = h_flex().child(
-            v_flex()
-                .px_3()
-                .py_2()
-                .gap_1()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary)
-                .text_color(cx.theme().secondary_foreground)
-                .child(div().child("Так выглядит текст сообщений"))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("12:00"),
-                ),
-        );
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let primary = cx.theme().primary;
+        let card_bg = cx.theme().secondary;
+        let font_cards = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .children(FontChoice::ALL.into_iter().map(|choice| {
+                let active = ui.font == choice;
+                let family = crate::fonts::family(choice);
+                let card_border = if active { primary } else { border };
+                let card_bg = if active {
+                    primary.opacity(0.10)
+                } else {
+                    card_bg
+                };
+                div()
+                    .id(("font-choice", choice.index()))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w(px(136.))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(card_bg)
+                    .cursor_pointer()
+                    .hover(move |this| this.border_color(primary.opacity(0.55)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let ui = UiSettings {
+                            font: choice,
+                            ..this.ui
+                        };
+                        this.set_ui(ui, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .font_family(family.clone())
+                            .child(choice.title()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .font_family(family)
+                            .child("Аа Бб Вв · 123"),
+                    )
+            }));
+        let size_row = v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .text_sm()
+                            .font_semibold()
+                            .child(format!("{} px", ui.font_size)),
+                    )
+                    .child(
+                        Slider::new(&self.font_slider)
+                            .flex_1()
+                            .accessibility_label("Размер шрифта"),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(64.))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!(
+                        "От {FONT_SIZE_MIN} до {FONT_SIZE_MAX} px. Перетаскивайте ползунок — размер применяется сразу."
+                    )),
+            );
+        let sample = v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .max_w(px(420.))
+                            .px_3()
+                            .py_2()
+                            .rounded(px(14.))
+                            .bg(cx.theme().secondary)
+                            .text_color(cx.theme().secondary_foreground)
+                            .child("Привет! Так выглядит текст сообщений."),
+                    )
+                    .child(div().text_xs().text_color(muted).child("12:00")),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_end()
+                    .justify_end()
+                    .gap_2()
+                    .child(div().text_xs().text_color(muted).child("12:01"))
+                    .child(
+                        div()
+                            .max_w(px(460.))
+                            .px_3()
+                            .py_2()
+                            .rounded(px(14.))
+                            .bg(primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .child("Проверка шрифта: Аа Бб Вв Гг Дд Её Жж 1234567890"),
+                    ),
+            );
         Self::page(
             "appearance",
             SettingsPage::Appearance.title(),
             vec![
                 Self::group("Тема", vec![theme_buttons.into_any_element()], cx),
                 Self::group(
-                    "Размер шрифта",
-                    vec![size_buttons.into_any_element(), sample.into_any_element()],
+                    "Шрифт",
+                    vec![font_cards.into_any_element(), size_row.into_any_element()],
                     cx,
                 ),
+                Self::group("Предпросмотр", vec![sample.into_any_element()], cx),
             ],
             cx,
         )

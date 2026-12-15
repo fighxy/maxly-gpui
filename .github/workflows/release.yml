@@ -61,6 +61,9 @@ jobs:
           Copy-Item packaging\ffmpeg\NOTICE.md dist\FFMPEG-NOTICE.md
           Copy-Item packaging\ffmpeg\COPYING.LGPLv3.txt dist\COPYING.LGPLv3.txt
           Copy-Item packaging\ffmpeg\COPYING.GPLv3.txt dist\COPYING.GPLv3.txt
+          Copy-Item crates\app\assets\fonts\OFL-GolosText.txt dist\OFL-GolosText.txt
+          Copy-Item crates\app\assets\fonts\OFL-PTSans.txt dist\OFL-PTSans.txt
+          Copy-Item crates\app\assets\fonts\OFL-PTSerif.txt dist\OFL-PTSerif.txt
 
       - name: Package
         shell: pwsh
@@ -143,6 +146,9 @@ jobs:
           cp packaging/ffmpeg/NOTICE.md dist/FFMPEG-NOTICE.md
           cp packaging/ffmpeg/COPYING.LGPLv3.txt dist/COPYING.LGPLv3.txt
           cp packaging/ffmpeg/COPYING.GPLv3.txt dist/COPYING.GPLv3.txt
+          cp crates/app/assets/fonts/OFL-GolosText.txt dist/OFL-GolosText.txt
+          cp crates/app/assets/fonts/OFL-PTSans.txt dist/OFL-PTSans.txt
+          cp crates/app/assets/fonts/OFL-PTSerif.txt dist/OFL-PTSerif.txt
 
       - name: Package
         run: |

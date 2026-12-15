@@ -12,6 +12,7 @@ mod audio;
 mod backend;
 mod cache;
 mod desktop;
+mod fonts;
 mod instance;
 mod logging;
 mod motion;
@@ -107,6 +108,9 @@ fn main() {
         .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Golos Text, PT Sans and PT Serif travel inside the binary; register them
+            // before the first window so a saved font choice is available from the start.
+            fonts::install(cx);
             // Windows shows toasts under this AppUserModelID (GPUI registers it on the first
             // toast). Linux uses the name as the notification app name, and `app_id` below as
             // the Wayland app id and the X11 window class.

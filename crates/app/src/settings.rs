@@ -35,15 +35,86 @@ impl ThemeChoice {
     }
 }
 
-/// Font sizes the appearance page offers, in px.
-pub const FONT_SIZES: [u8; 4] = [14, 15, 16, 18];
+/// Smallest base font size the appearance page offers, in px.
+pub const FONT_SIZE_MIN: u8 = 12;
+/// Largest base font size the appearance page offers, in px.
+pub const FONT_SIZE_MAX: u8 = 24;
+/// Default base font size, in px.
+pub const FONT_SIZE_DEFAULT: u8 = 16;
+
+/// Font families the appearance page offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontChoice {
+    /// The system UI font (`.SystemUIFont`).
+    #[default]
+    System,
+    /// Golos Text, bundled with the app.
+    Golos,
+    /// PT Sans, bundled with the app.
+    PtSans,
+    /// PT Serif, bundled with the app.
+    PtSerif,
+}
+
+impl FontChoice {
+    /// Every choice, in the order the appearance page shows them.
+    pub const ALL: [FontChoice; 4] = [
+        FontChoice::System,
+        FontChoice::Golos,
+        FontChoice::PtSans,
+        FontChoice::PtSerif,
+    ];
+
+    /// The value stored in `ui.txt`.
+    pub fn key(self) -> &'static str {
+        match self {
+            FontChoice::System => "system",
+            FontChoice::Golos => "golos",
+            FontChoice::PtSans => "pt_sans",
+            FontChoice::PtSerif => "pt_serif",
+        }
+    }
+
+    /// Parse the stored value; `None` for unknown names.
+    pub fn parse(s: &str) -> Option<FontChoice> {
+        match s {
+            "system" => Some(FontChoice::System),
+            "golos" => Some(FontChoice::Golos),
+            "pt_sans" => Some(FontChoice::PtSans),
+            "pt_serif" => Some(FontChoice::PtSerif),
+            _ => None,
+        }
+    }
+
+    /// A small stable number for element ids.
+    pub fn index(self) -> u64 {
+        match self {
+            FontChoice::System => 0,
+            FontChoice::Golos => 1,
+            FontChoice::PtSans => 2,
+            FontChoice::PtSerif => 3,
+        }
+    }
+
+    /// The name shown on its card.
+    pub fn title(self) -> &'static str {
+        match self {
+            FontChoice::System => "Системный",
+            FontChoice::Golos => "Golos Text",
+            FontChoice::PtSans => "PT Sans",
+            FontChoice::PtSerif => "PT Serif",
+        }
+    }
+}
 
 /// The interface settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiSettings {
     /// Colour scheme.
     pub theme: ThemeChoice,
-    /// Base font size in px, one of [`FONT_SIZES`].
+    /// Font family for the interface and messages.
+    pub font: FontChoice,
+    /// Base font size in px, [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`].
     pub font_size: u8,
     /// System notifications for new messages.
     pub notifications: bool,
@@ -57,7 +128,8 @@ impl Default for UiSettings {
     fn default() -> UiSettings {
         UiSettings {
             theme: ThemeChoice::System,
-            font_size: 16,
+            font: FontChoice::System,
+            font_size: FONT_SIZE_DEFAULT,
             notifications: true,
             preview: true,
             close_to_tray: true,
@@ -84,9 +156,14 @@ impl UiSettings {
                         s.theme = t;
                     }
                 }
+                "font" | "font_family" => {
+                    if let Some(font) = FontChoice::parse(value.trim()) {
+                        s.font = font;
+                    }
+                }
                 "font_size" => {
                     if let Ok(n) = value.trim().parse::<u8>()
-                        && FONT_SIZES.contains(&n)
+                        && (FONT_SIZE_MIN..=FONT_SIZE_MAX).contains(&n)
                     {
                         s.font_size = n;
                     }
@@ -112,8 +189,9 @@ impl UiSettings {
     /// The file text.
     pub fn render(&self) -> String {
         format!(
-            "theme={}\nfont_size={}\nnotifications={}\npreview={}\nclose_to_tray={}\n",
+            "theme={}\nfont={}\nfont_size={}\nnotifications={}\npreview={}\nclose_to_tray={}\n",
             self.theme.key(),
+            self.font.key(),
             self.font_size,
             flag(self.notifications),
             flag(self.preview),
@@ -146,27 +224,55 @@ impl UiSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThemeChoice, UiSettings};
+    use super::{
+        FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FontChoice, ThemeChoice, UiSettings,
+    };
 
     #[test]
     fn round_trip_and_bad_values_keep_defaults() {
         let s = UiSettings {
             theme: ThemeChoice::Dark,
+            font: FontChoice::PtSerif,
             font_size: 18,
             notifications: false,
             preview: false,
             close_to_tray: false,
         };
         assert_eq!(UiSettings::parse(&s.render()), s);
-        // Files from before the notification keys keep notifications on.
+        // Files from before the notification and font keys keep the old defaults.
         let old = UiSettings::parse("theme=dark\nfont_size=14\n");
         assert!(old.notifications && old.preview && old.close_to_tray);
+        assert_eq!(old.font, FontChoice::System);
+        assert_eq!(old.font_size, 14);
         assert!(
             UiSettings::parse("preview=maybe").preview,
             "bad values keep the default"
         );
-        let bad = UiSettings::parse("theme=purple\nfont_size=99\nother=1\nnoise");
+        let bad = UiSettings::parse("theme=purple\nfont=comic\nfont_size=99\nother=1\nnoise");
         assert_eq!(bad, UiSettings::default());
         assert_eq!(UiSettings::parse("").theme, ThemeChoice::System);
+    }
+
+    #[test]
+    fn every_font_and_boundary_size_survives_a_round_trip() {
+        for font in FontChoice::ALL {
+            for size in [FONT_SIZE_MIN, FONT_SIZE_DEFAULT, FONT_SIZE_MAX] {
+                let s = UiSettings {
+                    font,
+                    font_size: size,
+                    ..UiSettings::default()
+                };
+                assert_eq!(UiSettings::parse(&s.render()), s);
+            }
+        }
+        // The legacy key name is still read.
+        assert_eq!(
+            UiSettings::parse("font_family=golos").font,
+            FontChoice::Golos
+        );
+        // Sizes outside the range keep the default.
+        let low = UiSettings::parse("font_size=11").font_size;
+        let high = UiSettings::parse("font_size=25").font_size;
+        assert_eq!((low, high), (FONT_SIZE_DEFAULT, FONT_SIZE_DEFAULT));
     }
 }

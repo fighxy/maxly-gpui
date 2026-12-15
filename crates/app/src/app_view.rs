@@ -25,7 +25,7 @@ use crate::album;
 use crate::backend::{
     ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, OwnProfile,
     PublicHitRow, Quote, ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent,
-    element_marks, one_line, place_row, reaction_counts,
+    element_marks, one_line, order_chats, place_row, reaction_counts,
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::instance::Instance;
@@ -458,6 +458,21 @@ fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
     }
 }
 
+/// Put pinned chats on top in the order of the all-chats folder's `favorites`;
+/// every other chat keeps its place newest first.
+fn apply_pinned_order(chats: &mut [ChatRow], pinned: &[i64]) {
+    for row in chats.iter_mut() {
+        row.pin_index = 0;
+    }
+    let total = pinned.len() as i64;
+    for (ix, id) in pinned.iter().enumerate() {
+        if let Some(row) = chats.iter_mut().find(|c| c.id == *id) {
+            row.pin_index = total - ix as i64;
+        }
+    }
+    order_chats(chats);
+}
+
 /// A photo or sticker image for display.
 enum ImageState {
     Loading,
@@ -758,6 +773,8 @@ pub struct AppView {
     invite_links_loading: bool,
     /// Server chat folders.
     folders: Vec<Folder>,
+    /// Pinned chat ids from the all-chats folder's `favorites`, top first.
+    pinned_ids: Vec<i64>,
     /// The selected folder id; `None` is all chats.
     folder: Option<String>,
     /// Chats hidden into the local archive.
@@ -1011,6 +1028,7 @@ impl AppView {
             invite_links_chat: None,
             invite_links_loading: false,
             folders: Vec::new(),
+            pinned_ids: Vec::new(),
             folder: None,
             archived: Vec::new(),
             contact_selected: None,
@@ -1300,6 +1318,7 @@ impl AppView {
                 self.invite_links_chat = None;
                 self.invite_links_loading = false;
                 self.folders.clear();
+                self.pinned_ids.clear();
                 self.folder = None;
                 self.archived.clear();
                 self.contact_selected = None;
@@ -1388,7 +1407,11 @@ impl AppView {
                     row.peer_mark = row.peer_mark.max(mark);
                 }
             }
-            UiEvent::ChatChanged(new) => {
+            UiEvent::ChatChanged(mut new) => {
+                // A chat rejoining the list keeps its place in the all-chats pins.
+                if let Some(ix) = self.pinned_ids.iter().position(|id| *id == new.id) {
+                    new.pin_index = self.pinned_ids.len() as i64 - ix as i64;
+                }
                 if let Screen::Main { chats, .. } = &mut self.screen {
                     upsert_chat(chats, new);
                 }
@@ -1619,7 +1642,10 @@ impl AppView {
                     *status = Some(format!("Найден: {display}"));
                 }
             }
-            UiEvent::ChatCreated(row) => {
+            UiEvent::ChatCreated(mut row) => {
+                if let Some(ix) = self.pinned_ids.iter().position(|id| *id == row.id) {
+                    row.pin_index = self.pinned_ids.len() as i64 - ix as i64;
+                }
                 if let Screen::Main { chats, .. } = &mut self.screen {
                     upsert_chat(chats, row.clone());
                 }
@@ -1686,6 +1712,7 @@ impl AppView {
                 {
                     self.folder = None;
                 }
+                self.apply_pinned_from_folders();
             }
             UiEvent::ChatTitles(titles) => {
                 if let Screen::Main { chats, .. } = &mut self.screen {
@@ -1695,6 +1722,17 @@ impl AppView {
                             if t.avatar.is_some() {
                                 row.avatar = t.avatar;
                             }
+                        }
+                    }
+                }
+            }
+            UiEvent::ChatBots(flags) => {
+                if let Screen::Main { chats, .. } = &mut self.screen {
+                    for (chat_id, is_bot) in flags {
+                        if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
+                            && row.kind == ChatKind::Dialog
+                        {
+                            row.is_bot = is_bot;
                         }
                     }
                 }
@@ -1730,6 +1768,11 @@ impl AppView {
                         self.invalidate_read_check();
                     }
                 }
+            }
+            UiEvent::LoggedIn { me, chats } => {
+                self.apply_screen(UiEvent::LoggedIn { me, chats });
+                // Folders may have arrived before LOGIN finished; put their pins on top.
+                self.apply_pinned_from_folders();
             }
             other => self.apply_screen(other),
         }
@@ -2785,18 +2828,32 @@ impl AppView {
         cx.notify();
     }
 
+    /// Put the chat list in the order the all-chats folder's `favorites` gives: first pinned
+    /// chat at the top, the rest newest first. The folder list is authoritative over the
+    /// older per-chat `favIndex`; when favorites are unknown the existing pins stay.
+    fn apply_pinned_from_folders(&mut self) {
+        let Some(pinned) = max_core::folders::pinned_ids(&self.folders) else {
+            return;
+        };
+        self.pinned_ids = pinned.clone();
+        let Screen::Main { chats, .. } = &mut self.screen else {
+            return;
+        };
+        apply_pinned_order(chats, &pinned);
+    }
+
     /// Chat indices shown for the selected folder. Explicit `include`/`favorites` ids are always
     /// kept; the folder's `filters` bit codes narrow the result further.
     fn visible_chat_indices(&self, chats: &[ChatRow]) -> Vec<usize> {
         let Some(id) = self.folder.as_deref() else {
             return (0..chats.len()).collect();
         };
-        if id == "all.chat.folder" {
-            return (0..chats.len()).collect();
-        }
         let Some(folder) = self.folders.iter().find(|f| f.id == id) else {
             return (0..chats.len()).collect();
         };
+        if max_core::folders::is_all_chats(folder) {
+            return (0..chats.len()).collect();
+        }
         let include = folder.include.as_deref().unwrap_or(&[]);
         let favorites = folder.favorites.as_deref().unwrap_or(&[]);
         let filters = folder.filters.as_deref().unwrap_or(&[]);
@@ -2816,16 +2873,16 @@ impl AppView {
     }
 
     /// Folder filter codes from MAX: 0 unread, 1 read, 2 channel, 3 group, 4 dialog,
-    /// 7 muted, 8/9 contact/not contact (both dialogs), 10 bot (treated as a dialog here),
-    /// 11 not muted, 12 marked unread. Owner/admin/organization codes carry no data here
-    /// and are ignored.
+    /// 7 muted, 8/9 contact/not contact (both dialogs, not bots), 10 bot, 11 not muted,
+    /// 12 marked unread. Owner/admin/organization codes carry no data here and are ignored.
     fn chat_matches_filters(chat: &ChatRow, filters: &[i8]) -> bool {
         let has_type = filters.iter().any(|f| matches!(f, 2 | 3 | 4 | 8 | 9 | 10));
         if has_type {
             let type_ok = filters.iter().any(|f| match f {
                 2 => chat.kind == ChatKind::Channel,
                 3 => chat.kind == ChatKind::Group,
-                4 | 8 | 9 | 10 => chat.kind == ChatKind::Dialog,
+                4 | 8 | 9 => chat.kind == ChatKind::Dialog && !chat.is_bot,
+                10 => chat.is_bot,
                 _ => false,
             });
             if !type_ok {
@@ -2862,7 +2919,7 @@ impl AppView {
                     .on_click(cx.listener(|this, _, _, cx| this.set_folder(None, cx))),
             );
         for folder in &self.folders {
-            if folder.id == "all.chat.folder" {
+            if max_core::folders::is_all_chats(folder) {
                 continue;
             }
             let active = self.folder.as_deref() == Some(folder.id.as_str());
@@ -4429,12 +4486,23 @@ impl AppView {
                                     .child(row.title.clone()),
                             )
                             .when(row.pin_index > 0 || row.muted, |this| {
-                                let mark = match (row.pin_index > 0, row.muted) {
-                                    (true, true) => "закреп · тихо",
-                                    (true, false) => "закреп",
-                                    _ => "тихо",
-                                };
-                                this.child(div().text_xs().text_color(muted).child(mark))
+                                this.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(row.pin_index > 0, |this| {
+                                            this.child(
+                                                Icon::new(Lucide::Pin).size_4().text_color(muted),
+                                            )
+                                        })
+                                        .when(row.muted, |this| {
+                                            this.child(
+                                                Icon::new(Lucide::BellOff)
+                                                    .size_4()
+                                                    .text_color(muted),
+                                            )
+                                        }),
+                                )
                             })
                             .child(
                                 div()
@@ -5024,6 +5092,9 @@ impl AppView {
     ) -> AnyElement {
         let open = self.reaction_picker == Some((chat_id, m.id));
         let message_id = m.id;
+        let (_, fg, _) = Self::bubble_colors(m.out, cx);
+        let accent = cx.theme().primary;
+        let accent_fg = cx.theme().primary_foreground;
         // The plate belongs to this message and its palette never leaves the
         // view, so the reveal plays in both directions.
         let plate = motion::presence((key, "reaction-plate"), open, window, cx);
@@ -5042,9 +5113,14 @@ impl AppView {
                         .children(palette.into_iter().enumerate().map(|(i, emoji)| {
                             let chosen = emoji.clone();
                             Button::new(("plate", key.wrapping_add(i as u64)))
-                                .xsmall()
+                                .small()
                                 .ghost()
-                                .label(emoji)
+                                .h(px(34.))
+                                .min_w(px(38.))
+                                .px_2()
+                                .rounded(px(10.))
+                                .hover(|this| this.bg(cx.theme().secondary_hover))
+                                .child(div().text_size(px(19.)).child(emoji))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_reaction(chat_id, message_id, &chosen);
                                     cx.notify();
@@ -5062,13 +5138,19 @@ impl AppView {
                         .items_center()
                         .children(m.reactions.iter().enumerate().map(|(i, chip)| {
                             let emoji = chip.emoji.clone();
-                            let label = format!("{} {}", chip.emoji, chip.count);
                             let mine = chip.mine;
                             Button::new(("chip", key.wrapping_add(20 + i as u64)))
-                                .xsmall()
-                                .when(mine, |this| this.selected(true))
+                                .small()
                                 .ghost()
-                                .label(label)
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded_full()
+                                .when(mine, |this| {
+                                    this.selected(true).bg(accent).text_color(accent_fg)
+                                })
+                                .when(!mine, |this| this.bg(fg.opacity(0.10)).text_color(fg))
+                                .child(div().text_size(px(16.)).child(chip.emoji.clone()))
+                                .child(div().text_sm().font_medium().child(chip.count.to_string()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_reaction(chat_id, message_id, &emoji);
                                     cx.notify();
@@ -10407,6 +10489,7 @@ fn chat_rows_stamp(chats: &[ChatRow]) -> u64 {
         stamp = stamp
             .wrapping_mul(67)
             .wrapping_add(u64::from(chat.unread > 0));
+        stamp = stamp.wrapping_mul(67).wrapping_add(u64::from(chat.is_bot));
     }
     stamp
 }
@@ -10879,7 +10962,7 @@ mod duration_tests {
 
 #[cfg(test)]
 mod folder_filter_tests {
-    use super::{AppView, ChatKind, ChatRow};
+    use super::{AppView, ChatKind, ChatRow, apply_pinned_order};
 
     fn chat(kind: ChatKind, unread: i32, muted: bool) -> ChatRow {
         ChatRow {
@@ -10926,6 +11009,50 @@ mod folder_filter_tests {
             &chat(ChatKind::Group, 0, false),
             &[5, 6]
         ));
+    }
+
+    #[test]
+    fn bot_folder_shows_only_bots_and_dialog_folder_skips_them() {
+        let mut bot = chat(ChatKind::Dialog, 0, false);
+        bot.is_bot = true;
+        let person = chat(ChatKind::Dialog, 0, false);
+        assert!(AppView::chat_matches_filters(&bot, &[10]));
+        assert!(!AppView::chat_matches_filters(&person, &[10]));
+        assert!(AppView::chat_matches_filters(&person, &[4]));
+        assert!(!AppView::chat_matches_filters(&bot, &[4]));
+        assert!(!AppView::chat_matches_filters(&bot, &[8]));
+        assert!(!AppView::chat_matches_filters(&bot, &[9]));
+        assert!(!AppView::chat_matches_filters(
+            &chat(ChatKind::Group, 0, false),
+            &[10]
+        ));
+    }
+
+    #[test]
+    fn pinned_order_follows_the_server_favorites() {
+        let row = |id: i64, time: i64, pin_index: i64| ChatRow {
+            id,
+            title: format!("Чат {id}"),
+            time,
+            pin_index,
+            ..ChatRow::default()
+        };
+        // 10 was pinned by the older favIndex; the folder favorites say 3 then 1.
+        let mut chats = vec![
+            row(10, 500, 99),
+            row(1, 100, 0),
+            row(2, 400, 0),
+            row(3, 50, 0),
+        ];
+        apply_pinned_order(&mut chats, &[3, 1]);
+        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [3, 1, 10, 2]);
+        assert_eq!((chats[0].pin_index, chats[1].pin_index), (2, 1));
+        assert_eq!((chats[2].pin_index, chats[3].pin_index), (0, 0));
+        // An empty favorites list unpins everything.
+        apply_pinned_order(&mut chats, &[]);
+        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [10, 2, 1, 3]);
     }
 }
 

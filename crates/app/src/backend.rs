@@ -2,7 +2,7 @@
 //! supervisor, and reports [`UiEvent`]s; the UI sends [`UiCommand`]s back. `--demo` runs the
 //! same screens on made-up data without any network access.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -130,6 +130,8 @@ pub enum UiEvent {
     Notice(String),
     /// Dialog titles learned after the chat list was shown: (chat id, title).
     ChatTitles(Vec<ChatTitle>),
+    /// Bot flags learned for dialog chats: `(chat id, is bot)`.
+    ChatBots(Vec<(i64, bool)>),
     /// The account's active sessions.
     Sessions(Vec<SessionRow>),
     /// The sessions could not be loaded or closed.
@@ -288,6 +290,7 @@ impl UiEvent {
             UiEvent::VideoFailed { .. } => "video_failed",
             UiEvent::Notice(_) => "notice",
             UiEvent::ChatTitles(_) => "chat_titles",
+            UiEvent::ChatBots(_) => "chat_bots",
             UiEvent::Sessions(_) => "sessions",
             UiEvent::SessionsFailed(_) => "sessions_failed",
             UiEvent::LoggedOut => "logged_out",
@@ -924,6 +927,8 @@ pub struct ChatRow {
     pub kind: ChatKind,
     /// Members of a group, subscribers of a channel (`participantsCount`), when known.
     pub members: Option<i64>,
+    /// A dialog with a bot account (the peer's user options carry `BOT`).
+    pub is_bot: bool,
     /// The chat's description (empty if none).
     pub description: String,
     /// The chat's public link (empty if none).
@@ -1226,6 +1231,7 @@ async fn demo_flow(
                 3 => Some(12_345),
                 _ => None,
             },
+            is_bot: false,
             description: match i {
                 1 => "Сборки, задачи и созвоны по проекту".into(),
                 3 => "Новости, объявления и отключения в нашем районе".into(),
@@ -1906,18 +1912,26 @@ async fn run_logged_in(
                         )));
                         let (me, chats) = rows_from_login(&login);
                         let peers = dialog_peers(&login);
+                        let all_peers = all_dialog_peers(&login);
                         let (folders_handle, folders_ui) = (handle.clone(), ui.clone());
                         let (blocked_handle, blocked_ui) = (handle.clone(), ui.clone());
                         let (handle, names, ui) = (handle.clone(), names.clone(), ui.clone());
                         tokio::spawn(async move {
                             if let Ok(t) = handle.transport() {
-                                resolve_names(&t, &names, peers.iter().map(|p| p.1)).await;
-                                let (titles, contacts) = {
+                                resolve_names(&t, &names, all_peers.iter().map(|p| p.1)).await;
+                                let (titles, contacts, bots) = {
                                     let names = names.read().unwrap_or_else(PoisonError::into_inner);
-                                    (names.titles(&peers), names.contact_rows(&peers))
+                                    (
+                                        names.titles(&peers),
+                                        names.contact_rows(&peers),
+                                        names.bot_flags(&all_peers),
+                                    )
                                 };
                                 if !titles.is_empty() {
                                     let _ = ui.send(UiEvent::ChatTitles(titles));
+                                }
+                                if !bots.is_empty() {
+                                    let _ = ui.send(UiEvent::ChatBots(bots));
                                 }
                                 let _ = ui.send(UiEvent::Contacts(contacts));
                             }
@@ -2377,23 +2391,26 @@ async fn run_logged_in(
                         });
                     }
                     UiCommand::SetPinned { chat_id, pinned } => {
-                        let (handle, ui, slot) = (handle.clone(), ui.clone(), settings_hash.clone());
+                        let (handle, ui) = (handle.clone(), ui.clone());
                         tokio::spawn(async move {
-                            let hash = settings_hash_now(&slot);
+                            // Pins live in the `favorites` of the all-chats folder on the live
+                            // server; fetch the folder fresh so the echoed fields stay intact.
                             let sent = async {
                                 let t = handle.transport()?;
-                                max_core::chats::set_pinned(&t, &hash, chat_id, pinned).await
+                                let folders = max_core::folders::list(&t).await?;
+                                Ok::<_, max_core::CoreError>(
+                                    max_core::folders::set_pinned(&t, folders, chat_id, pinned)
+                                        .await?
+                                        .map(|(folders, _)| folders),
+                                )
                             }
                             .await;
                             let _ = ui.send(match sent {
-                                Ok((pin_index, next)) => {
-                                    remember_hash(&slot, next);
-                                    UiEvent::ChatPref {
-                                        chat_id,
-                                        pin_index: Some(pin_index),
-                                        muted: None,
-                                    }
-                                }
+                                Ok(Some(folders)) => UiEvent::Folders(folders),
+                                Ok(None) => UiEvent::Notice(
+                                    "Не удалось изменить закреп: папка всех чатов не найдена"
+                                        .into(),
+                                ),
                                 Err(e) => {
                                     crate::trace::note(&format!("pin failed: {e}"));
                                     UiEvent::Notice(format!(
@@ -3430,6 +3447,8 @@ pub struct Names {
     contacts: BTreeMap<i64, String>,
     /// Profile photo addresses (`baseUrl`) of the people above that have one.
     avatars: BTreeMap<i64, String>,
+    /// Users whose options carry `BOT`, so their dialogs count as bots.
+    bots: BTreeSet<i64>,
 }
 
 impl Names {
@@ -3450,10 +3469,18 @@ impl Names {
             .chain(std::iter::once(&login.profile.contact))
             .filter_map(|c| contact_avatar(c).map(|url| (c.id, url)))
             .collect();
+        let bots = login
+            .contacts
+            .iter()
+            .chain(std::iter::once(&login.profile.contact))
+            .filter(|c| contact_is_bot(c))
+            .map(|c| c.id)
+            .collect();
         Names {
             me: login.profile.contact.id,
             contacts,
             avatars,
+            bots,
         }
     }
 
@@ -3475,7 +3502,28 @@ impl Names {
             if let Some(url) = contact_avatar(c) {
                 self.avatars.insert(c.id, url);
             }
+            // A reply without `options` says nothing about the bot flag; keep what we knew.
+            if c.options.is_some() {
+                if contact_is_bot(c) {
+                    self.bots.insert(c.id);
+                } else {
+                    self.bots.remove(&c.id);
+                }
+            }
         }
+    }
+
+    /// Whether the user `id` is known to be a bot account.
+    pub fn is_bot(&self, id: i64) -> bool {
+        self.bots.contains(&id)
+    }
+
+    /// Bot flags for dialogs given as (chat id, peer id).
+    pub fn bot_flags(&self, peers: &[(i64, i64)]) -> Vec<(i64, bool)> {
+        peers
+            .iter()
+            .map(|(chat, peer)| (*chat, self.bots.contains(peer)))
+            .collect()
     }
 
     /// Replace the display name of a contact after a rename.
@@ -3588,6 +3636,7 @@ impl Names {
             (
                 self.contacts.get(&id).cloned(),
                 self.avatars.get(&id).cloned(),
+                self.bots.contains(&id),
             )
         };
         chat_row_with(chat, self.me, peer)
@@ -4188,6 +4237,39 @@ pub fn dialog_peers(login: &LoginResponse) -> Vec<(i64, i64)> {
         .collect()
 }
 
+/// Every dialog with another participant, titled or not, as (chat id, peer id).
+/// Their contacts also carry the `BOT` option, which decides the "Боты" folder.
+pub fn all_dialog_peers(login: &LoginResponse) -> Vec<(i64, i64)> {
+    let me = login.profile.contact.id;
+    login
+        .chats
+        .iter()
+        .filter(|c| {
+            c.type_ == "DIALOG"
+                || (!matches!(c.type_.as_str(), "CHAT" | "CHANNEL")
+                    && c.title.as_deref().is_none_or(str::is_empty))
+        })
+        .filter_map(|c| {
+            c.participants
+                .keys()
+                .find(|id| **id != me)
+                .map(|p| (c.id, *p))
+        })
+        .collect()
+}
+
+/// Whether the contact's raw server options contain `name` (e.g. `BOT`).
+fn contact_option(c: &Contact, name: &str) -> bool {
+    c.options
+        .as_ref()
+        .is_some_and(|options| options.iter().any(|v| v.as_str() == Some(name)))
+}
+
+/// Whether this user is a bot account.
+fn contact_is_bot(c: &Contact) -> bool {
+    contact_option(c, "BOT")
+}
+
 /// Text on one line, for chat list previews.
 pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -4206,6 +4288,7 @@ pub fn rows_from_login(login: &LoginResponse) -> (String, Vec<ChatRow>) {
                 (
                     contact.map(|c| contact_name(c)),
                     contact.and_then(|c| contact_avatar(c)),
+                    contact.is_some_and(|c| contact_is_bot(c)),
                 )
             })
         })
@@ -4223,11 +4306,11 @@ pub fn rows_from_login(login: &LoginResponse) -> (String, Vec<ChatRow>) {
     (contact_name(&login.profile.contact), rows)
 }
 
-/// A chat list row; `peer` gives the name and photo of a dialog's other participant.
+/// A chat list row; `peer` gives the name, photo and bot flag of a dialog's other participant.
 fn chat_row_with(
     chat: &Chat,
     me_id: i64,
-    peer: impl Fn(i64) -> (Option<String>, Option<String>),
+    peer: impl Fn(i64) -> (Option<String>, Option<String>, bool),
 ) -> ChatRow {
     let titled = chat.title.clone().filter(|t| !t.is_empty());
     let other = chat
@@ -4236,9 +4319,14 @@ fn chat_row_with(
         .find(|id| **id != me_id)
         .copied()
         .unwrap_or(me_id);
+    let (peer_name, peer_avatar, peer_is_bot) = if other != me_id {
+        peer(other)
+    } else {
+        (None, None, false)
+    };
     // Groups and channels have their own icon; a dialog shows the other person's photo.
     let (name, peer_avatar) = if titled.is_none() && other != me_id {
-        peer(other)
+        (peer_name, peer_avatar)
     } else {
         (None, None)
     };
@@ -4281,6 +4369,7 @@ fn chat_row_with(
         ChatKind::Channel => channel_can_write(chat, me_id),
         ChatKind::Dialog | ChatKind::Saved | ChatKind::Group => true,
     };
+    let is_bot = kind == ChatKind::Dialog && peer_is_bot;
     ChatRow {
         id: chat.id,
         title,
@@ -4291,6 +4380,7 @@ fn chat_row_with(
         avatar,
         kind,
         members,
+        is_bot,
         description: chat.description.clone().unwrap_or_default(),
         link: chat.link.clone().unwrap_or_default(),
         pin_index: 0,
@@ -4522,6 +4612,55 @@ mod tests {
             (ChatKind::Dialog, None)
         );
         assert_eq!(row("DIALOG", None, None, &[1]).kind, ChatKind::Saved);
+    }
+
+    #[test]
+    fn bot_dialogs_are_flagged_from_peer_options() {
+        let mut bot = contact(2, "Бот");
+        bot.options = Some(vec![
+            rmpv::Value::from("BOT"),
+            rmpv::Value::from("OFFICIAL"),
+        ]);
+        let mut human = contact(3, "Человек");
+        human.options = Some(vec![rmpv::Value::from("OFFICIAL")]);
+        let login = LoginResponse {
+            profile: ProfileT {
+                contact: contact(1, "Я"),
+                ..ProfileT::default()
+            },
+            chats: vec![
+                Chat {
+                    id: 11,
+                    type_: "DIALOG".into(),
+                    participants: [(1, 0), (2, 0)].into_iter().collect(),
+                    ..Chat::default()
+                },
+                Chat {
+                    id: 12,
+                    type_: "DIALOG".into(),
+                    participants: [(1, 0), (3, 0)].into_iter().collect(),
+                    ..Chat::default()
+                },
+                Chat {
+                    id: 13,
+                    type_: "CHAT".into(),
+                    title: Some("Группа с ботом".into()),
+                    participants: [(1, 0), (2, 0), (3, 0)].into_iter().collect(),
+                    ..Chat::default()
+                },
+            ],
+            contacts: vec![bot, human],
+            ..LoginResponse::default()
+        };
+        let (_, rows) = rows_from_login(&login);
+        let row = |id: i64| rows.iter().find(|r| r.id == id).unwrap();
+        assert!(row(11).is_bot);
+        assert_eq!(row(11).kind, ChatKind::Dialog);
+        assert!(!row(12).is_bot);
+        assert!(
+            !row(13).is_bot,
+            "a group with a bot member is not a bot dialog"
+        );
     }
 
     #[test]

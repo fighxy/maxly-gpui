@@ -8191,6 +8191,13 @@ pub mod types {
             skip_serializing_if = "::std::option::Option::is_none"
         )]
         pub phone: ::std::option::Option<i64>,
+        /// Live-server user flags (`BOT`, `OFFICIAL`, `HAS_WEBAPP`, ...), missing from the
+        /// extracted C++ layout. Kept as raw values so an unexpected element cannot break login.
+        #[serde(
+            rename = "options",
+            skip_serializing_if = "::std::option::Option::is_none"
+        )]
+        pub options: ::std::option::Option<::std::vec::Vec<::rmpv::Value>>,
         /// Key `gender`, member flag 1; C++ `std::optional<signed_char>`.
         #[serde(
             rename = "gender",

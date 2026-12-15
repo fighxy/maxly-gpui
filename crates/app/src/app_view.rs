@@ -797,6 +797,8 @@ pub struct AppView {
     page: ChatPage,
     /// The tab picked on the info page.
     info_tab: InfoTab,
+    /// The "Ещё" menu on the info page is open.
+    info_menu_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1046,6 +1048,7 @@ impl AppView {
             contact_selected: None,
             page: ChatPage::Chat,
             info_tab: InfoTab::Media,
+            info_menu_open: false,
             _subscriptions: subscriptions,
         }
     }
@@ -1322,6 +1325,7 @@ impl AppView {
                 self.profile_note = None;
                 self.profile_note_error = false;
                 self.profile_logout_confirm = false;
+                self.info_menu_open = false;
                 self.search_open = false;
                 self.contacts.clear();
                 self.members.clear();
@@ -2995,6 +2999,7 @@ impl AppView {
             self.compose = None;
             self.emoji_open = false;
             self.sticker_open = false;
+            self.info_menu_open = false;
         }
         if self.read_paused_for == Some(chat_id) {
             self.read_paused_for = None;
@@ -7990,6 +7995,7 @@ impl AppView {
                     .rounded(cx.theme().radius)
                     .hover(|this| this.bg(cx.theme().secondary_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.info_menu_open = false;
                         this.page = if this.page == ChatPage::Info {
                             ChatPage::Chat
                         } else {
@@ -8044,10 +8050,28 @@ impl AppView {
     /// The full-screen "Инфо" page of the open chat: a header, the profile card,
     /// and the tabs over the chat's shared media.
     fn render_info(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
+        let chat_id = chat.id;
+        let kind = chat.kind;
+        let title = chat.title.clone();
+        let peer = self
+            .contacts
+            .iter()
+            .find(|c| c.chat_id == Some(chat_id))
+            .map(|c| (c.id, c.name.clone()));
+        let can_rename = kind != ChatKind::Saved && (kind != ChatKind::Dialog || peer.is_some());
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.info_menu_open {
+                        this.info_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -8067,21 +8091,31 @@ impl AppView {
                             .tooltip("К чату")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.page = ChatPage::Chat;
+                                this.info_menu_open = false;
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .child(div().font_semibold().child("Инфо"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .child(chat.title.clone()),
-                            ),
-                    ),
+                    .child(div().flex_1().text_center().font_semibold().child("Инфо"))
+                    .when(can_rename, |this| {
+                        this.child(
+                            Button::new("info-rename")
+                                .ghost()
+                                .small()
+                                .icon(Lucide::Pencil)
+                                .tooltip("Переименовать")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.info_menu_open = false;
+                                    if kind == ChatKind::Dialog {
+                                        if let Some((contact_id, name)) = peer.clone() {
+                                            this.ask_rename_contact(contact_id, name, window, cx);
+                                        }
+                                    } else {
+                                        this.ask_rename_chat(chat_id, title.clone(), window, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(!can_rename, |this| this.child(div().w(px(28.)))),
             )
             .child(
                 div()
@@ -8199,20 +8233,44 @@ impl AppView {
             .rounded(px(14.))
             .bg(cx.theme().background)
             .overflow_hidden()
-            .child(h_flex().w_full().gap_1().px_3().pt_3().children(
-                tabs.into_iter().enumerate().map(|(i, (tab, label))| {
-                    let active = self.info_tab == tab;
-                    Button::new(("info-tab", i as u64))
-                        .small()
-                        .when(active, |this| this.primary())
-                        .when(!active, |this| this.ghost())
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.info_tab = tab;
-                            cx.notify();
-                        }))
-                }),
-            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .px_4()
+                    .pt_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .children(tabs.into_iter().enumerate().map(|(i, (tab, label))| {
+                        let active = self.info_tab == tab;
+                        v_flex()
+                            .id(("info-tab", i as u64))
+                            .pb_2()
+                            .cursor_pointer()
+                            .border_b_2()
+                            .border_color(if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().background
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.info_tab = tab;
+                                this.info_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .when(active, |this| this.font_semibold())
+                                    .text_color(if active {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(label),
+                            )
+                    })),
+            )
             .child(body)
     }
 
@@ -8334,118 +8392,180 @@ impl AppView {
         };
         let subtitle = chat.members_line().unwrap_or_else(|| kind.to_string());
         let link = chat.link.clone();
+        let primary = cx.theme().primary;
+        let card_bg = cx.theme().background;
+        let hover_bg = cx.theme().secondary_hover;
+        let tile = move |id: &'static str, icon: Lucide, label: &'static str| {
+            v_flex()
+                .id(id)
+                .flex_1()
+                .h(px(72.))
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .rounded(px(14.))
+                .bg(card_bg)
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover_bg))
+                .child(Icon::new(icon).size_5().text_color(primary))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(primary)
+                        .child(label),
+                )
+        };
+        let muted_chat = chat.muted;
         v_flex()
             .w_full()
-            .rounded(px(14.))
-            .bg(cx.theme().background)
-            .p_4()
-            .gap_4()
+            .gap_3()
             .child(
                 v_flex()
+                    .w_full()
                     .items_center()
-                    .gap_2()
-                    .child(self.avatar(&chat.title, chat.avatar.as_ref(), 90., cx))
+                    .gap_1()
+                    .pt_2()
+                    .child(self.avatar(&chat.title, chat.avatar.as_ref(), 92., cx))
                     .child(
                         div()
-                            .text_lg()
+                            .mt_2()
+                            .text_xl()
                             .font_semibold()
                             .text_center()
                             .child(chat.title.clone()),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .id("info-write")
-                                    .flex_1()
-                                    .items_center()
-                                    .gap_1()
-                                    .py_2()
-                                    .rounded(px(12.))
-                                    .bg(cx.theme().muted)
-                                    .hover(|this| this.bg(cx.theme().secondary_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = ChatPage::Chat;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        Icon::new(Lucide::MessageCircle)
-                                            .size_5()
-                                            .text_color(cx.theme().primary),
-                                    )
-                                    .child(div().text_xs().child("Написать")),
-                            )
-                            .when(
-                                matches!(chat.kind, ChatKind::Group | ChatKind::Channel),
-                                |this| {
-                                    let current = chat.title.clone();
-                                    this.child(
-                                        v_flex()
-                                            .id("info-rename")
-                                            .flex_1()
-                                            .items_center()
-                                            .gap_1()
-                                            .py_2()
-                                            .rounded(px(12.))
-                                            .bg(cx.theme().muted)
-                                            .hover(|this| this.bg(cx.theme().secondary_hover))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.ask_rename_chat(
-                                                    chat_id,
-                                                    current.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }))
-                                            .child(
-                                                Icon::new(Lucide::Pencil)
-                                                    .size_5()
-                                                    .text_color(cx.theme().primary),
-                                            )
-                                            .child(div().text_xs().child("Переименовать")),
-                                    )
-                                },
-                            ),
-                    )
                     .child(div().text_sm().text_color(muted).child(subtitle)),
             )
-            .when(!chat.description.is_empty(), |this| {
-                this.child(Self::info_row("Описание", chat.description.clone(), cx))
-            })
-            .when(!link.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .gap_1()
-                        .child(Self::info_row("Ссылка", link.clone(), cx))
-                        .child(
-                            h_flex().child(
-                                Button::new("profile-copy-link")
-                                    .outline()
-                                    .small()
-                                    .label("Копировать ссылку")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            link.clone(),
-                                        ));
-                                        if let Screen::Main { status, .. } = &mut this.screen {
-                                            *status = Some("Ссылка скопирована".into());
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                        ),
-                )
-            })
-            .when(chat.members.is_some(), |this| {
-                this.child(Self::info_row("Тип", kind.to_string(), cx))
-            })
+            .child(
+                h_flex()
+                    .relative()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        tile("info-chat", Lucide::MessageCircle, "Чат").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.page = ChatPage::Chat;
+                                this.info_menu_open = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        tile("info-call", Lucide::Phone, "Звонок").on_click(cx.listener(
+                            |this, _, _, cx| this.notice("Звонки пока не поддерживаются", cx),
+                        )),
+                    )
+                    .child(
+                        tile("info-video", Lucide::Video, "Видео").on_click(cx.listener(
+                            |this, _, _, cx| this.notice("Видеозвонки пока не поддерживаются", cx),
+                        )),
+                    )
+                    .child(
+                        tile(
+                            "info-mute",
+                            if muted_chat {
+                                Lucide::BellOff
+                            } else {
+                                Lucide::Bell
+                            },
+                            "Звук",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.info_menu_open = false;
+                            this.send(
+                                UiCommand::SetMuted {
+                                    chat_id,
+                                    muted: !muted_chat,
+                                },
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        tile("info-more", Lucide::Ellipsis, "Ещё")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.info_menu_open = !this.info_menu_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.info_menu_open, |this| {
+                        this.child(deferred(
+                            div()
+                                .absolute()
+                                .top_full()
+                                .right_0()
+                                .mt_2()
+                                .child(self.info_more_menu(chat, cx)),
+                        ))
+                    }),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(14.))
+                    .bg(cx.theme().background)
+                    .p_4()
+                    .gap_3()
+                    .when(!chat.description.is_empty(), |this| {
+                        let label = if chat.kind == ChatKind::Dialog {
+                            "О себе"
+                        } else {
+                            "Описание"
+                        };
+                        this.child(Self::info_row(label, chat.description.clone(), cx))
+                    })
+                    .when(!link.is_empty(), |this| {
+                        this.child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Ссылка"))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .text_color(primary)
+                                                .child(link.clone()),
+                                        )
+                                        .child(
+                                            Button::new("profile-copy-link")
+                                                .ghost()
+                                                .small()
+                                                .icon(Lucide::Copy)
+                                                .tooltip("Скопировать ссылку")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(link.clone()),
+                                                    );
+                                                    if let Screen::Main { status, .. } =
+                                                        &mut this.screen
+                                                    {
+                                                        *status = Some("Ссылка скопирована".into());
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(Self::info_row("Тип", kind.to_string(), cx)),
+            )
             .when(
                 self.members_chat == Some(chat.id) && !self.members.is_empty(),
                 |this| {
                     this.child(
                         v_flex()
+                            .w_full()
+                            .rounded(px(14.))
+                            .bg(cx.theme().background)
+                            .p_4()
                             .gap_2()
                             .child(
                                 h_flex()
@@ -8529,6 +8649,10 @@ impl AppView {
                     let channel = chat.kind == ChatKind::Channel;
                     this.child(
                         v_flex()
+                            .w_full()
+                            .rounded(px(14.))
+                            .bg(cx.theme().background)
+                            .p_4()
                             .gap_2()
                             .child(
                                 h_flex()
@@ -8622,6 +8746,174 @@ impl AppView {
                     )
                 },
             )
+    }
+
+    /// The "Ещё" dropdown of the info page: pin, unread, archive, clear history,
+    /// block and leave or delete — the same actions as the chat's right-click menu.
+    fn info_more_menu(&self, chat: &ChatRow, cx: &mut Context<Self>) -> Div {
+        let chat_id = chat.id;
+        let pinned = chat.pin_index > 0;
+        let unread = chat.unread;
+        let kind = chat.kind;
+        let peer = self
+            .contacts
+            .iter()
+            .find(|c| c.chat_id == Some(chat_id))
+            .map(|c| (c.id, c.blocked));
+        let message_id = self.histories.get(&chat_id).and_then(|h| {
+            h.messages
+                .iter()
+                .rev()
+                .find(|m| m.id != 0 && m.delivery == Delivery::Sent)
+                .map(|m| m.id)
+        });
+        let muted_icon = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let danger = cx.theme().danger;
+        let hover_bg = cx.theme().secondary_hover;
+        let item = move |id: &'static str, icon: Lucide, label: &str, destructive: bool| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover_bg))
+                .child(Icon::new(icon).size_4().text_color(if destructive {
+                    danger
+                } else {
+                    muted_icon
+                }))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(if destructive { danger } else { fg })
+                        .child(label.to_string()),
+                )
+        };
+        let mut menu = v_flex()
+            .id("info-more-menu")
+            .w(px(248.))
+            .p(px(6.))
+            .gap(px(2.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                item(
+                    "info-menu-pin",
+                    if pinned { Lucide::PinOff } else { Lucide::Pin },
+                    if pinned {
+                        "Открепить"
+                    } else {
+                        "Закрепить"
+                    },
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.info_menu_open = false;
+                    this.send(
+                        UiCommand::SetPinned {
+                            chat_id,
+                            pinned: !pinned,
+                        },
+                        cx,
+                    );
+                })),
+            );
+        if unread == 0 {
+            menu = menu.child(
+                item(
+                    "info-menu-unread",
+                    Lucide::Mail,
+                    "Пометить непрочитанным",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.info_menu_open = false;
+                    this.send(
+                        UiCommand::MarkUnread {
+                            chat_id,
+                            message_id,
+                        },
+                        cx,
+                    );
+                })),
+            );
+        }
+        menu = menu
+            .child(
+                item("info-menu-archive", Lucide::Archive, "В архив", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.info_menu_open = false;
+                        this.archive_chat(chat_id, cx);
+                    },
+                )),
+            )
+            .child(
+                item(
+                    "info-menu-clear",
+                    Lucide::Eraser,
+                    "Стереть переписку",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.info_menu_open = false;
+                    this.ask_clear_history(chat_id, window, cx);
+                })),
+            );
+        if let Some((contact_id, blocked)) = peer {
+            menu = menu.child(
+                item(
+                    "info-menu-block",
+                    Lucide::Ban,
+                    if blocked {
+                        "Разблокировать"
+                    } else {
+                        "Заблокировать"
+                    },
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.info_menu_open = false;
+                    this.set_contact_blocked(contact_id, !blocked, cx);
+                })),
+            );
+        }
+        if kind != ChatKind::Saved {
+            let leave = matches!(kind, ChatKind::Group | ChatKind::Channel);
+            menu = menu.child(
+                item(
+                    "info-menu-remove",
+                    Lucide::Trash,
+                    if leave {
+                        "Выйти из чата"
+                    } else {
+                        "Удалить чат"
+                    },
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.info_menu_open = false;
+                    this.ask_remove(chat_id, leave, window, cx);
+                })),
+            );
+        }
+        menu
+    }
+
+    /// Show a short line in the status bar of the chat list.
+    fn notice(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Screen::Main { status, .. } = &mut self.screen {
+            *status = Some(text.to_string());
+        }
+        cx.notify();
     }
 
     /// Plain emoji the picker offers. Animated ones come from the server.

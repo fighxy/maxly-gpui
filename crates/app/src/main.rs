@@ -174,8 +174,23 @@ icon_assets!(
         FaceGrinning,
         Paperclip,
         Pin,
+        PinOff,
         Send,
-        Sticker
+        Sticker,
+        BellOff,
+        Video,
+        Volume2,
+        VolumeX,
+        Archive,
+        Eraser,
+        Mail,
+        Briefcase,
+        Camera,
+        CircleQuestionMark,
+        Clock,
+        Keyboard,
+        Languages,
+        Shield
     ]
 );
 

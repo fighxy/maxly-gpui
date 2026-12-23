@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use gpui_kit::base::MotionReveal;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -303,6 +303,7 @@ fn apply_ui(ui: &UiSettings, window: &mut Window, cx: &mut App) {
     // Theme::update keeps the tokens and the Base layer in step with font_family and
     // font_size and refreshes every window; editing fields through global_mut would skip that.
     Theme::update(cx, |theme| {
+        palette::apply_brand_tokens(theme);
         theme.font_family = family;
         theme.font_size = size;
     });
@@ -350,21 +351,15 @@ struct LottieClip {
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
 
+/// Maximum width and height of a link-card cover image, px. The image also gets
+/// this explicit `aspect_ratio`: GPUI otherwise substitutes the decoded image's
+/// intrinsic ratio into the layout style, which can override the box height and
+/// overlap the card's text (or misplace the sprite on warm-cache renders).
+const SHARE_CARD_W: f32 = 340.;
+const SHARE_IMG_H: f32 = 160.;
+
 /// Width of the centered conversation column, px.
 const CANVAS_W: f32 = 680.;
-
-/// The doodle wallpaper of the chat canvas, parsed once and shared by every render.
-fn chat_pattern() -> Arc<Image> {
-    static PATTERN: OnceLock<Arc<Image>> = OnceLock::new();
-    PATTERN
-        .get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Svg,
-                include_bytes!("../assets/chat-pattern.svg").to_vec(),
-            ))
-        })
-        .clone()
-}
 
 /// What the history knows about a video before the player opens.
 struct VideoInfo {
@@ -5061,17 +5056,20 @@ impl AppView {
                             .when(row.pin_index > 0 || row.muted, |this| {
                                 this.child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .gap_1()
                                         .items_center()
                                         .when(row.pin_index > 0, |this| {
                                             this.child(
-                                                Icon::new(Lucide::Pin).size_4().text_color(muted),
+                                                Icon::new(Lucide::Pin)
+                                                    .size(px(14.))
+                                                    .text_color(muted),
                                             )
                                         })
                                         .when(row.muted, |this| {
                                             this.child(
                                                 Icon::new(Lucide::BellOff)
-                                                    .size_4()
+                                                    .size(px(14.))
                                                     .text_color(muted),
                                             )
                                         }),
@@ -5079,6 +5077,7 @@ impl AppView {
                             })
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(muted)
                                     .child(short_time(row.time)),
@@ -5111,11 +5110,17 @@ impl AppView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(if is_typing { cx.theme().primary } else { muted })
+                                    .text_color(if is_typing {
+                                        palette::link(cx.theme().is_dark())
+                                    } else {
+                                        muted
+                                    })
                                     .line_clamp(2)
                                     .when(show_preview_line, |this| this.child(preview_text)),
                             )
                             .when_some(unread_badge_label(row.unread), |this, label| {
+                                let is_muted = row.muted;
+                                let dark = cx.theme().is_dark();
                                 this.child(
                                     div()
                                         .flex_shrink_0()
@@ -5126,8 +5131,16 @@ impl AppView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .bg(cx.theme().primary)
-                                        .text_color(cx.theme().primary_foreground)
+                                        .bg(if is_muted {
+                                            muted.opacity(0.2)
+                                        } else {
+                                            palette::brand(dark)
+                                        })
+                                        .text_color(if is_muted {
+                                            muted
+                                        } else {
+                                            cx.theme().primary_foreground
+                                        })
                                         .text_xs()
                                         .font_semibold()
                                         .child(label),
@@ -5390,22 +5403,27 @@ impl AppView {
             url: url.clone(),
             hidden: !rich::same_host(&shown_host, url),
         };
-        let muted = cx.theme().foreground.opacity(0.65);
+        let dark = cx.theme().is_dark();
         let id = message_key.wrapping_add(index as u64);
         let open = link.clone();
         v_flex()
             .w_full()
-            .max_w(px(320.))
-            .gap_1()
-            .rounded(cx.theme().radius_lg)
+            .max_w(px(SHARE_CARD_W))
+            .rounded(px(12.))
             .overflow_hidden()
-            .bg(cx.theme().foreground.opacity(0.08))
+            .bg(cx.theme().foreground.opacity(0.045))
+            .border_1()
+            .border_color(cx.theme().foreground.opacity(0.08))
             .when(show_image, |this| {
                 let url = image.clone().unwrap_or_default();
                 let link = link.clone();
                 this.child(
                     div()
                         .id(("share-img", id))
+                        .w_full()
+                        .h(px(SHARE_IMG_H))
+                        .overflow_hidden()
+                        .bg(cx.theme().foreground.opacity(0.06))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_link(&link, window, cx);
@@ -5416,14 +5434,17 @@ impl AppView {
             .when(*sensitive && !revealed && image.is_some(), |this| {
                 let url = image.clone().unwrap_or_default();
                 this.child(
-                    v_flex()
-                        .px_2()
+                    h_flex()
+                        .w_full()
+                        .px_3()
                         .pt_2()
-                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(muted)
+                                .text_color(cx.theme().muted_foreground)
                                 .child("Изображение скрыто"),
                         )
                         .child(
@@ -5442,22 +5463,30 @@ impl AppView {
             .child(
                 v_flex()
                     .id(("share", id))
-                    .px_2()
-                    .py_2()
-                    .gap_1()
+                    .w_full()
+                    .px_3()
+                    .py(px(10.))
+                    .gap(px(3.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_link(&open, window, cx);
                     }))
-                    .child(div().text_sm().font_medium().truncate().child(heading))
+                    .child(div().text_sm().font_semibold().line_clamp(2).child(heading))
                     .when(!description.is_empty(), |this| {
-                        this.child(div().text_xs().truncate().child(description.clone()))
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground.opacity(0.78))
+                                .line_clamp(2)
+                                .child(description.clone()),
+                        )
                     })
                     .when(!shown_host.is_empty(), |this| {
                         this.child(
                             div()
                                 .text_xs()
-                                .text_color(muted)
+                                .font_medium()
+                                .text_color(palette::link(dark))
                                 .truncate()
                                 .child(shown_host),
                         )
@@ -5471,16 +5500,15 @@ impl AppView {
         match self.images.get(url) {
             Some(ImageState::Ready(image)) => img(image.clone())
                 .w_full()
-                .h(px(140.))
+                .h(px(SHARE_IMG_H))
+                .aspect_ratio(SHARE_CARD_W / SHARE_IMG_H)
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             state => div()
-                .w_full()
-                .h(px(140.))
+                .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(cx.theme().foreground.opacity(0.06))
                 .text_xs()
                 .text_color(cx.theme().foreground.opacity(0.65))
                 .child(match state {
@@ -5812,7 +5840,7 @@ impl AppView {
     ) -> AnyElement {
         let open = self.reaction_picker == Some((chat_id, m.id));
         let message_id = m.id;
-        let (_, fg, _) = Self::bubble_colors(m.out, cx);
+        let fg = palette::bubble(m.out, cx.theme().is_dark()).fg;
         let accent = cx.theme().primary;
         let accent_fg = cx.theme().primary_foreground;
         // The plate belongs to this message and its palette never leaves the
@@ -7333,10 +7361,6 @@ impl AppView {
     /// Fill, text and the dimmer time colour of a message bubble.
     ///
     /// Own messages keep MAX's blue in both themes; see [`palette`].
-    fn bubble_colors(out: bool, cx: &App) -> (Hsla, Hsla, Hsla) {
-        palette::bubble(out, cx.theme().is_dark())
-    }
-
     fn bubble(
         &self,
         chat: &ChatRow,
@@ -7370,9 +7394,9 @@ impl AppView {
             _ => "",
         };
         let dark = cx.theme().is_dark();
-        let (bg, fg, muted) = Self::bubble_colors(m.out, cx);
+        let bpal = palette::bubble(m.out, dark);
         let show_sender = !m.out && !m.sender.is_empty() && m.sender != chat_title;
-        let accent = cx.theme().primary;
+        let accent = bpal.accent;
         // A lone voice message carries its duration and time inside the voice row.
         let voice_only = cards.is_empty()
             && m.text.is_empty()
@@ -7401,91 +7425,98 @@ impl AppView {
                 })
                 .map(|(i, a)| {
                     let meta = voice_only.then(|| {
-                        Self::bubble_meta(m, read, checks, status, dark, muted, cx)
+                        Self::bubble_meta(m, read, checks, status, dark, bpal.muted, cx)
                             .into_any_element()
                     });
                     self.attachment_view(chat_id, m, a, i, meta, cx)
                 }),
         );
         // With an album the caption wraps at the album's width, as in other messengers.
-        let max_w = album_width.map_or(520., |w| w + 24.);
-        let bubble = v_flex()
-            .max_w(px(max_w))
-            .px(px(10.))
-            .py(px(6.))
-            .gap(px(2.))
-            .rounded(px(12.))
-            .bg(bg)
-            .text_color(fg)
-            .when(m.delivery == Delivery::Failed, |this| {
-                this.border_1().border_color(cx.theme().danger)
-            })
-            .when(show_sender, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().primary)
-                        .child(m.sender.clone()),
+        let max_w = album_width.map_or(540., |w| w + 24.);
+        let bubble =
+            v_flex()
+                .max_w(px(max_w))
+                .px(px(12.))
+                .py(px(8.))
+                .gap(px(3.))
+                .rounded(px(14.))
+                .bg(bpal.bg)
+                .text_color(bpal.fg)
+                .border_1()
+                .border_color(bpal.border)
+                .when(m.delivery == Delivery::Failed, |this| {
+                    this.border_1().border_color(cx.theme().danger)
+                })
+                .when(show_sender, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(bpal.accent)
+                            .child(m.sender.clone()),
+                    )
+                })
+                .when_some(m.forwarded.clone(), |this, from| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .italic()
+                            .text_color(bpal.muted)
+                            .child(format!("Переслано от {from}")),
+                    )
+                })
+                .when_some(m.reply.clone(), |this, q| {
+                    this.child(
+                        v_flex()
+                            .pl_2()
+                            .border_l_2()
+                            .border_color(accent)
+                            .max_w(px(496.))
+                            .child(div().text_xs().font_semibold().text_color(accent).child(
+                                if q.sender.is_empty() {
+                                    "Сообщение".to_string()
+                                } else {
+                                    q.sender
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(bpal.muted)
+                                    .truncate()
+                                    .child(q.text),
+                            ),
+                    )
+                })
+                .children(attachments)
+                .when(plain_short, |this| {
+                    this.child(
+                        h_flex()
+                            .gap_2()
+                            .items_end()
+                            .child(self.rich_text(m, message_key, cx))
+                            .child(Self::bubble_meta(
+                                m, read, checks, status, dark, bpal.muted, cx,
+                            )),
+                    )
+                })
+                .when(!plain_short && !m.text.is_empty(), |this| {
+                    this.child(self.rich_text(m, message_key, cx))
+                })
+                .children(
+                    cards
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
                 )
-            })
-            .when_some(m.forwarded.clone(), |this, from| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .italic()
-                        .text_color(muted)
-                        .child(format!("Переслано от {from}")),
-                )
-            })
-            .when_some(m.reply.clone(), |this, q| {
-                this.child(
-                    v_flex()
-                        .pl_2()
-                        .border_l_2()
-                        .border_color(accent)
-                        .max_w(px(496.))
-                        .child(div().text_xs().font_semibold().text_color(accent).child(
-                            if q.sender.is_empty() {
-                                "Сообщение".to_string()
-                            } else {
-                                q.sender
-                            },
-                        ))
-                        .child(div().text_xs().text_color(muted).truncate().child(q.text)),
-                )
-            })
-            .children(attachments)
-            .when(plain_short, |this| {
-                this.child(
-                    h_flex()
-                        .gap_2()
-                        .items_end()
-                        .child(self.rich_text(m, message_key, cx))
-                        .child(Self::bubble_meta(m, read, checks, status, dark, muted, cx)),
-                )
-            })
-            .when(!plain_short && !m.text.is_empty(), |this| {
-                this.child(self.rich_text(m, message_key, cx))
-            })
-            .children(
-                cards
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
-            )
-            .when(!plain_short && !voice_only, |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .items_center()
-                        .child(Self::bubble_meta(m, read, checks, status, dark, muted, cx)),
-                )
-            })
-            .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
-                this.child(self.reaction_row(chat_id, m, message_key, window, cx))
-            });
+                .when(!plain_short && !voice_only, |this| {
+                    this.child(h_flex().w_full().justify_end().items_center().child(
+                        Self::bubble_meta(m, read, checks, status, dark, bpal.muted, cx),
+                    ))
+                })
+                .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
+                    this.child(self.reaction_row(chat_id, m, message_key, window, cx))
+                });
         let key = message_key;
         // The row under the mouse, and the row whose menu is open, are tinted across the width.
         let highlight = cx.theme().foreground.opacity(0.06);
@@ -8096,7 +8127,6 @@ impl AppView {
         )
         .size_full();
         let dark = cx.theme().is_dark();
-        let pattern = chat_pattern();
         let has_text = !self.composer.read(cx).value().trim().is_empty()
             || matches!(self.compose, Some(Compose::Edit { .. }));
         v_flex()
@@ -8115,13 +8145,11 @@ impl AppView {
                         div()
                             .absolute()
                             .inset_0()
-                            .bg(palette::chat_canvas(dark))
-                            .child(
-                                img(pattern)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .opacity(if dark { 0.08 } else { 0.55 }),
-                            ),
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(palette::chat_canvas_start(dark), 0.),
+                                linear_color_stop(palette::chat_canvas_end(dark), 1.),
+                            )),
                     )
                     .child(
                         v_flex()
@@ -8813,7 +8841,7 @@ impl AppView {
                                     div()
                                         .text_xs()
                                         .text_color(if highlight {
-                                            cx.theme().primary
+                                            palette::link(cx.theme().is_dark())
                                         } else {
                                             cx.theme().muted_foreground
                                         })
@@ -10256,11 +10284,12 @@ impl AppView {
             .child(
                 div()
                     .id("sidebar-splitter")
-                    .w(px(6.))
+                    .w(px(8.))
+                    .ml(px(-4.))
                     .h_full()
                     .flex_shrink_0()
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|this| this.bg(cx.theme().secondary_hover))
+                    .hover(|this| this.bg(palette::brand(cx.theme().is_dark()).opacity(0.25)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -10444,7 +10473,7 @@ impl AppView {
     ) -> Stateful<Div> {
         let active = self.section == section;
         let color = if active {
-            cx.theme().primary
+            palette::link(cx.theme().is_dark())
         } else {
             cx.theme().muted_foreground
         };
@@ -10469,8 +10498,8 @@ impl AppView {
                         this.child(
                             div()
                                 .absolute()
-                                .top(px(-9.))
-                                .left(px(10.))
+                                .top(px(-10.))
+                                .left(px(13.))
                                 .h(px(20.))
                                 .min_w(px(20.))
                                 .px(px(6.))
@@ -10829,6 +10858,7 @@ impl AppView {
             .next()
             .map(|c| c.to_uppercase().collect())
             .unwrap_or_default();
+        let (bg, fg) = palette::avatar_colors(name, cx.theme().is_dark());
         div()
             .flex()
             .flex_shrink_0()
@@ -10836,9 +10866,14 @@ impl AppView {
             .justify_center()
             .size(px(size))
             .rounded_full()
-            .bg(cx.theme().primary)
-            .text_color(cx.theme().primary_foreground)
-            .when(size >= 64., |this| this.text_3xl())
+            .bg(bg)
+            .text_color(fg)
+            .font_semibold()
+            .when(size < 30., |this| this.text_xs())
+            .when((30. ..44.).contains(&size), |this| this.text_base())
+            .when((44. ..64.).contains(&size), |this| this.text_lg())
+            .when((64. ..88.).contains(&size), |this| this.text_2xl())
+            .when(size >= 88., |this| this.text_3xl())
             .child(initial)
             .into_any_element()
     }
@@ -11579,8 +11614,19 @@ impl AppView {
                         "От {FONT_SIZE_MIN} до {FONT_SIZE_MAX} px. Перетаскивайте ползунок — размер применяется сразу."
                     )),
             );
+        let dark = cx.theme().is_dark();
+        let incoming = palette::bubble(false, dark);
+        let outgoing = palette::bubble(true, dark);
         let sample = v_flex()
-            .gap_2()
+            .w_full()
+            .gap_3()
+            .p_3()
+            .rounded(px(12.))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(palette::chat_canvas_start(dark), 0.),
+                linear_color_stop(palette::chat_canvas_end(dark), 1.),
+            ))
             .child(
                 h_flex()
                     .items_end()
@@ -11591,11 +11637,13 @@ impl AppView {
                             .px_3()
                             .py_2()
                             .rounded(px(14.))
-                            .bg(cx.theme().secondary)
-                            .text_color(cx.theme().secondary_foreground)
+                            .bg(incoming.bg)
+                            .text_color(incoming.fg)
+                            .border_1()
+                            .border_color(incoming.border)
                             .child("Привет! Так выглядит текст сообщений."),
                     )
-                    .child(div().text_xs().text_color(muted).child("12:00")),
+                    .child(div().text_xs().text_color(incoming.muted).child("12:00")),
             )
             .child(
                 h_flex()
@@ -11603,15 +11651,17 @@ impl AppView {
                     .items_end()
                     .justify_end()
                     .gap_2()
-                    .child(div().text_xs().text_color(muted).child("12:01"))
+                    .child(div().text_xs().text_color(outgoing.muted).child("12:01"))
                     .child(
                         div()
                             .max_w(px(460.))
                             .px_3()
                             .py_2()
                             .rounded(px(14.))
-                            .bg(primary)
-                            .text_color(cx.theme().primary_foreground)
+                            .bg(outgoing.bg)
+                            .text_color(outgoing.fg)
+                            .border_1()
+                            .border_color(outgoing.border)
                             .child("Проверка шрифта: Аа Бб Вв Гг Дд Её Жж 1234567890"),
                     ),
             );

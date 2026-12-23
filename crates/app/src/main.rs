@@ -209,7 +209,8 @@ icon_assets!(
         Upload,
         Image,
         Images,
-        Film
+        Film,
+        FaceSlightlySmiling
     ]
 );
 

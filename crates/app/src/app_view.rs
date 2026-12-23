@@ -562,7 +562,8 @@ pub struct AppView {
     /// Animated emoji inserted into the composer and not yet deleted.
     animoji_picks: Vec<max_core::assets::AnimojiFace>,
     /// The sticker picker is open above the composer.
-    sticker_open: bool,
+    /// Inside the open picker panel, show the stickers tab instead of emoji.
+    picker_stickers: bool,
     /// Sticker sets already loaded. `None` until the first request finishes.
     sticker_catalog: Option<max_core::stickers::StickerCatalog>,
     /// A sticker catalog request is in flight.
@@ -1047,7 +1048,7 @@ impl AppView {
             animoji_picks: Vec::new(),
             sidebar_width: 400.,
             sidebar_drag: None,
-            sticker_open: false,
+            picker_stickers: false,
             sticker_catalog: None,
             sticker_loading: false,
             sticker_note: None,
@@ -1473,7 +1474,7 @@ impl AppView {
                 self.reaction_picker = None;
                 self.reaction_people = None;
                 self.emoji_open = false;
-                self.sticker_open = false;
+                self.picker_stickers = false;
                 self.sticker_catalog = None;
                 self.sticker_loading = false;
                 self.sticker_note = None;
@@ -2331,6 +2332,7 @@ impl AppView {
             return false;
         }
         if self.emoji_open
+            && !self.picker_stickers
             && self.animoji.as_ref().is_some_and(|faces| {
                 faces
                     .iter()
@@ -4148,7 +4150,7 @@ impl AppView {
         if current != Some(chat_id) {
             self.compose = None;
             self.emoji_open = false;
-            self.sticker_open = false;
+            self.picker_stickers = false;
             self.info_menu_open = false;
             if self.chat_search_open && self.chat_search_chat != Some(chat_id) {
                 self.chat_search_open = false;
@@ -9335,15 +9337,9 @@ impl AppView {
         let can_write = chat.kind != ChatKind::Channel || chat.can_write;
         // The pickers above the composer keep their content while closed, so
         // both directions of the reveal play, and a toggle mid-flight reverses.
-        let emoji = motion::presence(
+        let picker = motion::presence(
             "emoji-panel",
             self.emoji_open && chat.kind != ChatKind::Channel,
-            window,
-            cx,
-        );
-        let stickers = motion::presence(
-            "sticker-panel",
-            self.sticker_open && chat.kind != ChatKind::Channel,
             window,
             cx,
         );
@@ -9548,29 +9544,19 @@ impl AppView {
                                             .gap_2()
                                             .when(can_write, |this| {
                                                 this.children(self.compose_reveal(window, cx))
-                                                .when(emoji.should_render(), |this| {
+                                                .when(picker.should_render(), |this| {
                                                     this.child(motion::reveal(
                                                         "emoji-panel",
-                                                        emoji.progress,
+                                                        picker.progress,
                                                         div()
                                                             .w_full()
-                                                            .rounded(px(12.))
+                                                            .rounded(px(14.))
                                                             .overflow_hidden()
-                                                            .shadow_sm()
-                                                            .child(self.emoji_panel(cx))
-                                                            .into_any_element(),
-                                                    ))
-                                                })
-                                                .when(stickers.should_render(), |this| {
-                                                    this.child(motion::reveal(
-                                                        "sticker-panel",
-                                                        stickers.progress,
-                                                        div()
-                                                            .w_full()
-                                                            .rounded(px(12.))
-                                                            .overflow_hidden()
-                                                            .shadow_sm()
-                                                            .child(self.sticker_panel(cx))
+                                                            .border_1()
+                                                            .border_color(cx.theme().border)
+                                                            .bg(cx.theme().popover)
+                                                            .shadow_md()
+                                                            .child(self.picker_panel(cx).into_any_element())
                                                             .into_any_element(),
                                                     ))
                                                 })
@@ -9589,11 +9575,11 @@ impl AppView {
                                                 .child(
                                                     h_flex()
                                                         .w_full()
-                                                        .gap_1()
-                                                        .px_2()
-                                                        .py_1()
+                                                        .gap_2()
+                                                        .px_3()
+                                                        .py(px(6.))
                                                         .items_center()
-                                                        .rounded(px(14.))
+                                                        .rounded(px(18.))
                                                         .bg(cx.theme().popover)
                                                         .border_1()
                                                         .border_color(cx.theme().border)
@@ -9601,43 +9587,38 @@ impl AppView {
                                                         .child(
                                                             Button::new("attach")
                                                                 .ghost()
-                                                                .icon(Lucide::Paperclip)
-                                                                .tooltip("Прикрепить файл")
-                                                                .disabled(matches!(
-                                                                    self.compose,
-                                                                    Some(Compose::Edit { .. })
-                                                                ))
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| this.pick_file(cx),
-                                                                )),
+                                                                .w(px(40.))
+                                                                .h(px(40.))
+                                                                .rounded(px(12.))
+                                                                .tooltip("Прикрепить файлы")
+                                                                .disabled(matches!(self.compose, Some(Compose::Edit { .. })))
+                                                                .on_click(cx.listener(|this, _, _, cx| this.pick_file(cx)))
+                                                                .child(
+                                                                    Icon::new(Lucide::Plus)
+                                                                        .size(px(22.))
+                                                                        .text_color(cx.theme().muted_foreground),
+                                                                ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .capture_action(
-                                                                    move |_: &Paste, window, cx| {
-                                                                        let clipboard =
-                                                                            cx.read_from_clipboard();
-                                                                        let handled = composer_view
-                                                                            .update(cx, |this, cx| {
-                                                                                this.paste_into_composer(
-                                                                                    clipboard.as_ref(),
-                                                                                    window,
-                                                                                    cx,
-                                                                                )
-                                                                            })
-                                                                            .unwrap_or(false);
-                                                                        if handled {
-                                                                            cx.stop_propagation();
-                                                                        }
-                                                                    },
-                                                                )
+                                                                .capture_action(move |_: &Paste, window, cx| {
+                                                                    let clipboard = cx.read_from_clipboard();
+                                                                    let handled = composer_view
+                                                                        .update(cx, |this, cx| {
+                                                                            this.paste_into_composer(clipboard.as_ref(), window, cx)
+                                                                        })
+                                                                        .unwrap_or(false);
+                                                                    if handled {
+                                                                        cx.stop_propagation();
+                                                                    }
+                                                                })
                                                                 .child(
                                                                     Input::new(&self.composer)
                                                                         .appearance(false)
                                                                         .bordered(false)
-                                                                        .h(px(38.)),
+                                                                        .h(px(44.)),
                                                                 ),
                                                         )
                                                         .when(chat.kind != ChatKind::Channel, |this| {
@@ -9646,101 +9627,63 @@ impl AppView {
                                                                 Button::new("emoji")
                                                                     .ghost()
                                                                     .selected(open)
-                                                                    .icon(Lucide::FaceGrinning)
-                                                                    .tooltip("Смайлики")
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.emoji_open =
-                                                                                !this.emoji_open;
-                                                                            if this.emoji_open {
-                                                                                this.sticker_open =
-                                                                                    false;
-                                                                            }
-                                                                            if this.emoji_open
-                                                    && this.animoji.is_none()
-                                                    && !this.animoji_loading
-                                                    && this
-                                                        .commands
-                                                        .send(UiCommand::LoadAnimoji)
-                                                        .is_ok()
-                                                {
-                                                    this.animoji_loading = true;
-                                                }
+                                                                    .w(px(40.))
+                                                                    .h(px(40.))
+                                                                    .rounded(px(12.))
+                                                                    .tooltip("Смайлики и стикеры")
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.emoji_open = !this.emoji_open;
+                                                                        if this.emoji_open {
+                                                                            this.load_picker_tab_data(cx);
+                                                                        } else {
                                                                             cx.notify();
-                                                                        },
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                Button::new("stickers")
-                                                                    .ghost()
-                                                                    .selected(self.sticker_open)
-                                                                    .icon(Lucide::Sticker)
-                                                                    .tooltip("Стикеры")
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.sticker_open =
-                                                                                !this.sticker_open;
-                                                                            if this.sticker_open {
-                                                                                this.emoji_open = false;
-                                                                            }
-                                                                            if this.sticker_open
-                                                    && this.sticker_catalog.is_none()
-                                                    && !this.sticker_loading
-                                                    && this
-                                                        .commands
-                                                        .send(UiCommand::LoadStickers)
-                                                        .is_ok()
-                                                {
-                                                    this.sticker_loading = true;
-                                                }
-                                                                            cx.notify();
-                                                                        },
-                                                                    )),
+                                                                        }
+                                                                    }))
+                                                                    .child(
+                                                                        Icon::new(Lucide::FaceSlightlySmiling)
+                                                                            .size(px(21.))
+                                                                            .text_color(if open {
+                                                                                palette::link(cx.theme().is_dark())
+                                                                            } else {
+                                                                                cx.theme().muted_foreground
+                                                                            }),
+                                                                    ),
                                                             )
                                                         })
-                                                        .when(
-                                                            chat.kind != ChatKind::Channel && !can_send,
-                                                            |this| {
-                                                                this.child(
-                                        Button::new("voice")
-                                            .ghost()
-                                            .icon(Lucide::Mic)
-                                            .tooltip("Отправить голосовое из файла")
-                                            .disabled(matches!(
-                                                self.compose,
-                                                Some(Compose::Edit { .. })
-                                            ))
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.pick_voice(cx)),
-                                            ),
-                                    )
-                                                            },
-                                                        )
+                                                        .when(chat.kind != ChatKind::Channel && !can_send, |this| {
+                                                            this.child(
+                                                                Button::new("voice")
+                                                                    .ghost()
+                                                                    .w(px(40.))
+                                                                    .h(px(40.))
+                                                                    .rounded(px(12.))
+                                                                    .tooltip("Голосовое из файла")
+                                                                    .disabled(matches!(self.compose, Some(Compose::Edit { .. })))
+                                                                    .on_click(cx.listener(|this, _, _, cx| this.pick_voice(cx)))
+                                                                    .child(
+                                                                        Icon::new(Lucide::Mic)
+                                                                            .size(px(20.))
+                                                                            .text_color(cx.theme().muted_foreground),
+                                                                    ),
+                                                            )
+                                                        })
                                                         .when(can_send, |this| {
+                                                            let editing = matches!(self.compose, Some(Compose::Edit { .. }));
                                                             this.child(
                                                                 Button::new("send")
                                                                     .primary()
                                                                     .rounded_full()
-                                                                    .w(px(34.))
-                                                                    .h(px(34.))
-                                                                    .icon(Lucide::Send)
-                                                                    .tooltip(
-                                                                        if matches!(
-                                                                            self.compose,
-                                                                            Some(Compose::Edit { .. })
-                                                                        ) {
-                                                                            "Сохранить"
-                                                                        } else {
-                                                                            "Отправить"
-                                                                        },
-                                                                    )
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, window, cx| {
-                                                                            this.send_message(
-                                                                                window, cx,
-                                                                            )
-                                                                        },
-                                                                    )),
+                                                                    .w(px(40.))
+                                                                    .h(px(40.))
+                                                                    .tooltip(if editing { "Сохранить" } else { "Отправить" })
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                                        this.send_message(window, cx)
+                                                                    }))
+                                                                    .child(
+                                                                        Icon::new(if editing { Lucide::Check } else { Lucide::ArrowUp })
+                                                                            .size(px(20.))
+                                                                            .text_color(gpui_kit::white()),
+                                                                    ),
                                                             )
                                                         }),
                                                 )
@@ -10083,7 +10026,7 @@ impl AppView {
                         this.history_for = None;
                         this.page = ChatPage::Chat;
                         this.emoji_open = false;
-                        this.sticker_open = false;
+                        this.picker_stickers = false;
                         this.compose = None;
                         this.menu_row = None;
                         this.chat_search_open = false;
@@ -11067,24 +11010,96 @@ impl AppView {
     ];
 
     /// The plate above the composer: plain emoji, then the animated ones that play.
+    /// Load animoji or sticker packs for the currently selected picker tab.
+    fn load_picker_tab_data(&mut self, cx: &mut Context<Self>) {
+        if self.picker_stickers {
+            if self.sticker_catalog.is_none()
+                && !self.sticker_loading
+                && self.commands.send(UiCommand::LoadStickers).is_ok()
+            {
+                self.sticker_loading = true;
+            }
+        } else if self.animoji.is_none()
+            && !self.animoji_loading
+            && self.commands.send(UiCommand::LoadAnimoji).is_ok()
+        {
+            self.animoji_loading = true;
+        }
+        cx.notify();
+    }
+
+    /// One emoji/sticker panel with tabs inside it, so the composer bar needs
+    /// only a single smile button and no separate square "document" sticker icon.
+    fn picker_panel(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("picker-tab-emoji")
+                                    .ghost()
+                                    .small()
+                                    .selected(!self.picker_stickers)
+                                    .icon(Lucide::FaceSlightlySmiling)
+                                    .label("Смайлики")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.picker_stickers = false;
+                                        this.load_picker_tab_data(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("picker-tab-stickers")
+                                    .ghost()
+                                    .small()
+                                    .selected(self.picker_stickers)
+                                    .icon(Lucide::Sticker)
+                                    .label("Стикеры")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.picker_stickers = true;
+                                        this.load_picker_tab_data(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("picker-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::X)
+                            .tooltip("Закрыть панель")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emoji_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(if self.picker_stickers {
+                self.sticker_panel(cx).into_any_element()
+            } else {
+                self.emoji_panel(cx).into_any_element()
+            })
+    }
+
     fn emoji_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let faces = self.animoji.clone().unwrap_or_default();
         v_flex()
             .id("emoji-panel")
             .w_full()
-            .max_h(px(240.))
+            .max_h(px(220.))
             .overflow_y_scroll()
             .px_3()
-            .py_2()
+            .pt_1()
+            .pb_3()
             .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Смайлики"),
-            )
             .child(
                 h_flex()
                     .flex_wrap()
@@ -11172,13 +11187,12 @@ impl AppView {
         let mut panel = v_flex()
             .id("sticker-panel")
             .w_full()
-            .max_h(px(260.))
+            .max_h(px(220.))
             .overflow_y_scroll()
             .px_3()
-            .py_2()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border);
+            .pt_1()
+            .pb_3()
+            .gap_2();
         if !packs.is_empty() {
             panel = panel.child(
                 h_flex()

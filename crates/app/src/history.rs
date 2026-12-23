@@ -7,6 +7,22 @@ use max_core::media::Attachment;
 use crate::backend::{Delivery, MessageRow, Quote};
 use crate::read_marks::ReadPoint;
 
+/// Bottom space below the last transcript row so it clears the floating composer
+/// bar when scrolled to the newest message.
+pub(crate) const TAIL_CLEARANCE_PX: f32 = 86.;
+/// Extra clearance while a reply or edit strip floats above the composer.
+const COMPOSE_STRIP_CLEARANCE_PX: f32 = 56.;
+
+/// Bottom clearance of the transcript's last row under the floating composer.
+pub(crate) fn tail_clearance_px(compose_strip_open: bool) -> f32 {
+    TAIL_CLEARANCE_PX
+        + if compose_strip_open {
+            COMPOSE_STRIP_CLEARANCE_PX
+        } else {
+            0.
+        }
+}
+
 /// Stable key of a message row: its server id, or the client id while pending.
 pub(crate) fn row_key(m: &MessageRow) -> u64 {
     u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes())
@@ -150,7 +166,9 @@ pub(crate) fn quote_of(m: &MessageRow, chat_title: &str) -> Quote {
 mod tests {
     use max_core::media::Attachment;
 
-    use super::{Delivery, History, MessageRow, Quote, editable, quote_of, row_key};
+    use super::{
+        Delivery, History, MessageRow, Quote, editable, quote_of, row_key, tail_clearance_px,
+    };
 
     fn row(id: i64, cid: Option<i64>, out: bool, delivery: Delivery) -> MessageRow {
         MessageRow {
@@ -297,6 +315,12 @@ mod tests {
             }],
             ..ours(1, "[Видео] текст")
         }));
+    }
+
+    #[test]
+    fn tail_clearance_covers_the_floating_composer() {
+        assert!(tail_clearance_px(false) > 50.);
+        assert!(tail_clearance_px(true) > tail_clearance_px(false));
     }
 
     #[test]

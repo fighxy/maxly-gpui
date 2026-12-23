@@ -37,7 +37,7 @@ use crate::format::{
     clock, day_label, glide_step, hit_time, human_size, image_format, media_duration,
     normalize_phone, short_time, zoned,
 };
-use crate::history::{History, Stored, editable, quote_of, row_key};
+use crate::history::{History, Stored, editable, quote_of, row_key, tail_clearance_px};
 use crate::instance::Instance;
 use crate::read_marks::{self, ReadPoint};
 use crate::search::{
@@ -597,6 +597,8 @@ pub struct AppView {
     chats_stamp: Cell<u64>,
     /// Visible chat indices cached for virtualized rows between renders.
     visible_chats: RefCell<Vec<usize>>,
+    /// Bottom inset of the last transcript row; remeasured when the compose strip toggles.
+    tail_clearance: Cell<f32>,
     /// Scroll position of the contact list.
     contacts_scroll: UniformListScrollHandle,
     commands: UnboundedSender<UiCommand>,
@@ -931,6 +933,7 @@ impl AppView {
             chats_list: ListState::new(0, ListAlignment::Top, px(400.)),
             chats_stamp: Cell::new(0),
             visible_chats: RefCell::new(Vec::new()),
+            tail_clearance: Cell::new(tail_clearance_px(false)),
             contacts_scroll: UniformListScrollHandle::new(),
             images: HashMap::new(),
             link_cards: HashMap::new(),
@@ -7998,11 +8001,17 @@ impl AppView {
                 .get(ix - 1)
                 .is_none_or(|prev| day_label(prev.time) != day);
         let bubble = self.bubble(chat, message, window, cx);
+        let bottom_pad = if ix + 1 == history.messages.len() {
+            tail_clearance_px(self.compose.is_some())
+        } else {
+            0.
+        };
         // The row takes the wheel before the list sees it, so the list never jumps
         // by a whole notch: the glide alone moves the offset, one slice per frame.
         v_flex()
             .id(("hist-row", row))
             .w_full()
+            .when(bottom_pad > 0., |this| this.pb(px(bottom_pad)))
             .on_scroll(
                 cx.listener(|this, ev: &ScrollEvent, window, cx| {
                     this.wheel_history(ev, window, cx)
@@ -8085,6 +8094,13 @@ impl AppView {
     fn render_chat(&self, chat: &ChatRow, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let history = self.histories.get(&chat.id);
         let count = history.map(|h| h.messages.len()).unwrap_or(0);
+        let tail_clearance = tail_clearance_px(self.compose.is_some());
+        if self.tail_clearance.get() != tail_clearance {
+            self.tail_clearance.set(tail_clearance);
+            if count > 0 {
+                self.history_list.remeasure_items(count - 1..count);
+            }
+        }
         let chat_id = chat.id;
         let can_write = chat.kind != ChatKind::Channel || chat.can_write;
         // The pickers above the composer keep their content while closed, so
@@ -8275,13 +8291,17 @@ impl AppView {
                                     ),
                             )
                             .vertical_scrollbar(&self.history_list)
+                            // Floating overlay: the feed and its canvas continue underneath it.
                             .child(
                                 h_flex()
-                                    .w_full()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
                                     .justify_center()
                                     .px_4()
                                     .pt_2()
-                                    .pb_4()
+                                    .pb_3()
                                     .child(
                                         v_flex()
                                             .w(px(CANVAS_W))
@@ -8324,6 +8344,8 @@ impl AppView {
                                                         .items_center()
                                                         .rounded(px(14.))
                                                         .bg(cx.theme().popover)
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
                                                         .shadow_md()
                                                         .child(
                                                             Button::new("attach")

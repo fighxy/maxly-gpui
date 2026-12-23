@@ -704,6 +704,7 @@ impl AppView {
         title: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
+        ui: UiSettings,
     ) -> AppView {
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("+7 900 000-00-00"));
         let code = cx.new(|cx| InputState::new(window, cx).placeholder("Код"));
@@ -719,7 +720,6 @@ impl AppView {
         let profile_last = cx.new(|cx| InputState::new(window, cx).placeholder("Фамилия"));
         let profile_bio = cx.new(|cx| TextareaState::new(window, cx).placeholder("О себе"));
         let video_progress = cx.new(|_| VideoProgressView { progress: None });
-        let ui = UiSettings::load();
         let font_slider = cx.new(|_| {
             SliderState::new()
                 .min(f32::from(FONT_SIZE_MIN))
@@ -3557,7 +3557,7 @@ impl AppView {
         let recent = self
             .typing_sent
             .is_some_and(|(id, at)| id == chat_id && now.duration_since(at) < TYPING_EVERY);
-        if !recent && self.commands.send(UiCommand::Typing { chat_id }).is_ok() {
+        if !self.ui.ghost && !recent && self.commands.send(UiCommand::Typing { chat_id }).is_ok() {
             self.typing_sent = Some((chat_id, now));
         }
     }
@@ -3700,6 +3700,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let changed = ui != self.ui;
+        let ghost_changed = ui.ghost != self.ui.ghost;
         if !changed && !save {
             return;
         }
@@ -3712,6 +3713,21 @@ impl AppView {
                 "settings changed"
             );
             self.ui = ui;
+            if ghost_changed {
+                if self.ui.ghost {
+                    self.cancel_pending_read();
+                    self.read_check_pending = false;
+                }
+                if self
+                    .commands
+                    .send(UiCommand::SetGhost { on: self.ui.ghost })
+                    .is_err()
+                    && let Screen::Main { status, .. } = &mut self.screen
+                {
+                    *status =
+                        Some("Не удалось применить режим призрака: канал с ядром закрыт.".into());
+                }
+            }
             apply_ui(&self.ui, window, cx);
             self.history_list.remeasure();
             self.chats_list.remeasure();
@@ -4178,6 +4194,7 @@ impl AppView {
 
     /// Security notes; the actual password/2FA settings live in the official client.
     fn render_security(&self, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui;
         let muted = cx.theme().muted_foreground;
         let line = |text: &str| {
             div()
@@ -4190,6 +4207,24 @@ impl AppView {
             "security",
             SettingsPage::Security.title(),
             vec![
+                Self::group(
+                    "Приватность и присутствие",
+                    vec![
+                        Self::setting_switch(
+                            "ghost-mode",
+                            "Режим призрака",
+                            "Не передавать статус «онлайн», не ставить отметки о прочтении и не слать «печатает…»",
+                            ui.ghost,
+                            true,
+                            |ui, on| ui.ghost = on,
+                            cx,
+                        ),
+                        line(
+                            "Блокировка идёт на клиенте: фоновые сетевые сигналы не уходят даже при просмотре открытого чата. Сообщения и реакции, которые вы отправляете сами, видны собеседнику как обычно.",
+                        ),
+                    ],
+                    cx,
+                ),
                 Self::group(
                     "Защита аккаунта",
                     vec![
@@ -4513,6 +4548,9 @@ impl AppView {
     /// Runs after a frame is laid out: propose the newest visible bubble as the
     /// read mark. Already marked or pending-newer bubbles are skipped.
     fn check_read_mark(&mut self, cx: &mut Context<Self>) {
+        if self.ui.ghost {
+            return;
+        }
         let Some(chat_id) = self.shown_chat() else {
             return;
         };
@@ -4552,6 +4590,9 @@ impl AppView {
         generation: u64,
         cx: &mut Context<Self>,
     ) {
+        if self.ui.ghost {
+            return;
+        }
         if generation != self.read_gen || self.read_pending != Some((chat_id, point)) {
             return;
         }
@@ -8872,6 +8913,32 @@ impl AppView {
                             }),
                     ),
             )
+            .when(self.ui.ghost, |this| {
+                let dark = cx.theme().is_dark();
+                this.child(
+                    h_flex()
+                        .id("ghost-indicator")
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .bg(palette::brand_soft(dark))
+                        .child(
+                            Icon::new(Lucide::Shield)
+                                .size(px(14.))
+                                .text_color(palette::link(dark)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette::link(dark))
+                                .child("Призрак"),
+                        ),
+                )
+            })
             .child(
                 Button::new("chat-search")
                     .ghost()
@@ -11443,38 +11510,41 @@ impl AppView {
         }
     }
 
+    fn setting_switch(
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        on: bool,
+        enabled: bool,
+        set: fn(&mut UiSettings, bool),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .gap_4()
+            .justify_between()
+            .items_center()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(div().child(label))
+                    .child(div().text_sm().text_color(muted).child(hint)),
+            )
+            .child(
+                Switch::new(id)
+                    .checked(on)
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                        let mut ui = this.ui;
+                        set(&mut ui, *checked);
+                        this.set_ui(ui, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn render_notifications(&self, cx: &mut Context<Self>) -> Div {
         let ui = self.ui;
-        let muted = cx.theme().muted_foreground;
-        let toggle = |id: &'static str,
-                      label: &'static str,
-                      hint: &'static str,
-                      on: bool,
-                      enabled: bool,
-                      set: fn(&mut UiSettings, bool),
-                      cx: &mut Context<Self>| {
-            h_flex()
-                .gap_4()
-                .justify_between()
-                .items_center()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .child(div().child(label))
-                        .child(div().text_sm().text_color(muted).child(hint)),
-                )
-                .child(
-                    Switch::new(id)
-                        .checked(on)
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                            let mut ui = this.ui;
-                            set(&mut ui, *checked);
-                            this.set_ui(ui, window, cx);
-                        })),
-                )
-                .into_any_element()
-        };
         let tray = self.desktop.has_tray();
         Self::page(
             "notifications",
@@ -11483,7 +11553,7 @@ impl AppView {
                 Self::group(
                     "Новые сообщения",
                     vec![
-                        toggle(
+                        Self::setting_switch(
                             "notify-on",
                             "Уведомления системы",
                             "О сообщениях в чатах, которые сейчас не открыты перед вами",
@@ -11492,7 +11562,7 @@ impl AppView {
                             |ui, on| ui.notifications = on,
                             cx,
                         ),
-                        toggle(
+                        Self::setting_switch(
                             "notify-preview",
                             "Показывать текст",
                             "Выключите, чтобы в уведомлении было только название чата",
@@ -11506,7 +11576,7 @@ impl AppView {
                 ),
                 Self::group(
                     "Окно",
-                    vec![toggle(
+                    vec![Self::setting_switch(
                         "close-to-tray",
                         "Закрывать в трей",
                         if tray {

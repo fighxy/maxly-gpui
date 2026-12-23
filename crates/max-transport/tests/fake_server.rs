@@ -315,6 +315,50 @@ async fn sends_desktop_ping_on_interval() {
 }
 
 #[tokio::test]
+async fn toggling_interactive_changes_the_next_ping_on_the_wire() {
+    let cfg = TransportConfig {
+        ping_interval: Some(Duration::from_millis(30)),
+        ..TransportConfig::default()
+    };
+    let (t, _rx, mut srv) = start(cfg);
+    assert!(t.is_interactive());
+
+    let first = tokio::time::timeout(Duration::from_secs(5), srv.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.header.opcode(), Some(Opcode::Ping));
+    // capture cap1: {"interactive": true}
+    assert_eq!(&first.payload[..], b"\x81\xabinteractive\xc3");
+    srv.send(
+        Cmd::Response,
+        first.header.seq,
+        first.header.opcode,
+        0,
+        Vec::new(),
+    )
+    .await;
+
+    t.set_interactive(false);
+    assert!(!t.is_interactive());
+    let next = tokio::time::timeout(Duration::from_secs(5), srv.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.header.opcode(), Some(Opcode::Ping));
+    // Same map, now {"interactive": false} (0xc2).
+    assert_eq!(&next.payload[..], b"\x81\xabinteractive\xc2");
+    srv.send(
+        Cmd::Response,
+        next.header.seq,
+        next.header.opcode,
+        0,
+        Vec::new(),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn ping_timeout_closes_the_connection() {
     let cfg = TransportConfig {
         ping_interval: Some(Duration::from_millis(30)),

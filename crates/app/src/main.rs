@@ -88,7 +88,9 @@ fn main() {
         video::clean_temp();
     }
     let backend_started = std::time::Instant::now();
-    let backend = match Backend::start(demo, walk) {
+    // Load once so the backend's very first LOGIN/PING and the window agree on ghost mode.
+    let ui_settings = settings::UiSettings::load();
+    let backend = match Backend::start(demo, walk, ui_settings.ghost) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("cannot start the client runtime: {e}");
@@ -145,7 +147,9 @@ fn main() {
                 titlebar.title = Some(title.clone());
             }
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| AppView::new(events, commands, instance, title, window, cx))
+                cx.new(|cx| {
+                    AppView::new(events, commands, instance, title, window, cx, ui_settings)
+                })
             });
             // Since gpui-kit 0.13 `open_window` opens on a later turn of the loop and
             // returns a task; dropping it unfinished would cancel the window.

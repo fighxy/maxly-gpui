@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use max_identity::{Environment, session_init};
 use max_proto::Opcode;
 use max_proto::packets::{
@@ -55,7 +58,30 @@ impl Session {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
-        let (transport, pushes) = Transport::spawn(stream, config.transport.clone());
+        Self::start_with_interactive(
+            stream,
+            config,
+            profile,
+            env,
+            Arc::new(AtomicBool::new(config.transport.interactive)),
+        )
+        .await
+    }
+
+    /// Like [`Session::start`], sharing the caller's `interactive` flag with the
+    /// transport's `PING` loop (`SupervisorHandle::set_interactive`).
+    pub(crate) async fn start_with_interactive<S>(
+        stream: S,
+        config: &CoreConfig,
+        profile: &mut Profile,
+        env: &Environment,
+        interactive: Arc<AtomicBool>,
+    ) -> Result<Session>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (transport, pushes) =
+            Transport::spawn_with_interactive(stream, config.transport.clone(), interactive);
         let mut identity = profile.identity().clone();
         let payload = session_init(&config.version, env, &mut identity, &config.identity);
         // Persist the counter the payload carries before it leaves.

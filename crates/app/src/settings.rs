@@ -122,6 +122,8 @@ pub struct UiSettings {
     pub preview: bool,
     /// Closing the window hides it to the tray instead of quitting.
     pub close_to_tray: bool,
+    /// Ghost mode: suppress online/presence signals, automatic read marks and typing hints.
+    pub ghost: bool,
 }
 
 impl Default for UiSettings {
@@ -133,6 +135,7 @@ impl Default for UiSettings {
             notifications: true,
             preview: true,
             close_to_tray: true,
+            ghost: false,
         }
     }
 }
@@ -168,7 +171,7 @@ impl UiSettings {
                         s.font_size = n;
                     }
                 }
-                key @ ("notifications" | "preview" | "close_to_tray") => {
+                key @ ("notifications" | "preview" | "close_to_tray" | "ghost") => {
                     let on = match value.trim() {
                         "on" => true,
                         "off" => false,
@@ -177,6 +180,7 @@ impl UiSettings {
                     match key {
                         "notifications" => s.notifications = on,
                         "preview" => s.preview = on,
+                        "ghost" => s.ghost = on,
                         _ => s.close_to_tray = on,
                     }
                 }
@@ -189,13 +193,14 @@ impl UiSettings {
     /// The file text.
     pub fn render(&self) -> String {
         format!(
-            "theme={}\nfont={}\nfont_size={}\nnotifications={}\npreview={}\nclose_to_tray={}\n",
+            "theme={}\nfont={}\nfont_size={}\nnotifications={}\npreview={}\nclose_to_tray={}\nghost={}\n",
             self.theme.key(),
             self.font.key(),
             self.font_size,
             flag(self.notifications),
             flag(self.preview),
             flag(self.close_to_tray),
+            flag(self.ghost),
         )
     }
 
@@ -237,11 +242,15 @@ mod tests {
             notifications: false,
             preview: false,
             close_to_tray: false,
+            ghost: true,
         };
         assert_eq!(UiSettings::parse(&s.render()), s);
-        // Files from before the notification and font keys keep the old defaults.
+        // Files from before the notification and ghost keys keep the old defaults.
         let old = UiSettings::parse("theme=dark\nfont_size=14\n");
         assert!(old.notifications && old.preview && old.close_to_tray);
+        assert!(!old.ghost);
+        assert!(!UiSettings::default().ghost);
+        assert!(!UiSettings::parse("ghost=maybe").ghost);
         assert_eq!(old.font, FontChoice::System);
         assert_eq!(old.font_size, 14);
         assert!(

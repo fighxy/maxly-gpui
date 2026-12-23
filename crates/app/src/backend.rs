@@ -3,7 +3,7 @@
 //! same screens on made-up data without any network access.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -566,6 +566,8 @@ pub enum UiCommand {
     LoadOlder { chat_id: i64, before: i64 },
     /// Tell the server the chat is read up to `message_id`.
     MarkRead { chat_id: i64, message_id: i64 },
+    /// Switch ghost mode on/off: updates PING/LOGIN interactivity and filters passive read/typing signals.
+    SetGhost { on: bool },
     /// Load the account's active sessions.
     LoadSessions,
     /// Rename a contact for this account.
@@ -706,6 +708,7 @@ impl UiCommand {
             UiCommand::ClearCache => "clear_cache",
             UiCommand::LoadOlder { .. } => "load_older",
             UiCommand::MarkRead { .. } => "mark_read",
+            UiCommand::SetGhost { .. } => "set_ghost",
             UiCommand::LoadSessions => "load_sessions",
             UiCommand::RenameContact { .. } => "rename_contact",
             UiCommand::CreateContact { .. } => "create_contact",
@@ -1195,8 +1198,8 @@ pub struct Backend {
 
 impl Backend {
     /// Start the backend; `demo` uses made-up data and no network, `walk` steps through every
-    /// demo screen on a timer.
-    pub fn start(demo: bool, walk: bool) -> std::io::Result<Backend> {
+    /// demo screen on a timer. `initial_ghost` applies before the first `LOGIN` or `PING`.
+    pub fn start(demo: bool, walk: bool, initial_ghost: bool) -> std::io::Result<Backend> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("maxly-gpui-core")
@@ -1207,8 +1210,9 @@ impl Backend {
         if demo {
             runtime.spawn(demo_flow(ui_tx, cmd_rx, walk));
         } else {
+            let ghost = Arc::new(AtomicBool::new(initial_ghost));
             runtime.spawn(async move {
-                if let Err(e) = real_flow(ui_tx.clone(), cmd_rx).await {
+                if let Err(e) = real_flow(ui_tx.clone(), cmd_rx, ghost).await {
                     tracing::error!(
                         target: "app",
                         error = %crate::logging::redact(&e),
@@ -1224,6 +1228,13 @@ impl Backend {
             commands,
         })
     }
+}
+
+/// Whether ghost mode drops this command at the backend boundary. Only passive
+/// read/typing signals are blocked: explicit user actions (sending a message,
+/// reacting, marking a chat manually unread, logging out) still reach the server.
+fn ghost_blocks_command(cmd: &UiCommand, ghost: bool) -> bool {
+    ghost && matches!(cmd, UiCommand::MarkRead { .. } | UiCommand::Typing { .. })
 }
 
 fn settings_hash_now(slot: &Mutex<String>) -> String {
@@ -1431,7 +1442,8 @@ async fn demo_flow(
             | UiCommand::SetMuted { .. }
             | UiCommand::MarkUnread { .. }
             | UiCommand::LeaveChat(_)
-            | UiCommand::DeleteChat(_) => {}
+            | UiCommand::DeleteChat(_)
+            | UiCommand::SetGhost { .. } => {}
         }
     }
     let t = now_ms();
@@ -2135,6 +2147,7 @@ fn open_secrets(profiles: &std::path::Path) -> Arc<dyn SecretStore> {
 async fn real_flow(
     ui: UnboundedSender<UiEvent>,
     mut commands: UnboundedReceiver<UiCommand>,
+    ghost: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let root = default_profiles_dir().ok_or("no local data folder")?;
     let secrets = open_secrets(&root);
@@ -2142,9 +2155,10 @@ async fn real_flow(
     config.transport.trace = crate::trace::transport_trace();
     // Each pass is one logged-in run; logout starts the next pass at the login screens.
     loop {
+        config.transport.interactive = !ghost.load(Ordering::Relaxed);
         let profile =
             Profile::open(&root, "default", secrets.clone()).map_err(|e| e.to_string())?;
-        if !run_logged_in(profile, &config, &ui, &mut commands).await? {
+        if !run_logged_in(profile, &config, &ui, &mut commands, ghost.clone()).await? {
             return Ok(());
         }
     }
@@ -2156,6 +2170,7 @@ async fn run_logged_in(
     config: &CoreConfig,
     ui: &UnboundedSender<UiEvent>,
     commands: &mut UnboundedReceiver<UiCommand>,
+    ghost: Arc<AtomicBool>,
 ) -> Result<bool, String> {
     let env = Environment::detect();
     let config = config.clone();
@@ -2296,6 +2311,17 @@ async fn run_logged_in(
             }
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break };
+                if let UiCommand::SetGhost { on } = cmd {
+                    // Shared with Supervisor and the live PING loop: applies at once.
+                    ghost.store(on, Ordering::Relaxed);
+                    handle.set_interactive(!on);
+                    tracing::info!(target: "net", ghost = on, "ghost mode changed");
+                    continue;
+                }
+                if ghost_blocks_command(&cmd, ghost.load(Ordering::Relaxed)) {
+                    // Passive read/typing signal suppressed while ghost mode is on.
+                    continue;
+                }
                 tracing::debug!(target: "ui", command = cmd.kind(), "ui command");
                 let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
                 let (http, waiters) = (http.clone(), waiters.clone());
@@ -4973,6 +4999,53 @@ fn peer_mark(chat: &Chat, me_id: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ghost_mode_blocks_only_passive_presence_signals() {
+        assert!(ghost_blocks_command(
+            &UiCommand::MarkRead {
+                chat_id: 1,
+                message_id: 2
+            },
+            true
+        ));
+        assert!(ghost_blocks_command(
+            &UiCommand::Typing { chat_id: 1 },
+            true
+        ));
+        assert!(!ghost_blocks_command(
+            &UiCommand::MarkRead {
+                chat_id: 1,
+                message_id: 2
+            },
+            false
+        ));
+        assert!(!ghost_blocks_command(
+            &UiCommand::Typing { chat_id: 1 },
+            false
+        ));
+
+        for explicit in [
+            UiCommand::MarkUnread {
+                chat_id: 1,
+                message_id: None,
+            },
+            UiCommand::OpenChat(1),
+            UiCommand::Logout,
+            UiCommand::React {
+                chat_id: 1,
+                message_id: 2,
+                emoji: "👍".into(),
+            },
+            UiCommand::SetGhost { on: true },
+        ] {
+            assert!(
+                !ghost_blocks_command(&explicit, true),
+                "{}",
+                explicit.kind()
+            );
+        }
+    }
     use max_proto::schema::types::{ContactName, Message, Profile as ProfileT};
 
     use super::*;

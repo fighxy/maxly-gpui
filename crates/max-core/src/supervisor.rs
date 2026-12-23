@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -78,6 +80,7 @@ pub struct SupervisorHandle {
     current: Arc<Mutex<Option<Transport>>>,
     stop: CancellationToken,
     token: TokenStore,
+    interactive: Arc<AtomicBool>,
 }
 
 impl SupervisorHandle {
@@ -129,6 +132,18 @@ impl SupervisorHandle {
         Ok(())
     }
 
+    /// Set whether this session presents itself as interactive/online: flips the shared
+    /// flag used by the current transport's `PING` task immediately and by `LOGIN.interactive`
+    /// on future reconnects. Keepalive pings continue either way.
+    pub fn set_interactive(&self, interactive: bool) {
+        self.interactive.store(interactive, Ordering::Relaxed);
+    }
+
+    /// Whether the session currently reports itself as interactive/online.
+    pub fn is_interactive(&self) -> bool {
+        self.interactive.load(Ordering::Relaxed)
+    }
+
     /// Stop the supervisor and close the connection.
     pub fn stop(&self) {
         self.stop.cancel();
@@ -160,6 +175,7 @@ impl Supervisor {
             current: Arc::new(Mutex::new(None)),
             stop: CancellationToken::new(),
             token: profile.token_store(),
+            interactive: Arc::new(AtomicBool::new(config.transport.interactive)),
         };
         tokio::spawn(run(config, connector, profile, env, handle.clone(), events));
         (handle, rx)
@@ -239,15 +255,16 @@ async fn one_connection(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "transport connected"
     );
-    let session = Session::start(stream, config, profile, env).await?;
+    let session =
+        Session::start_with_interactive(stream, config, profile, env, handle.interactive.clone())
+            .await?;
     debug!(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "session ready"
     );
     let _ = events.send(CoreEvent::Connected);
-    let login = session
-        .login(&token, sync, config.transport.interactive)
-        .await?;
+    let login_flag = handle.interactive.load(Ordering::Relaxed);
+    let login = session.login(&token, sync, login_flag).await?;
     info!(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "logged in"

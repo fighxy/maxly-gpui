@@ -2346,14 +2346,32 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
             }
             row
         })
+        .chain([
+            {
+                let mut m = demo_row(
+                    chat_id * 100 + 8,
+                    true,
+                    "Документацию обновил, можно смотреть",
+                    now - 4 * 60_000,
+                    Delivery::Sent,
+                );
+                m.cid = None;
+                m
+            },
+            {
+                let mut m = demo_row(
+                    chat_id * 100 + 9,
+                    true,
+                    "Проверь, пожалуйста, перед созвоном",
+                    now - 2 * 60_000,
+                    Delivery::Sent,
+                );
+                m.cid = None;
+                m
+            },
+        ])
         .chain(std::iter::once({
-            let mut voice = demo_row(
-                chat_id * 100 + 7,
-                false,
-                "",
-                now - 2 * 60_000,
-                Delivery::Sent,
-            );
+            let mut voice = demo_row(chat_id * 100 + 7, false, "", now - 90_000, Delivery::Sent);
             voice.cid = None;
             voice.attachments = vec![Attachment::Audio {
                 audio_id: 7_001,

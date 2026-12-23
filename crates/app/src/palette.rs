@@ -122,6 +122,16 @@ pub fn chat_canvas_end(dark: bool) -> Hsla {
     }
 }
 
+/// Neutral grey of the single unread "sent/delivered" tick. Kept neutral rather than
+/// mint-tinted bubble `muted`, so it reads plainly grey next to the grey timestamp.
+pub fn tick_sent(dark: bool) -> Hsla {
+    if dark {
+        rgb(0x94a3b8).into()
+    } else {
+        rgb(0x6b7280).into()
+    }
+}
+
 /// A link or blue text accent: readable on both light and dark bubbles (WCAG >= 4.5).
 pub fn link(dark: bool) -> Hsla {
     if dark {

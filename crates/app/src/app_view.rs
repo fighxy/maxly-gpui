@@ -354,6 +354,51 @@ struct LottieClip {
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
 
+/// Delivery indicator on our own bubbles: nothing while sending, a grey single tick once the
+/// server accepted it, and a blue double tick once the peer read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryTick {
+    None,
+    Sent,
+    Read,
+}
+
+fn delivery_tick(out: bool, delivery: Delivery, read: bool) -> DeliveryTick {
+    match delivery {
+        Delivery::Sent if out && read => DeliveryTick::Read,
+        Delivery::Sent if out => DeliveryTick::Sent,
+        _ => DeliveryTick::None,
+    }
+}
+
+// Compact custom vector geometry with almost no empty viewBox margin, so a double tick
+// takes ~15.5 px width instead of two wide font glyphs (~20+ px). Corners align on y=9.25.
+const TICK_SINGLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12.8 11.5" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1.15 5.85 L4.55 9.25 L11.65 2.25"/></svg>"#;
+const TICK_DOUBLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 11.5" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7.6 7.05 L9.8 9.25 L16.8 2.25"/><path d="M1.2 5.85 L4.6 9.25 L11.6 2.25"/></svg>"#;
+
+/// Render the vector tick icon tinted grey (sent) or blue (read).
+fn delivery_tick_icon(tick: DeliveryTick, dark: bool) -> AnyElement {
+    match tick {
+        DeliveryTick::None => div().into_any_element(),
+        DeliveryTick::Sent => svg()
+            .data(TICK_SINGLE_SVG)
+            .w(px(12.))
+            .h(px(10.8))
+            .mt(px(-2.))
+            .flex_shrink_0()
+            .text_color(palette::tick_sent(dark))
+            .into_any_element(),
+        DeliveryTick::Read => svg()
+            .data(TICK_DOUBLE_SVG)
+            .w(px(15.5))
+            .h(px(9.9))
+            .mt(px(-2.))
+            .flex_shrink_0()
+            .text_color(palette::link(dark))
+            .into_any_element(),
+    }
+}
+
 /// Maximum width and height of a link-card cover image, px. The image also gets
 /// this explicit `aspect_ratio`: GPUI otherwise substitutes the decoded image's
 /// intrinsic ratio into the layout style, which can override the box height and
@@ -5865,18 +5910,19 @@ impl AppView {
         bars
     }
 
-    /// Time, "edited", delivery checks and status for the bottom-right corner of a bubble.
+    /// Time, "edited", delivery tick and status for the bottom-right corner of a bubble.
     fn bubble_meta(
         m: &MessageRow,
         read: bool,
-        checks: &str,
         status: &str,
         dark: bool,
         muted: Hsla,
         cx: &App,
     ) -> Div {
+        let tick = delivery_tick(m.out, m.delivery, read);
         h_flex()
             .flex_shrink_0()
+            .h(px(16.))
             .items_center()
             .gap_1()
             .child(div().text_xs().text_color(muted).child(format!(
@@ -5884,13 +5930,8 @@ impl AppView {
                 if m.edited { "изменено · " } else { "" },
                 clock(m.time)
             )))
-            .when(!checks.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(if read { palette::link(dark) } else { muted })
-                        .child(checks.to_string()),
-                )
+            .when(tick != DeliveryTick::None, |this| {
+                this.child(delivery_tick_icon(tick, dark))
             })
             .when(!status.is_empty(), |this| {
                 this.child(
@@ -7759,11 +7800,6 @@ impl AppView {
         let album_width = album.as_ref().map(|(w, _)| *w);
         let cards = self.share_cards(m);
         let read = m.out && m.time <= peer_mark;
-        let checks = match m.delivery {
-            Delivery::Sent if m.out && read => "✓✓",
-            Delivery::Sent if m.out => "✓",
-            _ => "",
-        };
         let status = match m.delivery {
             Delivery::Pending => "отправка…",
             Delivery::Failed => "не отправлено",
@@ -7800,98 +7836,100 @@ impl AppView {
                 })
                 .map(|a| {
                     let meta = voice_only.then(|| {
-                        Self::bubble_meta(m, read, checks, status, dark, bpal.muted, cx)
-                            .into_any_element()
+                        Self::bubble_meta(m, read, status, dark, bpal.muted, cx).into_any_element()
                     });
                     self.attachment_view(chat_id, m, a, meta, window, cx)
                 }),
         );
         // With an album the caption wraps at the album's width, as in other messengers.
         let max_w = album_width.map_or(540., |w| w + 24.);
-        let bubble =
-            v_flex()
-                .max_w(px(max_w))
-                .px(px(12.))
-                .py(px(8.))
-                .gap(px(3.))
-                .rounded(px(14.))
-                .bg(bpal.bg)
-                .text_color(bpal.fg)
-                .border_1()
-                .border_color(bpal.border)
-                .when(m.delivery == Delivery::Failed, |this| {
-                    this.border_1().border_color(cx.theme().danger)
-                })
-                .when(show_sender, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(bpal.accent)
-                            .child(m.sender.clone()),
-                    )
-                })
-                .when_some(m.forwarded.clone(), |this, from| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .italic()
-                            .text_color(bpal.muted)
-                            .child(format!("Переслано от {from}")),
-                    )
-                })
-                .when_some(m.reply.clone(), |this, q| {
-                    this.child(
-                        v_flex()
-                            .pl_2()
-                            .border_l_2()
-                            .border_color(accent)
-                            .max_w(px(496.))
-                            .child(div().text_xs().font_semibold().text_color(accent).child(
-                                if q.sender.is_empty() {
-                                    "Сообщение".to_string()
-                                } else {
-                                    q.sender
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(bpal.muted)
-                                    .truncate()
-                                    .child(q.text),
-                            ),
-                    )
-                })
-                .children(attachments)
-                .when(plain_short, |this| {
-                    this.child(
-                        h_flex()
-                            .gap_2()
-                            .items_end()
-                            .child(self.rich_text(m, message_key, cx))
-                            .child(Self::bubble_meta(
-                                m, read, checks, status, dark, bpal.muted, cx,
-                            )),
-                    )
-                })
-                .when(!plain_short && !m.text.is_empty(), |this| {
-                    this.child(self.rich_text(m, message_key, cx))
-                })
-                .children(
-                    cards
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
+        let bubble = v_flex()
+            .max_w(px(max_w))
+            .px(px(12.))
+            .pt(px(8.))
+            .pb(px(5.))
+            .gap(px(3.))
+            .rounded(px(14.))
+            .bg(bpal.bg)
+            .text_color(bpal.fg)
+            .border_1()
+            .border_color(bpal.border)
+            .when(m.delivery == Delivery::Failed, |this| {
+                this.border_1().border_color(cx.theme().danger)
+            })
+            .when(show_sender, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(bpal.accent)
+                        .child(m.sender.clone()),
                 )
-                .when(!plain_short && !voice_only, |this| {
-                    this.child(h_flex().w_full().justify_end().items_center().child(
-                        Self::bubble_meta(m, read, checks, status, dark, bpal.muted, cx),
-                    ))
-                })
-                .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
-                    this.child(self.reaction_row(chat_id, m, message_key, window, cx))
-                });
+            })
+            .when_some(m.forwarded.clone(), |this, from| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .italic()
+                        .text_color(bpal.muted)
+                        .child(format!("Переслано от {from}")),
+                )
+            })
+            .when_some(m.reply.clone(), |this, q| {
+                this.child(
+                    v_flex()
+                        .pl_2()
+                        .border_l_2()
+                        .border_color(accent)
+                        .max_w(px(496.))
+                        .child(div().text_xs().font_semibold().text_color(accent).child(
+                            if q.sender.is_empty() {
+                                "Сообщение".to_string()
+                            } else {
+                                q.sender
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(bpal.muted)
+                                .truncate()
+                                .child(q.text),
+                        ),
+                )
+            })
+            .children(attachments)
+            .when(plain_short, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(self.rich_text(m, message_key, cx))
+                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
+                )
+            })
+            .when(!plain_short && !m.text.is_empty(), |this| {
+                this.child(self.rich_text(m, message_key, cx))
+            })
+            .children(
+                cards
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
+            )
+            .when(!plain_short && !voice_only, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .mt(px(-1.))
+                        .justify_end()
+                        .items_center()
+                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
+                )
+            })
+            .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
+                this.child(self.reaction_row(chat_id, m, message_key, window, cx))
+            });
         let key = message_key;
         // The row under the mouse, and the row whose menu is open, are tinted across the width.
         let highlight = cx.theme().foreground.opacity(0.06);
@@ -12773,5 +12811,38 @@ mod notification_tests {
         let long = notification_text(&dialog, &msg("", &"я".repeat(500)), true).1;
         assert_eq!(long.chars().count(), 200);
         assert!(long.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod delivery_tick_tests {
+    use super::{Delivery, DeliveryTick, delivery_tick};
+
+    #[test]
+    fn ticks_only_on_outgoing_server_confirmed_messages() {
+        assert_eq!(
+            delivery_tick(false, Delivery::Sent, false),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(false, Delivery::Sent, true),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Pending, false),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Failed, false),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Sent, false),
+            DeliveryTick::Sent
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Sent, true),
+            DeliveryTick::Read
+        );
     }
 }

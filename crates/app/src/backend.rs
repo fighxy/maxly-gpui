@@ -1890,8 +1890,7 @@ async fn demo_flow(
                 });
             }
             UiCommand::FetchLottie(url) => {
-                let bytes =
-                    (url == "demo://lottie/pulse").then(|| bytes::Bytes::from(max_lottie::PULSE));
+                let bytes = demo_lottie_bytes(&url);
                 let _ = ui.send(match bytes {
                     Some(bytes) => UiEvent::Lottie { url, bytes },
                     None => UiEvent::LottieFailed { url },
@@ -2183,16 +2182,37 @@ fn demo_sessions(now: i64, only_current: bool) -> Vec<SessionRow> {
 }
 
 fn demo_animoji() -> Vec<max_core::assets::AnimojiFace> {
-    ["👋", "🔥", "😂", "❤️"]
-        .into_iter()
-        .enumerate()
-        .map(|(i, emoji)| max_core::assets::AnimojiFace {
-            id: i64::try_from(i).unwrap_or(0) + 1,
-            set_id: Some(1),
-            emoji: emoji.to_string(),
-            lottie_url: "demo://lottie/pulse".into(),
-        })
-        .collect()
+    [
+        ("👋", "demo://lottie/pulse"),
+        ("🔥", "demo://lottie/ember"),
+        ("😂", "demo://lottie/leaf"),
+        ("❤️", "demo://lottie/berry"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (emoji, lottie_url))| max_core::assets::AnimojiFace {
+        id: i64::try_from(i).unwrap_or(0) + 1,
+        set_id: Some(1),
+        emoji: emoji.to_string(),
+        lottie_url: lottie_url.to_string(),
+    })
+    .collect()
+}
+
+/// Distinct colored and differently paced pulse clips so the demo shows real
+/// per-clip timing and channel order, not four copies of one blue dot.
+fn demo_lottie_bytes(url: &str) -> Option<bytes::Bytes> {
+    let (fill, fr) = match url {
+        "demo://lottie/pulse" => return Some(bytes::Bytes::from(max_lottie::PULSE)),
+        "demo://lottie/ember" => ("[0.95,0.3,0.15,1]", 24),
+        "demo://lottie/leaf" => ("[0.2,0.8,0.35,1]", 30),
+        "demo://lottie/berry" => ("[0.8,0.2,0.55,1]", 60),
+        _ => return None,
+    };
+    let json = max_lottie::PULSE
+        .replace("[0.12,0.45,0.95,1]", fill)
+        .replace("\"fr\":30", &format!("\"fr\":{fr}"));
+    Some(bytes::Bytes::from(json.into_bytes()))
 }
 
 fn demo_row(id: i64, out: bool, text: &str, time: i64, delivery: Delivery) -> MessageRow {
@@ -2595,6 +2615,9 @@ async fn run_logged_in(
     let http =
         Http::new(&CoreConfig::default().version.http_user_agent()).map_err(|e| e.to_string())?;
     let waiters: Arc<std::sync::Mutex<FileWaiters>> = Arc::default();
+    // Bound concurrent Lottie downloads: a catalog open queues up to a hundred
+    // files and must not open a hundred sockets at once.
+    let lottie_downloads = Arc::new(tokio::sync::Semaphore::new(4));
     let settings_hash = Arc::new(Mutex::new(String::new()));
     loop {
         tokio::select! {
@@ -3523,7 +3546,9 @@ async fn run_logged_in(
                             }
                         }
                         let cache = cache.clone();
+                        let lottie_downloads = lottie_downloads.clone();
                         tokio::spawn(async move {
+                            let _permit = lottie_downloads.acquire_owned().await.ok();
                             let _ = ui.send(match http.download(&url, MAX_LOTTIE_DOWNLOAD).await {
                                 Ok(bytes) if looks_like_lottie(&bytes) => {
                                     if let Some(cache) = &cache {

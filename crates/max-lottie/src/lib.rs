@@ -34,8 +34,41 @@ pub fn render_frame(json: &[u8], index: u32, size: u32) -> Option<Vec<u8>> {
     frames.pop()
 }
 
+/// A rasterized animation and the wall-clock length of one loop.
+pub struct LottieRender {
+    /// Tightly packed straight BGRA pixels for each frame.
+    pub frames: Vec<Vec<u8>>,
+    /// Wall-clock length of one full loop, from the file's own timing.
+    pub duration_ms: u32,
+}
+
+/// Every frame of `json` plus its real loop duration reported by ThorVG.
+pub fn render_clip(json: &[u8], size: u32) -> Option<LottieRender> {
+    let (frames, duration_ms) = render_inner(json, size, None)?;
+    Some(LottieRender {
+        frames,
+        duration_ms,
+    })
+}
+
+/// Frame index shown after `elapsed_ms` milliseconds of playback. The position
+/// comes from time rather than counting timer ticks, so a delayed timer never
+/// slows the clip down or makes it drift out of sync.
+pub fn frame_at(duration_ms: u32, count: u32, elapsed_ms: u64) -> u32 {
+    if duration_ms == 0 || count == 0 {
+        return 0;
+    }
+    let phase = elapsed_ms % u64::from(duration_ms);
+    let index = phase * u64::from(count) / u64::from(duration_ms);
+    u32::try_from(index).unwrap_or(u32::MAX).min(count - 1)
+}
+
 /// Every frame of `json`, loaded once. `only` draws that single frame instead.
 pub fn render_frames(json: &[u8], size: u32, only: Option<u32>) -> Option<Vec<Vec<u8>>> {
+    render_inner(json, size, only).map(|(frames, _)| frames)
+}
+
+fn render_inner(json: &[u8], size: u32, only: Option<u32>) -> Option<(Vec<Vec<u8>>, u32)> {
     if size == 0 || json.is_empty() {
         return None;
     }
@@ -59,6 +92,13 @@ pub fn render_frames(json: &[u8], size: u32, only: Option<u32>) -> Option<Vec<Ve
         anim.picture_mut().set_size(size as f32, size as f32).ok()?;
         let total = anim.total_frame().unwrap_or(1.0).max(1.0);
         let count = total.floor().max(1.0) as u32;
+        let duration_ms = anim
+            .duration()
+            .ok()
+            .filter(|sec| sec.is_finite() && *sec > 0.0)
+            .map(|sec| (sec * 1000.0).round() as u32)
+            .unwrap_or_else(|| count.saturating_mul(1000) / 30)
+            .max(1);
         let start = only.unwrap_or(0).min(count - 1);
         let end = only.map_or(count, |_| start + 1);
         let mut frames = Vec::with_capacity((end - start) as usize);
@@ -73,7 +113,7 @@ pub fn render_frames(json: &[u8], size: u32, only: Option<u32>) -> Option<Vec<Ve
             frames.push(straight_bgra(&buffer));
         }
         drop(canvas);
-        Some(frames)
+        Some((frames, duration_ms))
     })
 }
 
@@ -132,5 +172,25 @@ mod tests {
             pixel[0] > pixel[2],
             "blue is the first byte, red the third, got {pixel:?}"
         );
+    }
+
+    #[test]
+    fn clip_reports_its_real_duration_and_maps_time_to_frames() {
+        let clip = render_clip(PULSE.as_bytes(), 32).expect("clip");
+        assert_eq!(clip.frames.len(), 30);
+        assert!(
+            (990..=1010).contains(&clip.duration_ms),
+            "30 frames at 30 fps last about a second, got {} ms",
+            clip.duration_ms
+        );
+        assert_eq!(frame_at(1000, 30, 0), 0);
+        assert_eq!(frame_at(1000, 30, 33), 0);
+        assert_eq!(frame_at(1000, 30, 34), 1);
+        assert_eq!(frame_at(1000, 30, 500), 15);
+        assert_eq!(frame_at(1000, 30, 999), 29);
+        assert_eq!(frame_at(1000, 30, 1000), 0, "loops back to the start");
+        assert_eq!(frame_at(1000, 30, 1534), 16);
+        assert_eq!(frame_at(0, 30, 10), 0);
+        assert_eq!(frame_at(1000, 0, 10), 0);
     }
 }

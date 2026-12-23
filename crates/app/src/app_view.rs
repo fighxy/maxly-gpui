@@ -1,10 +1,11 @@
 //! The window content: login screens and the main view, driven by backend events.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::{MotionReveal, MotionStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -341,7 +342,12 @@ enum ImageState {
 
 /// A Lottie emoji while it loads and after its frames are known.
 enum LottieState {
+    /// Downloading the Lottie JSON.
     Loading,
+    /// JSON received and waiting for a rasterization worker.
+    Queued,
+    /// A worker is drawing this clip right now.
+    Rendering,
     Ready(LottieClip),
     Failed,
 }
@@ -349,12 +355,53 @@ enum LottieState {
 /// One animated emoji. Every frame is rasterized off the UI thread before it is shown.
 struct LottieClip {
     frames: u32,
-    index: u32,
+    duration_ms: u32,
     cache: Vec<Arc<RenderImage>>,
+    bytes: usize,
+    started: Instant,
+    last_used: Cell<Instant>,
+    shown_ix: Cell<u32>,
+}
+
+impl LottieClip {
+    fn frame(&self, now: Instant) -> Option<Arc<RenderImage>> {
+        let ix = self.frame_ix(now) as usize;
+        self.cache.get(ix).or_else(|| self.cache.first()).cloned()
+    }
+
+    fn frame_ix(&self, now: Instant) -> u32 {
+        let elapsed = u64::try_from(now.saturating_duration_since(self.started).as_millis())
+            .unwrap_or(u64::MAX);
+        max_lottie::frame_at(self.duration_ms, self.frames, elapsed)
+    }
+
+    fn frame_delay_ms(&self) -> u64 {
+        if self.frames <= 1 {
+            return 80;
+        }
+        // A 28px emoji reads smoothly at 30 fps; faster redraws mostly burn CPU
+        // on rebuilding the window. Playback speed itself stays exact.
+        (u64::from(self.duration_ms) / u64::from(self.frames)).clamp(33, 80)
+    }
+}
+
+/// Oldest recently unused clip that is not on screen right now.
+fn oldest_lru_key<'a>(
+    items: impl Iterator<Item = (&'a str, Instant)>,
+    protected: &HashSet<String>,
+) -> Option<String> {
+    items
+        .filter(|(url, _)| !protected.contains(*url))
+        .min_by_key(|(_, used)| *used)
+        .map(|(url, _)| url.to_string())
 }
 
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
+/// At most two ThorVG rasterizations run at once, whatever the catalog size.
+const LOTTIE_RENDER_JOBS: usize = 2;
+/// Pixel memory kept for animated emoji (about 5,300 frames of 48×48 BGRA).
+const LOTTIE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Delivery indicator on our own bubbles: nothing while sending, a grey single tick once the
 /// server accepted it, and a blue double tick once the peer read it.
@@ -539,8 +586,14 @@ pub struct AppView {
     shown_sensitive: HashSet<String>,
     /// Lottie emoji, keyed by the file address.
     lotties: HashMap<String, LottieState>,
-    /// A timer is advancing the Lottie frames.
+    /// A timer is redrawing visible Lottie clips.
     lottie_clock: bool,
+    lottie_clock_gen: u64,
+    /// Bumped when the session resets so stale worker results are dropped.
+    lottie_session: u64,
+    lottie_queue: VecDeque<(String, bytes::Bytes)>,
+    lottie_rendering: usize,
+    lottie_bytes: usize,
     /// Emoji a chat offers. Missing means the usual plate.
     reaction_choices: HashMap<i64, Vec<String>>,
     /// The message whose reaction plate is open (chat, message).
@@ -1038,6 +1091,11 @@ impl AppView {
             shown_sensitive: HashSet::new(),
             lotties: HashMap::new(),
             lottie_clock: false,
+            lottie_clock_gen: 0,
+            lottie_session: 0,
+            lottie_queue: VecDeque::new(),
+            lottie_rendering: 0,
+            lottie_bytes: 0,
             reaction_choices: HashMap::new(),
             reaction_picker: None,
             reaction_people: None,
@@ -1341,24 +1399,22 @@ impl AppView {
                 self.reaction_people = Some((message_id, people));
             }
             UiEvent::Lottie { url, bytes } => {
-                let json = bytes.to_vec();
-                let url_done = url.clone();
-                cx.spawn(async move |this, cx| {
-                    let rendered = cx
-                        .background_executor()
-                        .spawn(async move { max_lottie::render_frames(&json, LOTTIE_PX, None) })
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.store_lottie(url_done, rendered);
-                        view.ensure_lottie_clock(cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                // Ignore late files after a logout or for clips already handled.
+                if matches!(self.lotties.get(&url), Some(LottieState::Loading)) {
+                    self.lottie_queue.push_back((url.clone(), bytes));
+                    self.lotties.insert(url, LottieState::Queued);
+                    self.pump_lottie_renders(cx);
+                }
             }
             UiEvent::LottieFailed { url } => {
                 tracing::debug!(target: "net", "lottie failed");
-                self.lotties.insert(url, LottieState::Failed);
+                if matches!(
+                    self.lotties.get(&url),
+                    Some(LottieState::Loading | LottieState::Queued | LottieState::Rendering)
+                ) {
+                    self.lottie_queue.retain(|(queued, _)| queued != &url);
+                    self.lotties.insert(url, LottieState::Failed);
+                }
             }
             UiEvent::AnimojiCatalog(faces) => {
                 let urls = faces.iter().map(|face| face.lottie_url.clone());
@@ -1470,6 +1526,11 @@ impl AppView {
                 self.shown_sensitive.clear();
                 self.lotties.clear();
                 self.lottie_clock = false;
+                self.lottie_clock_gen = self.lottie_clock_gen.wrapping_add(1);
+                self.lottie_session = self.lottie_session.wrapping_add(1);
+                self.lottie_queue.clear();
+                self.lottie_rendering = 0;
+                self.lottie_bytes = 0;
                 self.reaction_choices.clear();
                 self.reaction_picker = None;
                 self.reaction_people = None;
@@ -2158,7 +2219,7 @@ impl AppView {
     /// the reader scrolls; every message is requested at most once per content
     /// version (`History::prepared`, cleared on an edit or a history reload).
     fn prefetch_media(&mut self, chat_id: i64, ix: usize) {
-        let (keys, images, links, lotties) = {
+        let (keys, images, links, lotties, window_lotties) = {
             let Some(history) = self.histories.get(&chat_id) else {
                 return;
             };
@@ -2171,27 +2232,37 @@ impl AppView {
             let Some(window) = history.messages.get(start..end) else {
                 return;
             };
+            // Lottie also checks outside `prepared`: a clip evicted from RAM by
+            // the memory budget is fetched again (from disk cache) when scrolled back.
+            let window_lotties: Vec<String> = window.iter().flat_map(lottie_urls).collect();
             if window
                 .iter()
                 .all(|m| history.prepared.contains(&row_key(m)))
             {
-                return;
-            }
-            let mut keys = Vec::new();
-            let mut images = Vec::new();
-            let mut links = Vec::new();
-            let mut lotties = Vec::new();
-            for message in window {
-                let key = row_key(message);
-                if history.prepared.contains(&key) {
-                    continue;
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    window_lotties,
+                )
+            } else {
+                let mut keys = Vec::new();
+                let mut images = Vec::new();
+                let mut links = Vec::new();
+                let mut lotties = Vec::new();
+                for message in window {
+                    let key = row_key(message);
+                    if history.prepared.contains(&key) {
+                        continue;
+                    }
+                    keys.push(key);
+                    images.extend(image_urls(message));
+                    links.extend(uncovered_max_links(message));
+                    lotties.extend(lottie_urls(message));
                 }
-                keys.push(key);
-                images.extend(image_urls(message));
-                links.extend(uncovered_max_links(message));
-                lotties.extend(lottie_urls(message));
+                (keys, images, links, lotties, window_lotties)
             }
-            (keys, images, links, lotties)
         };
         if let Some(history) = self.histories.get_mut(&chat_id) {
             history.prepared.extend(keys);
@@ -2199,6 +2270,7 @@ impl AppView {
         self.request_images(images);
         self.request_link_previews(links);
         self.request_lotties(lotties);
+        self.request_lotties(window_lotties);
     }
 
     /// Re-ask images that failed earlier (e.g. while offline or on a flaky CDN), once per
@@ -2243,124 +2315,224 @@ impl AppView {
     }
 
     fn request_lotties(&mut self, urls: impl IntoIterator<Item = String>) {
-        let urls: Vec<String> = urls
-            .into_iter()
-            .filter(|url| !self.lotties.contains_key(url))
-            .collect();
         for url in urls {
+            if self.lotties.contains_key(&url) {
+                continue;
+            }
             self.lotties.insert(url.clone(), LottieState::Loading);
             let _ = self.commands.send(UiCommand::FetchLottie(url));
         }
     }
 
+    /// Rasterize queued clips a couple at a time instead of all at once.
+    fn pump_lottie_renders(&mut self, cx: &mut Context<Self>) {
+        while self.lottie_rendering < LOTTIE_RENDER_JOBS {
+            let Some((url, bytes)) = self.lottie_queue.pop_front() else {
+                break;
+            };
+            if !matches!(self.lotties.get(&url), Some(LottieState::Queued)) {
+                continue;
+            }
+            self.lotties.insert(url.clone(), LottieState::Rendering);
+            self.lottie_rendering += 1;
+            let session = self.lottie_session;
+            let url_done = url.clone();
+            cx.spawn(async move |this, cx| {
+                let rendered = cx
+                    .background_executor()
+                    .spawn(async move { max_lottie::render_clip(&bytes, LOTTIE_PX) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.lottie_session != session {
+                        return;
+                    }
+                    view.lottie_rendering = view.lottie_rendering.saturating_sub(1);
+                    view.store_lottie(url_done, rendered);
+                    view.pump_lottie_renders(cx);
+                    view.ensure_lottie_clock(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     /// Keep a fully rasterized emoji. A file ThorVG cannot draw stays the plain character.
-    fn store_lottie(&mut self, url: String, rendered: Option<Vec<Vec<u8>>>) {
-        let Some(rendered) = rendered.filter(|frames| !frames.is_empty()) else {
+    fn store_lottie(&mut self, url: String, rendered: Option<max_lottie::LottieRender>) {
+        if !matches!(self.lotties.get(&url), Some(LottieState::Rendering)) {
+            return;
+        }
+        let Some(rendered) = rendered.filter(|clip| !clip.frames.is_empty()) else {
             // Do not serve these bytes from the disk cache again on the next run.
             let _ = self.commands.send(UiCommand::EvictLottie(url.clone()));
             self.lotties.insert(url, LottieState::Failed);
             return;
         };
-        let mut cache = Vec::with_capacity(rendered.len());
-        for rgba in rendered {
+        let mut cache = Vec::with_capacity(rendered.frames.len());
+        let mut bytes = 0usize;
+        for rgba in rendered.frames {
+            let len = rgba.len();
             let Some(buffer) = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
                 LOTTIE_PX, LOTTIE_PX, rgba,
             ) else {
+                let _ = self.commands.send(UiCommand::EvictLottie(url.clone()));
                 self.lotties.insert(url, LottieState::Failed);
                 return;
             };
+            bytes += len;
             cache.push(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])));
         }
         let frames = u32::try_from(cache.len()).unwrap_or(u32::MAX);
+        let now = Instant::now();
+        self.lottie_bytes = self.lottie_bytes.saturating_add(bytes);
         self.lotties.insert(
             url,
             LottieState::Ready(LottieClip {
                 frames,
-                index: 0,
+                duration_ms: rendered.duration_ms,
                 cache,
+                bytes,
+                started: now,
+                last_used: Cell::new(now),
+                shown_ix: Cell::new(0),
             }),
         );
+        self.evict_lottie_overflow();
+    }
+
+    /// Drop the least recently shown clips once rasterized pixels pass the RAM budget.
+    /// Disk cache keeps the files, and `prefetch_media` asks for them on the next scroll.
+    fn evict_lottie_overflow(&mut self) {
+        if self.lottie_bytes <= LOTTIE_CACHE_BYTES {
+            return;
+        }
+        let protected: HashSet<String> = self.visible_lottie_urls().into_iter().collect();
+        while self.lottie_bytes > LOTTIE_CACHE_BYTES {
+            let victim = oldest_lru_key(
+                self.lotties.iter().filter_map(|(url, state)| match state {
+                    LottieState::Ready(clip) => Some((url.as_str(), clip.last_used.get())),
+                    _ => None,
+                }),
+                &protected,
+            );
+            let Some(victim) = victim else { break };
+            if let Some(LottieState::Ready(clip)) = self.lotties.remove(&victim) {
+                self.lottie_bytes = self.lottie_bytes.saturating_sub(clip.bytes);
+            }
+        }
     }
 
     fn ensure_lottie_clock(&mut self, cx: &mut Context<Self>) {
         if self.lottie_clock {
             return;
         }
-        let playing = self
-            .lotties
-            .values()
-            .any(|state| matches!(state, LottieState::Ready(clip) if clip.frames > 1));
-        if !playing {
+        let Some(first_delay) = self.lottie_tick_interval() else {
             return;
-        }
+        };
         self.lottie_clock = true;
+        self.lottie_clock_gen = self.lottie_clock_gen.wrapping_add(1);
+        let clock_gen = self.lottie_clock_gen;
+        tracing::debug!(target: "lottie", "lottie clock started");
         cx.spawn(async move |this, cx| {
+            let mut delay = first_delay;
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(50))
-                    .await;
-                let keep = this.update(cx, |view, cx| {
-                    let mut playing = false;
-                    for state in view.lotties.values_mut() {
-                        if let LottieState::Ready(clip) = state
-                            && clip.frames > 1
-                        {
-                            clip.index = (clip.index + 1) % clip.frames;
-                            playing = true;
-                        }
+                cx.background_executor().timer(delay).await;
+                let next = this.update(cx, |view, cx| {
+                    if view.lottie_clock_gen != clock_gen {
+                        return None;
                     }
-                    // A frame that is not on screen does not need a new draw.
-                    // Scrolling stays on the list's own path instead of rebuilding the window.
-                    if playing && view.lottie_visible() {
+                    // Frame position comes from elapsed time, not from tick count;
+                    // redraw only when a visible clip actually advanced a frame.
+                    let (next, changed) = view.poll_lottie_frames(Instant::now(), true);
+                    if changed {
                         cx.notify();
                     }
-                    playing
+                    next
                 });
-                if !keep.unwrap_or(false) {
-                    break;
+                match next {
+                    Ok(Some(next_delay)) => delay = next_delay,
+                    _ => break,
                 }
             }
-            let _ = this.update(cx, |view, _| view.lottie_clock = false);
+            let _ = this.update(cx, |view, _| {
+                if view.lottie_clock_gen == clock_gen {
+                    view.lottie_clock = false;
+                    tracing::debug!(target: "lottie", "lottie clock stopped");
+                }
+            });
         })
         .detach();
     }
 
-    /// Whether a playing emoji is actually on screen. The clock still advances hidden
-    /// frames, but it does not ask the window to draw them.
-    fn lottie_visible(&self) -> bool {
-        if !self.window_active || self.viewer.is_some() {
-            return false;
+    /// Frame interval of the fastest visible clip, or `None` when nothing playing is on screen.
+    fn lottie_tick_interval(&self) -> Option<Duration> {
+        self.poll_lottie_frames(Instant::now(), false).0
+    }
+
+    fn poll_lottie_frames(&self, now: Instant, mark_drawn: bool) -> (Option<Duration>, bool) {
+        let mut delay: Option<u64> = None;
+        let mut changed = false;
+        for url in self.visible_lottie_urls() {
+            if let Some(LottieState::Ready(clip)) = self.lotties.get(&url)
+                && clip.frames > 1
+            {
+                let ms = clip.frame_delay_ms();
+                delay = Some(delay.map_or(ms, |d: u64| d.min(ms)));
+                if mark_drawn {
+                    let ix = clip.frame_ix(now);
+                    if clip.shown_ix.get() != ix {
+                        clip.shown_ix.set(ix);
+                        changed = true;
+                    }
+                }
+            }
         }
+        (delay.map(Duration::from_millis), changed)
+    }
+
+    fn visible_lottie_urls(&self) -> Vec<String> {
+        if !matches!(self.screen, Screen::Main { .. })
+            || !self.window_active
+            || self.viewer.is_some()
+            || self.video.is_some()
+            || self.section != Section::Chats
+        {
+            return Vec::new();
+        }
+        let mut urls = Vec::new();
         if self.emoji_open
             && !self.picker_stickers
-            && self.animoji.as_ref().is_some_and(|faces| {
+            && let Some(faces) = self.animoji.as_ref()
+        {
+            urls.extend(
                 faces
                     .iter()
-                    .any(|face| self.lottie_playing(&face.lottie_url))
-            })
+                    .map(|face| face.lottie_url.clone())
+                    .filter(|url| self.lottie_playing(url)),
+            );
+        }
+        if let Some(chat_id) = self.history_for
+            && let Some(history) = self.histories.get(&chat_id)
         {
-            return true;
+            let count = history.messages.len();
+            if count > 0 {
+                let top = self.history_list.logical_scroll_top().item_ix;
+                let start = if top >= count {
+                    count.saturating_sub(16)
+                } else {
+                    top.saturating_sub(2)
+                };
+                let end = (start + 24).min(count);
+                for message in &history.messages[start..end] {
+                    urls.extend(
+                        lottie_urls(message)
+                            .into_iter()
+                            .filter(|url| self.lottie_playing(url)),
+                    );
+                }
+            }
         }
-        let Some(chat_id) = self.history_for else {
-            return false;
-        };
-        let Some(history) = self.histories.get(&chat_id) else {
-            return false;
-        };
-        let count = history.messages.len();
-        if count == 0 {
-            return false;
-        }
-        let top = self.history_list.logical_scroll_top().item_ix;
-        let start = if top >= count {
-            count.saturating_sub(16)
-        } else {
-            top.saturating_sub(2)
-        };
-        let end = (start + 24).min(count);
-        history.messages[start..end]
-            .iter()
-            .any(|m| lottie_urls(m).iter().any(|url| self.lottie_playing(url)))
+        urls
     }
 
     fn lottie_playing(&self, url: &str) -> bool {
@@ -7105,8 +7277,12 @@ impl AppView {
     }
 
     fn animoji_view(&self, url: &str, fallback: &str) -> AnyElement {
+        let now = Instant::now();
         let frame = self.lotties.get(url).and_then(|state| match state {
-            LottieState::Ready(clip) => clip.cache.get(clip.index as usize).cloned(),
+            LottieState::Ready(clip) => {
+                clip.last_used.set(now);
+                clip.frame(now)
+            }
             _ => None,
         });
         match frame {
@@ -13562,6 +13738,7 @@ impl Render for AppView {
             let _ = window.drop_image(image);
         }
         self.sync_unread(window);
+        self.ensure_lottie_clock(cx);
         let body: AnyElement = match &self.screen {
             Screen::Status(s) => Self::centered(
                 v_flex()
@@ -13756,5 +13933,64 @@ mod delivery_tick_tests {
             delivery_tick(true, Delivery::Sent, true),
             DeliveryTick::Read
         );
+    }
+}
+
+#[cfg(test)]
+mod lottie_cache_tests {
+    use super::{LottieClip, oldest_lru_key};
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn lru_evicts_oldest_unprotected_clip() {
+        let t0 = Instant::now();
+        let items = [
+            ("fresh", t0),
+            ("protected-old", t0 - Duration::from_secs(30)),
+            ("old", t0 - Duration::from_secs(10)),
+        ];
+        let protected = HashSet::from(["protected-old".to_string()]);
+        let victim = oldest_lru_key(items.into_iter(), &protected);
+        assert_eq!(victim.as_deref(), Some("old"));
+
+        let all_protected: HashSet<String> = ["fresh", "old", "protected-old"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(oldest_lru_key(items.into_iter(), &all_protected).is_none());
+    }
+
+    #[test]
+    fn clip_frame_position_follows_elapsed_time_and_caps_tick_rate() {
+        let t0 = Instant::now();
+        // 30 frames over 0.5s (a 60 fps file): half a loop is 15 frames.
+        let fast = LottieClip {
+            frames: 30,
+            duration_ms: 500,
+            cache: Vec::new(),
+            bytes: 0,
+            started: t0,
+            last_used: Cell::new(t0),
+            shown_ix: Cell::new(0),
+        };
+        assert_eq!(fast.frame_ix(t0), 0);
+        assert_eq!(fast.frame_ix(t0 + Duration::from_millis(250)), 15);
+        assert_eq!(fast.frame_ix(t0 + Duration::from_millis(500)), 0);
+        assert_eq!(fast.frame_delay_ms(), 33, "ticks capped at 30 fps");
+        assert_eq!(
+            fast.frame(t0 + Duration::from_millis(100)),
+            None,
+            "no cache yet"
+        );
+
+        let normal = LottieClip {
+            frames: 30,
+            duration_ms: 1000,
+            ..fast
+        };
+        assert_eq!(normal.frame_delay_ms(), 33);
+        assert_eq!(normal.frame_ix(t0 + Duration::from_millis(250)), 7);
     }
 }

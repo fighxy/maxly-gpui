@@ -149,6 +149,49 @@ pub(crate) fn day_label_in(ms: i64, now: jiff::Timestamp, tz: &jiff::tz::TimeZon
     }
 }
 
+/// Convert a presence `seen` value (seconds or milliseconds; the exact unit on
+/// this server field is not yet confirmed) to Unix milliseconds. Non-positive
+/// values return `None`.
+pub(crate) fn seen_ms(seen: i64) -> Option<i64> {
+    if seen <= 0 {
+        return None;
+    }
+    Some(if seen < 100_000_000_000 {
+        seen.saturating_mul(1000)
+    } else {
+        seen
+    })
+}
+
+/// Compact local date/time of a presence `seen` value (time only if today).
+pub(crate) fn presence_seen_text(
+    seen: i64,
+    now: jiff::Timestamp,
+    tz: &jiff::tz::TimeZone,
+) -> Option<String> {
+    let ms = seen_ms(seen)?;
+    let at = zoned(ms, tz)?;
+    let today = now.to_zoned_datetime(tz.clone());
+    if at.date() == today.date() {
+        Some(at.strftime("%H:%M").to_string())
+    } else if at.year() == today.year() {
+        Some(at.strftime("%d.%m %H:%M").to_string())
+    } else {
+        Some(at.strftime("%d.%m.%Y %H:%M").to_string())
+    }
+}
+
+/// "14:05:09" for Unix ms in the system time zone.
+pub(crate) fn clock_seconds(ms: i64) -> String {
+    clock_seconds_in(ms, &jiff::tz::TimeZone::system())
+}
+
+pub(crate) fn clock_seconds_in(ms: i64, tz: &jiff::tz::TimeZone) -> String {
+    zoned(ms, tz)
+        .map(|z| z.strftime("%H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
 /// How far to move on this frame. A fraction of what is left, capped at
 /// [`WHEEL_MAX_FRAME_PX`] so a big notch starts smoothly, and never less than
 /// [`WHEEL_FRAME_PX`] until the tail, so 120 Hz does not turn into a crawl.
@@ -166,8 +209,8 @@ pub(crate) fn glide_step(remaining: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        day_label_in, glide_step, human_size, image_format, media_duration, normalize_phone,
-        short_time_in,
+        clock_seconds_in, day_label_in, glide_step, human_size, image_format, media_duration,
+        normalize_phone, presence_seen_text, seen_ms, short_time_in,
     };
     use gpui_kit::ImageFormat;
 
@@ -235,6 +278,28 @@ mod tests {
         assert_eq!(media_duration(42_000), "0:42");
         assert_eq!(media_duration(725_400), "12:05");
         assert_eq!(media_duration(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn presence_seen_accepts_seconds_and_milliseconds() {
+        assert_eq!(seen_ms(0), None);
+        assert_eq!(seen_ms(-10), None);
+        assert_eq!(seen_ms(1_795_089_600), Some(1_795_089_600_000));
+        assert_eq!(seen_ms(1_795_089_600_000), Some(1_795_089_600_000));
+        let tz = jiff::tz::TimeZone::get("Asia/Krasnoyarsk").unwrap();
+        let now = jiff::Timestamp::from_millisecond(1_795_089_660_000).unwrap();
+        assert_eq!(
+            presence_seen_text(1_795_089_600, now, &tz).as_deref(),
+            Some("19:00")
+        );
+        assert_eq!(
+            presence_seen_text(1_795_089_600_000, now, &tz).as_deref(),
+            Some("19:00")
+        );
+        assert_eq!(
+            clock_seconds_in(1_795_089_600_000, &tz).as_str(),
+            "19:00:00"
+        );
     }
 
     #[test]

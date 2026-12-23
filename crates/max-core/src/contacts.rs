@@ -6,8 +6,9 @@
 
 use max_proto::Opcode;
 use max_proto::schema::packets::contact::{
-    contact_by_phone, contact_create, contact_info, contact_list, contact_update,
+    contact_by_phone, contact_create, contact_info, contact_list, contact_update, presence,
 };
+use max_proto::schema::types::Presence;
 use max_transport::Transport;
 use serde::Serialize;
 
@@ -20,6 +21,24 @@ pub type Contact = max_proto::schema::types::Contact;
 struct Params<'a> {
     #[serde(rename = "contactIds")]
     contact_ids: &'a [i64],
+}
+
+/// Ask for the presence of these user ids (`CONTACT_PRESENCE`, opcode 35).
+/// The server decides which ids appear in the response map, including whether it
+/// returns an entry for our own user id.
+pub async fn presence(
+    transport: &Transport,
+    ids: &[i64],
+) -> Result<std::collections::BTreeMap<i64, Presence>> {
+    let r: presence::Response = transport
+        .call(
+            Opcode::Presence,
+            &presence::Parameters {
+                contact_ids: ids.to_vec(),
+            },
+        )
+        .await?;
+    Ok(r.presence)
 }
 
 /// Ask for the contacts with these ids.

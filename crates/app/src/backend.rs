@@ -174,6 +174,58 @@ impl OwnProfile {
     }
 }
 
+/// Snapshot of our own presence as the server reports it (self-check, level 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfPresenceSnapshot {
+    /// Local time the snapshot was built, Unix ms.
+    pub checked_at_ms: i64,
+    /// `true` when taken from the initial `LOGIN` map without an extra request.
+    pub from_login_sync: bool,
+    /// Whether the server included our user id in the presence map.
+    pub found: bool,
+    /// Raw `T::Presence.on` string, when present.
+    pub on: Option<String>,
+    /// Raw `T::Presence.status` byte, when present.
+    pub status: Option<i8>,
+    /// Raw `T::Presence.seen` timestamp (unit normalized only when displaying).
+    pub seen: Option<i64>,
+    /// Error text when the query could not be completed.
+    pub error: Option<String>,
+}
+
+impl SelfPresenceSnapshot {
+    /// Build a failed check snapshot stamped with the current time.
+    pub fn failed(error: String) -> Self {
+        Self {
+            checked_at_ms: now_ms(),
+            from_login_sync: false,
+            found: false,
+            on: None,
+            status: None,
+            seen: None,
+            error: Some(error),
+        }
+    }
+
+    /// Build a snapshot for `user_id` from a server presence map.
+    fn from_map(
+        map: &std::collections::BTreeMap<i64, max_proto::schema::types::Presence>,
+        user_id: i64,
+        from_login_sync: bool,
+    ) -> Self {
+        let entry = map.get(&user_id);
+        Self {
+            checked_at_ms: now_ms(),
+            from_login_sync,
+            found: entry.is_some(),
+            on: entry.and_then(|e| e.on.clone()),
+            status: entry.and_then(|e| e.status),
+            seen: entry.and_then(|e| e.seen),
+            error: None,
+        }
+    }
+}
+
 /// What the UI shows next.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -199,6 +251,8 @@ pub enum UiEvent {
     LoggedIn { me: String, chats: Vec<ChatRow> },
     /// The account's own profile, after login or after a change on another device.
     OwnProfile(OwnProfile),
+    /// Answer to a self-presence check (`CONTACT_PRESENCE` for our own id or `LOGIN` map).
+    SelfPresence(SelfPresenceSnapshot),
     /// The profile was saved on the server.
     ProfileSaved(OwnProfile),
     /// Saving the profile failed.
@@ -413,6 +467,7 @@ impl UiEvent {
             UiEvent::NeedPassword { .. } => "need_password",
             UiEvent::LoggedIn { .. } => "logged_in",
             UiEvent::OwnProfile(_) => "own_profile",
+            UiEvent::SelfPresence(_) => "self_presence",
             UiEvent::ProfileSaved(_) => "profile_saved",
             UiEvent::ProfileSaveFailed(_) => "profile_save_failed",
             UiEvent::History { .. } => "history",
@@ -568,6 +623,8 @@ pub enum UiCommand {
     MarkRead { chat_id: i64, message_id: i64 },
     /// Switch ghost mode on/off: updates PING/LOGIN interactivity and filters passive read/typing signals.
     SetGhost { on: bool },
+    /// Ask the server for our own presence entry (`CONTACT_PRESENCE` for `user_id`).
+    CheckSelfPresence { user_id: i64 },
     /// Load the account's active sessions.
     LoadSessions,
     /// Rename a contact for this account.
@@ -709,6 +766,7 @@ impl UiCommand {
             UiCommand::LoadOlder { .. } => "load_older",
             UiCommand::MarkRead { .. } => "mark_read",
             UiCommand::SetGhost { .. } => "set_ghost",
+            UiCommand::CheckSelfPresence { .. } => "check_self_presence",
             UiCommand::LoadSessions => "load_sessions",
             UiCommand::RenameContact { .. } => "rename_contact",
             UiCommand::CreateContact { .. } => "create_contact",
@@ -1443,7 +1501,8 @@ async fn demo_flow(
             | UiCommand::MarkUnread { .. }
             | UiCommand::LeaveChat(_)
             | UiCommand::DeleteChat(_)
-            | UiCommand::SetGhost { .. } => {}
+            | UiCommand::SetGhost { .. }
+            | UiCommand::CheckSelfPresence { .. } => {}
         }
     }
     let t = now_ms();
@@ -1554,6 +1613,19 @@ async fn demo_flow(
     // Serve the chat screen: history, sending, images and files.
     while let Some(cmd) = commands.recv().await {
         match cmd {
+            UiCommand::CheckSelfPresence { .. } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let snap = SelfPresenceSnapshot {
+                    checked_at_ms: now_ms(),
+                    from_login_sync: false,
+                    found: true,
+                    on: None,
+                    status: Some(1),
+                    seen: Some(now_ms() - 45_000),
+                    error: None,
+                };
+                let _ = ui.send(UiEvent::SelfPresence(snap));
+            }
             UiCommand::OpenChat(chat_id) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let _ = ui.send(UiEvent::History {
@@ -2231,6 +2303,12 @@ async fn run_logged_in(
                         let _ = ui.send(UiEvent::OwnProfile(own_profile_from_contact(
                             &login.profile.contact,
                         )));
+                        let me_id = login.profile.contact.id;
+                        if let Some(map) = login.presence.as_ref().filter(|m| m.contains_key(&me_id)) {
+                            let _ = ui.send(UiEvent::SelfPresence(
+                                SelfPresenceSnapshot::from_map(map, me_id, true),
+                            ));
+                        }
                         let (me, chats) = rows_from_login(&login);
                         let peers = dialog_peers(&login);
                         let all_peers = all_dialog_peers(&login);
@@ -2741,6 +2819,18 @@ async fn run_logged_in(
                                     error: message(&e),
                                 },
                             });
+                        });
+                    }
+                    UiCommand::CheckSelfPresence { user_id } => {
+                        tokio::spawn(async move {
+                            let snap = match handle.transport() {
+                                Ok(t) => match max_core::contacts::presence(&t, &[user_id]).await {
+                                    Ok(map) => SelfPresenceSnapshot::from_map(&map, user_id, false),
+                                    Err(e) => SelfPresenceSnapshot::failed(message(&e)),
+                                },
+                                Err(e) => SelfPresenceSnapshot::failed(message(&e)),
+                            };
+                            let _ = ui.send(UiEvent::SelfPresence(snap));
                         });
                     }
                     UiCommand::MarkRead { chat_id, message_id } => {

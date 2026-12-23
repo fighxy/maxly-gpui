@@ -25,8 +25,8 @@ use max_core::media::Attachment;
 use crate::album;
 use crate::backend::{
     ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, OwnProfile,
-    PublicHitRow, Quote, ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent,
-    element_marks, one_line, place_row, reaction_counts,
+    PublicHitRow, Quote, ReactionCount, SearchHitRow, SelfPresenceSnapshot, SessionRow, UiCommand,
+    UiEvent, element_marks, one_line, place_row, reaction_counts,
 };
 use crate::chat_list::{
     RowLayoutStamp, apply_pinned_order, chat_rows_stamp, unread_badge_label, upsert_chat,
@@ -34,8 +34,8 @@ use crate::chat_list::{
 };
 use crate::desktop::{self, DesktopEvent};
 use crate::format::{
-    clock, day_label, glide_step, hit_time, human_size, image_format, media_duration,
-    normalize_phone, short_time, zoned,
+    clock, clock_seconds, day_label, glide_step, hit_time, human_size, image_format,
+    media_duration, normalize_phone, presence_seen_text, short_time, zoned,
 };
 use crate::history::{History, Stored, editable, quote_of, row_key, tail_clearance_px};
 use crate::instance::Instance;
@@ -648,6 +648,9 @@ pub struct AppView {
     settings_page: SettingsPage,
     /// Our own profile; `None` until the backend sends it.
     own_profile: Option<OwnProfile>,
+    self_presence: Option<SelfPresenceSnapshot>,
+    self_presence_loading: bool,
+    self_presence_requested_at: Option<std::time::Instant>,
     /// Profile editor inputs.
     profile_first: Entity<InputState>,
     profile_last: Entity<InputState>,
@@ -973,6 +976,9 @@ impl AppView {
             section: Section::Chats,
             settings_page: SettingsPage::Profile,
             own_profile: None,
+            self_presence: None,
+            self_presence_loading: false,
+            self_presence_requested_at: None,
             profile_first,
             profile_last,
             profile_bio,
@@ -1309,6 +1315,9 @@ impl AppView {
                 self.section = Section::Chats;
                 self.settings_page = SettingsPage::Profile;
                 self.own_profile = None;
+                self.self_presence = None;
+                self.self_presence_loading = false;
+                self.self_presence_requested_at = None;
                 self.profile_saving = false;
                 self.profile_note = None;
                 self.profile_note_error = false;
@@ -1542,6 +1551,11 @@ impl AppView {
                     entry.1 = status;
                 }
             }
+            UiEvent::SelfPresence(snapshot) => {
+                self.self_presence_loading = false;
+                self.self_presence = Some(snapshot);
+                cx.notify();
+            }
             UiEvent::OwnProfile(profile) => {
                 if let Some(url) = &profile.avatar {
                     self.request_images(vec![url.clone()]);
@@ -1551,6 +1565,10 @@ impl AppView {
                     && let Screen::Main { me, .. } = &mut self.screen
                 {
                     *me = name;
+                }
+                if self.own_profile.as_ref().map(|p| p.id) != Some(profile.id) {
+                    self.self_presence = None;
+                    self.self_presence_requested_at = None;
                 }
                 self.own_profile = Some(profile);
             }
@@ -3601,11 +3619,41 @@ impl AppView {
         self.profile_note_error = false;
         self.profile_logout_confirm = false;
         match page {
-            SettingsPage::Profile => self.sync_profile_inputs(window, cx),
+            SettingsPage::Profile => {
+                self.sync_profile_inputs(window, cx);
+                self.request_self_presence(cx);
+            }
             SettingsPage::Devices => self.open_account(cx),
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Ask the backend for our own `CONTACT_PRESENCE` snapshot. Automatic calls
+    /// on opening the profile page share a 3-second cooldown; `self_presence_loading`
+    /// prevents overlapping requests.
+    fn request_self_presence(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.own_profile.as_ref() else {
+            return;
+        };
+        let user_id = profile.id;
+        if user_id == 0 || self.self_presence_loading {
+            return;
+        }
+        if let Some(at) = self.self_presence_requested_at
+            && at.elapsed() < std::time::Duration::from_secs(3)
+        {
+            return;
+        }
+        if self
+            .commands
+            .send(UiCommand::CheckSelfPresence { user_id })
+            .is_ok()
+        {
+            self.self_presence_loading = true;
+            self.self_presence_requested_at = Some(std::time::Instant::now());
+            cx.notify();
+        }
     }
 
     /// Copy the stored profile into the editor fields.
@@ -3803,6 +3851,147 @@ impl AppView {
     }
 
     /// The profile editor page: avatar, name, surname, about-me, logout and bottom actions.
+    /// Compact self-check card placed directly below the avatar/phone block and above
+    /// the name fields: what the server returns for our own id, with no local log.
+    fn self_presence_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dark = cx.theme().is_dark();
+        let bg = cx.theme().background;
+        let muted = cx.theme().muted_foreground;
+        let primary = palette::link(dark);
+        let danger = cx.theme().danger;
+        let chip_bg = cx.theme().foreground.opacity(0.07);
+
+        let loading = self.self_presence_loading;
+        let (headline, detail, is_error) = if loading && self.self_presence.is_none() {
+            ("Запрашиваем у сервера…".to_string(), String::new(), false)
+        } else if let Some(snap) = self.self_presence.as_ref() {
+            if let Some(err) = &snap.error {
+                (format!("Не удалось проверить: {err}"), String::new(), true)
+            } else if !snap.found {
+                (
+                    "Сервер не вернул запись о вашем присутствии".to_string(),
+                    "Запрос выполнен, но в карте ответа нет вашего ID.".to_string(),
+                    false,
+                )
+            } else {
+                let now = jiff::Timestamp::now();
+                let tz = jiff::tz::TimeZone::system();
+                let main = match snap.seen.and_then(|v| presence_seen_text(v, now, &tz)) {
+                    Some(t) => format!("Отметка активности (seen): {t}"),
+                    None => "Сервер вернул запись присутствия".to_string(),
+                };
+                (main, String::new(), false)
+            }
+        } else {
+            (
+                "Статус у сервера ещё не проверен".to_string(),
+                "Нажмите «Проверить», чтобы запросить запись о вашем ID.".to_string(),
+                false,
+            )
+        };
+
+        let mut chips: Vec<String> = Vec::new();
+        if let Some(snap) = self.self_presence.as_ref()
+            && snap.error.is_none()
+            && snap.found
+        {
+            if let Some(on) = &snap.on {
+                chips.push(format!("on: {on}"));
+            }
+            if let Some(st) = snap.status {
+                chips.push(format!("status: {st}"));
+            }
+        }
+
+        let footer = self.self_presence.as_ref().and_then(|snap| {
+            if snap.error.is_some() {
+                return None;
+            }
+            let source = if snap.from_login_sync {
+                "Из синхронизации при входе"
+            } else {
+                "Ответ сервера"
+            };
+            Some(format!(
+                "{source} · {}. Подпись в клиенте собеседника может отличаться.",
+                clock_seconds(snap.checked_at_ms)
+            ))
+        });
+
+        v_flex()
+            .w_full()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .rounded(px(12.))
+            .bg(bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(Lucide::Shield).size(px(15.)).text_color(primary))
+                            .child(div().text_sm().font_semibold().child("Моё присутствие")),
+                    )
+                    .child(
+                        Button::new("self-presence-check")
+                            .outline()
+                            .small()
+                            .label(if loading {
+                                "Проверяем…"
+                            } else {
+                                "Проверить"
+                            })
+                            .disabled(loading || self.own_profile.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                // Explicit button click bypasses only the open-page cooldown.
+                                this.self_presence_requested_at = None;
+                                this.request_self_presence(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .text_color(if is_error {
+                        danger
+                    } else {
+                        cx.theme().foreground
+                    })
+                    .child(headline),
+            )
+            .when(!detail.is_empty(), |this| {
+                this.child(div().text_xs().text_color(muted).child(detail))
+            })
+            .when(!chips.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(chips.into_iter().map(|text| {
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .bg(chip_bg)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(text)
+                        })),
+                )
+            })
+            .when_some(footer, |this, text| {
+                this.child(div().text_xs().text_color(muted).child(text))
+            })
+            .into_any_element()
+    }
+
     fn render_profile_settings(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let profile = self.own_profile.clone().unwrap_or_default();
@@ -3871,6 +4060,7 @@ impl AppView {
                         this.child(div().text_sm().text_color(muted).child(phone))
                     }),
             )
+            .child(self.self_presence_card(cx))
             .child(Self::profile_field(
                 Input::new(&self.profile_first)
                     .appearance(false)

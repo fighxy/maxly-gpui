@@ -143,6 +143,41 @@ fn profile(root: &tempfile::TempDir, secrets: &Arc<dyn SecretStore>) -> Profile 
 }
 
 #[tokio::test]
+async fn contact_presence_roundtrips_ids_and_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+        let (seq, body) = s.expect(Opcode::Presence).await;
+        let ids = get(&body, "contactIds").as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].as_i64(), Some(77));
+        assert_eq!(ids[1].as_i64(), Some(88));
+        let entry = map(&[
+            ("seen", 1_795_089_600_000i64.into()),
+            ("status", Value::from(1i8)),
+        ]);
+        let presence_map = Value::Map(vec![(Value::from(77i64), entry)]);
+        s.reply(Opcode::Presence, seq, &map(&[("presence", presence_map)]))
+            .await;
+    });
+    let cfg = config();
+    let session = Session::start(client, &cfg, &mut p, &env()).await.unwrap();
+    let map = max_core::contacts::presence(session.transport(), &[77, 88])
+        .await
+        .unwrap();
+    assert_eq!(map.len(), 1);
+    let entry = map.get(&77).unwrap();
+    assert_eq!(entry.seen, Some(1_795_089_600_000));
+    assert_eq!(entry.status, Some(1));
+    assert_eq!(entry.on, None);
+    srv.await.unwrap();
+}
+
+#[tokio::test]
 async fn session_init_sends_the_desktop_identity_and_counts_launches() {
     let root = tempfile::tempdir().unwrap();
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());

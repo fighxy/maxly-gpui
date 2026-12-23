@@ -90,7 +90,7 @@ fn main() {
     let backend_started = std::time::Instant::now();
     // Load once so the backend's very first LOGIN/PING and the window agree on ghost mode.
     let ui_settings = settings::UiSettings::load();
-    let backend = match Backend::start(demo, walk, ui_settings.ghost) {
+    let backend = match Backend::start(demo, walk, ui_settings) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("cannot start the client runtime: {e}");

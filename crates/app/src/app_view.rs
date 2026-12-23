@@ -28,6 +28,7 @@ use crate::backend::{
     PublicHitRow, Quote, ReactionCount, SearchHitRow, SelfPresenceSnapshot, SessionRow, UiCommand,
     UiEvent, element_marks, one_line, place_row, reaction_counts,
 };
+use crate::cache::{BucketStat, CacheScope, CacheStats, merge_history_page};
 use crate::chat_list::{
     RowLayoutStamp, apply_pinned_order, chat_rows_stamp, unread_badge_label, upsert_chat,
     visible_indices,
@@ -651,6 +652,8 @@ pub struct AppView {
     self_presence: Option<SelfPresenceSnapshot>,
     self_presence_loading: bool,
     self_presence_requested_at: Option<std::time::Instant>,
+    cache_stats: Option<CacheStats>,
+    cache_clear_confirm: bool,
     /// Profile editor inputs.
     profile_first: Entity<InputState>,
     profile_last: Entity<InputState>,
@@ -979,6 +982,8 @@ impl AppView {
             self_presence: None,
             self_presence_loading: false,
             self_presence_requested_at: None,
+            cache_stats: None,
+            cache_clear_confirm: false,
             profile_first,
             profile_last,
             profile_bio,
@@ -1050,13 +1055,18 @@ impl AppView {
                 let h = self.histories.entry(chat_id).or_default();
                 let pending: Vec<MessageRow> = h
                     .messages
-                    .drain(..)
+                    .iter()
                     .filter(|m| m.delivery != Delivery::Sent)
+                    .cloned()
                     .collect();
-                h.messages = messages;
+                // Keep cached older pages beyond the fresh server window so opening a chat
+                // does not collapse a long offline transcript back to one 40-row page.
+                let (merged, merged_has_more) =
+                    merge_history_page(std::mem::take(&mut h.messages), &messages, has_more);
+                h.messages = merged;
                 h.loading = false;
                 h.error = None;
-                h.has_more = has_more;
+                h.has_more = merged_has_more;
                 h.loading_older = false;
                 h.older_error = None;
                 // The full page replaces the rows; media is requested again for
@@ -1065,6 +1075,7 @@ impl AppView {
                 for m in pending {
                     h.add(m);
                 }
+                h.messages.sort_by_key(|m| (m.time, m.id));
                 // `--demo-walk` sends a history without a click: open that chat.
                 if let Screen::Main {
                     selected, chats, ..
@@ -1263,7 +1274,8 @@ impl AppView {
                     error = %crate::logging::redact(&note),
                     "animoji catalog failed"
                 );
-                self.animoji = Some(Vec::new());
+                // Keep any cached faces on screen; leave `animoji` as None when nothing loaded
+                // yet so toggling the emoji panel retries instead of staying empty forever.
                 self.animoji_loading = false;
                 self.animoji_note = Some(note);
             }
@@ -1275,10 +1287,12 @@ impl AppView {
                     .chain(catalog.recent.iter().map(|face| face.url.clone()))
                     .collect();
                 self.request_images(urls);
+                if self.sticker_catalog.is_none() {
+                    self.sticker_pack = 0;
+                }
                 self.sticker_catalog = Some(catalog);
                 self.sticker_loading = false;
                 self.sticker_note = None;
-                self.sticker_pack = 0;
             }
             UiEvent::StickerFailed(note) => {
                 tracing::warn!(
@@ -1318,6 +1332,8 @@ impl AppView {
                 self.self_presence = None;
                 self.self_presence_loading = false;
                 self.self_presence_requested_at = None;
+                self.cache_stats = None;
+                self.cache_clear_confirm = false;
                 self.profile_saving = false;
                 self.profile_note = None;
                 self.profile_note_error = false;
@@ -1840,6 +1856,9 @@ impl AppView {
                 // Folders may have arrived before LOGIN finished; put their pins on top.
                 self.apply_pinned_from_folders();
             }
+            UiEvent::CacheStats(stats) => {
+                self.cache_stats = Some(stats);
+            }
             other => self.apply_screen(other),
         }
         // New chats, contacts or photo addresses: fetch what is missing (known ones are skipped).
@@ -2071,6 +2090,27 @@ impl AppView {
         self.request_lotties(lotties);
     }
 
+    /// Re-ask images that failed earlier (e.g. while offline or on a flaky CDN), once per
+    /// chat entry so a permanently broken URL is not hammered on every render.
+    fn retry_failed_images(&mut self, chat_id: i64) {
+        let failed: Vec<String> = self
+            .images
+            .iter()
+            .filter(|(_, state)| matches!(state, ImageState::Failed))
+            .map(|(url, _)| url.clone())
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        for url in failed {
+            self.images.remove(&url);
+        }
+        if let Some(history) = self.histories.get_mut(&chat_id) {
+            history.prepared.clear();
+        }
+        self.request_avatars();
+    }
+
     fn request_images(&mut self, urls: Vec<String>) {
         for url in urls {
             if !self.images.contains_key(&url) {
@@ -2105,6 +2145,8 @@ impl AppView {
     /// Keep a fully rasterized emoji. A file ThorVG cannot draw stays the plain character.
     fn store_lottie(&mut self, url: String, rendered: Option<Vec<Vec<u8>>>) {
         let Some(rendered) = rendered.filter(|frames| !frames.is_empty()) else {
+            // Do not serve these bytes from the disk cache again on the next run.
+            let _ = self.commands.send(UiCommand::EvictLottie(url.clone()));
             self.lotties.insert(url, LottieState::Failed);
             return;
         };
@@ -3501,6 +3543,7 @@ impl AppView {
             .map(|h| h.messages.len())
             .unwrap_or(0);
         if self.history_for != Some(chat_id) {
+            self.retry_failed_images(chat_id);
             self.history_list.reset(count);
             self.history_for = Some(chat_id);
             self.cancel_pending_read();
@@ -3618,12 +3661,16 @@ impl AppView {
         self.profile_note = None;
         self.profile_note_error = false;
         self.profile_logout_confirm = false;
+        self.cache_clear_confirm = false;
         match page {
             SettingsPage::Profile => {
                 self.sync_profile_inputs(window, cx);
                 self.request_self_presence(cx);
             }
             SettingsPage::Devices => self.open_account(cx),
+            SettingsPage::Data => {
+                let _ = self.commands.send(UiCommand::CacheStats);
+            }
             _ => {}
         }
         cx.notify();
@@ -3749,6 +3796,8 @@ impl AppView {
     ) {
         let changed = ui != self.ui;
         let ghost_changed = ui.ghost != self.ui.ghost;
+        let cache_changed = ui.cache_limits() != self.ui.cache_limits()
+            || ui.cache_messages != self.ui.cache_messages;
         if !changed && !save {
             return;
         }
@@ -3775,6 +3824,17 @@ impl AppView {
                     *status =
                         Some("Не удалось применить режим призрака: канал с ядром закрыт.".into());
                 }
+            }
+            if cache_changed
+                && self
+                    .commands
+                    .send(UiCommand::UpdateCacheSettings {
+                        limits: ui.cache_limits(),
+                        history: ui.cache_messages,
+                    })
+                    .is_err()
+            {
+                tracing::debug!(target: "cache", "cannot reach backend to update cache settings");
             }
             apply_ui(&self.ui, window, cx);
             self.history_list.remeasure();
@@ -10065,7 +10125,7 @@ impl AppView {
                     .text_color(cx.theme().muted_foreground)
                     .child("Анимированные"),
             )
-            .child(if self.animoji_loading {
+            .child(if self.animoji_loading && faces.is_empty() {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
@@ -10158,12 +10218,14 @@ impl AppView {
                     })),
             );
         }
-        panel = if self.sticker_loading {
+        panel = if self.sticker_loading && packs.is_empty() {
             panel.child(div().text_sm().text_color(muted).child("Загрузка…"))
-        } else if let Some(note) = &self.sticker_note {
-            panel.child(div().text_sm().text_color(muted).child(note.clone()))
         } else if packs.is_empty() {
-            panel.child(div().text_sm().text_color(muted).child("Стикеров нет."))
+            let text = self
+                .sticker_note
+                .clone()
+                .unwrap_or_else(|| "Стикеров нет.".to_string());
+            panel.child(div().text_sm().text_color(muted).child(text))
         } else {
             let faces = packs[selected].1.clone();
             let mut grid = h_flex().flex_wrap().gap_1();
@@ -11963,7 +12025,121 @@ impl AppView {
         )
     }
 
+    fn cache_bucket_row(
+        &self,
+        title: &'static str,
+        stat: BucketStat,
+        scope: CacheScope,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let fraction = stat.fraction();
+        let bar_fill = if stat.bytes > 0 {
+            fraction.max(0.012)
+        } else {
+            0.0
+        };
+        let unlimited = stat.quota == u64::MAX;
+        let usage = if unlimited {
+            format!(
+                "{} · без лимита · {}",
+                human_size(stat.bytes as i64),
+                files_label(stat.files)
+            )
+        } else {
+            format!(
+                "{} из {} · {}",
+                human_size(stat.bytes as i64),
+                human_size(stat.quota as i64),
+                files_label(stat.files)
+            )
+        };
+        v_flex()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_sm().font_semibold().child(title))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().text_xs().text_color(muted).child(usage))
+                            .child(
+                                Button::new(("cache-clear-kind", scope.index() as u64))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Очистить")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Ok(()) =
+                                            this.commands.send(UiCommand::ClearCache { scope })
+                                        {
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .when(!unlimited, |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(cx.theme().muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(bar_fill))
+                                .rounded_full()
+                                .bg(palette::brand(cx.theme().is_dark())),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn quota_chips(
+        id_tag: &'static str,
+        label: &'static str,
+        current: u16,
+        options: &[(u16, &'static str)],
+        set: fn(&mut UiSettings, u16),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .w(px(46.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .children(options.iter().map(|(value, text)| {
+                let value = *value;
+                let active = current == value;
+                Button::new((id_tag, u64::from(value)))
+                    .small()
+                    .when(active, |this| this.primary())
+                    .when(!active, |this| this.outline())
+                    .label(*text)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let mut ui = this.ui;
+                        set(&mut ui, value);
+                        this.set_ui(ui, window, cx);
+                    }))
+            }))
+            .into_any_element()
+    }
+
     fn render_data(&self, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui;
         let downloads = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
         let profiles = max_store::default_profiles_dir();
         let open = downloads.clone();
@@ -11979,6 +12155,132 @@ impl AppView {
                 )
                 .into_any_element(),
         ];
+
+        let stats = self
+            .cache_stats
+            .unwrap_or_else(|| CacheStats::from_limits(ui.cache_limits()));
+        let mut media_rows = vec![
+            Self::info_row(
+                "Всего занято кэшем",
+                human_size(stats.total_bytes() as i64),
+                cx,
+            ),
+            self.cache_bucket_row(
+                "Фото, аватарки, стикеры и обложки ссылок",
+                stats.images,
+                CacheScope::Images,
+                cx,
+            ),
+            Self::quota_chips(
+                "quota-images",
+                "Лимит",
+                ui.cache_images_mb,
+                &[
+                    (512, "512 МБ"),
+                    (1024, "1 ГБ"),
+                    (3072, "3 ГБ"),
+                    (5120, "5 ГБ"),
+                    (0, "Без лимита"),
+                ],
+                |u, mb| u.cache_images_mb = mb,
+                cx,
+            ),
+            self.cache_bucket_row("Видео", stats.videos, CacheScope::Videos, cx),
+            Self::quota_chips(
+                "quota-video",
+                "Лимит",
+                ui.cache_video_mb,
+                &[
+                    (512, "512 МБ"),
+                    (1024, "1 ГБ"),
+                    (3072, "3 ГБ"),
+                    (5120, "5 ГБ"),
+                    (0, "Без лимита"),
+                ],
+                |u, mb| u.cache_video_mb = mb,
+                cx,
+            ),
+            self.cache_bucket_row("Голосовые сообщения", stats.audio, CacheScope::Audio, cx),
+            Self::quota_chips(
+                "quota-audio",
+                "Лимит",
+                ui.cache_audio_mb,
+                &[
+                    (32, "32 МБ"),
+                    (64, "64 МБ"),
+                    (128, "128 МБ"),
+                    (256, "256 МБ"),
+                    (0, "Без лимита"),
+                ],
+                |u, mb| u.cache_audio_mb = mb,
+                cx,
+            ),
+            self.cache_bucket_row(
+                "Анимированные смайлы (Lottie)",
+                stats.emoji,
+                CacheScope::Emoji,
+                cx,
+            ),
+        ];
+        media_rows.push(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(concat!(
+                    "Старые файлы удаляются автоматически при превышении лимита (при «Без лимита» — только вручную). ",
+                    "Файлы медиакэша лежат на диске в открытом виде (не в SQLCipher). ",
+                    "Очистка не удаляет ничего на сервере; уже открытые на экране картинки ",
+                    "остаются в памяти до перезапуска.",
+                ))
+                .into_any_element(),
+        );
+
+        let history_db = vec![
+            Self::info_row(
+                "В зашифрованной базе",
+                format!(
+                    "Кэш переписки: {} чатов; данные кэша (с расшифровками и каталогами): {}",
+                    stats.history_chats,
+                    human_size(stats.db_bytes as i64)
+                ),
+                cx,
+            ),
+            Self::setting_switch(
+                "cache-messages",
+                "Кэшировать сообщения на этом устройстве",
+                "Последние сообщения и список чатов сохраняются в базе SQLCipher для мгновенного открытия и чтения без сети.",
+                ui.cache_messages,
+                true,
+                |u, on| u.cache_messages = on,
+                cx,
+            ),
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("clear-history-cache")
+                        .outline()
+                        .small()
+                        .label("Очистить кэш сообщений")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.commands.send(UiCommand::ClearCache {
+                                scope: CacheScope::History,
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("refresh-cache-stats")
+                        .ghost()
+                        .small()
+                        .label("Обновить размеры")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.commands.send(UiCommand::CacheStats);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        ];
+
         let mut local = vec![Self::info_row(
             "Профиль",
             profiles
@@ -11993,29 +12295,46 @@ impl AppView {
                 .child(local_store_note())
                 .into_any_element(),
         );
-        local.push(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                    "Кэш хранит загруженные фото, видео, голосовые и последние сообщения, \
-                     чтобы чаты открывались сразу и оставались доступны без сети. \
-                     Размер кэша ограничен, старые файлы удаляются автоматически.",
-                )
-                .into_any_element(),
-        );
+        let confirm = self.cache_clear_confirm;
         local.push(
             h_flex()
+                .gap_2()
+                .items_center()
                 .child(
                     Button::new("clear-cache")
-                        .outline()
+                        .when(confirm, |this| this.primary())
+                        .when(!confirm, |this| this.outline())
                         .small()
-                        .label("Очистить кэш")
+                        .label(if confirm {
+                            "Нажмите ещё раз: удалить все файлы кэша и снимки чатов"
+                        } else {
+                            "Очистить весь кэш"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = this.commands.send(UiCommand::ClearCache);
+                            if !this.cache_clear_confirm {
+                                this.cache_clear_confirm = true;
+                                cx.notify();
+                                return;
+                            }
+                            this.cache_clear_confirm = false;
+                            let _ = this.commands.send(UiCommand::ClearCache {
+                                scope: CacheScope::All,
+                            });
                             cx.notify();
                         })),
                 )
+                .when(confirm, |this| {
+                    this.child(
+                        Button::new("cancel-clear-cache")
+                            .ghost()
+                            .small()
+                            .label("Отмена")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cache_clear_confirm = false;
+                                cx.notify();
+                            })),
+                    )
+                })
                 .into_any_element(),
         );
         if let Some(p) = UiSettings::path() {
@@ -12059,6 +12378,8 @@ impl AppView {
             SettingsPage::Data.title(),
             vec![
                 Self::group("Файлы", files, cx),
+                Self::group("Кэш медиа (диск)", media_rows, cx),
+                Self::group("Кэш сообщений и истории (база SQLCipher)", history_db, cx),
                 Self::group("Данные на этом компьютере", local, cx),
             ],
             cx,
@@ -12144,13 +12465,26 @@ fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
+/// Russian plural form of "N файлов" for cache file counts.
+fn files_label(count: usize) -> String {
+    let word = match count % 100 {
+        11..=14 => "файлов",
+        _ => match count % 10 {
+            1 => "файл",
+            2..=4 => "файла",
+            _ => "файлов",
+        },
+    };
+    format!("{count} {word}")
+}
+
 fn local_store_note() -> &'static str {
     if cfg!(windows) {
-        "Переписка хранится в базе SQLCipher; её ключ и токен входа лежат в Диспетчере учётных данных Windows и без вашей учётной записи не читаются."
+        "Кэш сообщений хранится в базе SQLCipher; её ключ и токен входа лежат в Диспетчере учётных данных Windows и без вашей учётной записи не читаются."
     } else if cfg!(target_os = "linux") {
-        "Переписка хранится в базе SQLCipher; её ключ и токен входа лежат в связке ключей системы (Secret Service) и без вашей сессии не читаются."
+        "Кэш сообщений хранится в базе SQLCipher; её ключ и токен входа лежат в связке ключей системы (Secret Service) и без вашей сессии не читаются."
     } else {
-        "Переписка хранится в базе SQLCipher; её ключ и токен входа лежат в защищённом хранилище системы."
+        "Кэш сообщений хранится в базе SQLCipher; её ключ и токен входа лежат в защищённом хранилище системы."
     }
 }
 

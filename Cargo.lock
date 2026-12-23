@@ -4906,6 +4906,7 @@ dependencies = [
  "rmpv",
  "rodio",
  "serde",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

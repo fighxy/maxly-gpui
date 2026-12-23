@@ -58,6 +58,18 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT;",
 ];
 
+fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 1);
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
 /// An open SQLCipher database.
 pub struct Database {
     conn: Connection,
@@ -183,19 +195,36 @@ impl Database {
 
     /// Remove every value whose key starts with `prefix`; returns how many were removed.
     pub fn remove_prefix(&self, prefix: &str) -> Result<usize> {
-        let mut pattern = String::with_capacity(prefix.len() + 1);
-        for c in prefix.chars() {
-            if matches!(c, '\\' | '%' | '_') {
-                pattern.push('\\');
-            }
-            pattern.push(c);
-        }
-        pattern.push('%');
+        let pattern = like_prefix(prefix);
         let removed = self.conn.execute(
             "DELETE FROM kv WHERE key LIKE ?1 ESCAPE '\\'",
             params![pattern],
         )?;
         Ok(removed)
+    }
+
+    /// Keys starting with `prefix`, sorted.
+    pub fn keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let pattern = like_prefix(prefix);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key FROM kv WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key")?;
+        let rows = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Number of keys starting with `prefix` and their total JSON payload size in bytes.
+    pub fn count_and_size(&self, prefix: &str) -> Result<(u64, u64)> {
+        let pattern = like_prefix(prefix);
+        let (count, size): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(value)), 0) FROM kv WHERE key LIKE ?1 ESCAPE '\\'",
+            params![pattern],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            u64::try_from(count).unwrap_or(0),
+            u64::try_from(size).unwrap_or(0),
+        ))
     }
 
     /// The connection, for crates that add their own tables.
@@ -244,6 +273,30 @@ mod tests {
         assert_eq!(db.get::<u32>("cache.chats").unwrap(), None);
         assert_eq!(db.get::<u32>("cache_other").unwrap(), Some(3));
         assert_eq!(db.get::<u32>("identity").unwrap(), Some(4));
+    }
+
+    #[test]
+    fn counts_sizes_and_lists_keys_by_prefix() {
+        let (_dir, path) = temp_db();
+        let db = Database::open(&path, &DbKey::generate().unwrap()).unwrap();
+        db.put("cache.history.1", &"abcd").unwrap();
+        db.put("cache.history.2", &"ef").unwrap();
+        db.put("cache.chats", &1u32).unwrap();
+        db.put("other", &"xyz").unwrap();
+        assert_eq!(
+            db.keys_with_prefix("cache.history.").unwrap(),
+            vec!["cache.history.1".to_string(), "cache.history.2".to_string()]
+        );
+        let (count, size) = db.count_and_size("cache.history.").unwrap();
+        assert_eq!(count, 2);
+        // JSON strings include their quotes: "abcd" (6) + "ef" (4).
+        assert_eq!(size, 10);
+        assert_eq!(db.count_and_size("cache.history.").unwrap().0, 2);
+        assert!(db.keys_with_prefix("missing").unwrap().is_empty());
+        // Wildcards in a prefix are literal, not SQL LIKE patterns.
+        db.put("a_b", &1u32).unwrap();
+        db.put("axb", &1u32).unwrap();
+        assert_eq!(db.keys_with_prefix("a_").unwrap(), vec!["a_b".to_string()]);
     }
 
     #[test]

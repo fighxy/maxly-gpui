@@ -4,7 +4,9 @@
 //! caller's key. Data is written to `<root>/<kind>/tmp/` first and renamed into place, so a
 //! crash never leaves a partial file under a final name. Each kind has its own byte quota; the
 //! least recently used files are deleted when a new one pushes the total over it. A file's
-//! modification time records its last use and survives restarts.
+//! modification time records its last use and survives restarts. Quotas can be changed at
+//! runtime with [`DiskCache::set_limits`]. Temporary `.part` files are left alone by runtime
+//! clears so in-flight downloads are never broken; they are removed on the next open.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -27,8 +29,8 @@ pub enum CacheKind {
     Video,
     /// Voice and audio messages.
     Audio,
-    /// Other attached files.
-    File,
+    /// Animated emoji (Lottie JSON) files.
+    Emoji,
 }
 
 impl CacheKind {
@@ -37,7 +39,7 @@ impl CacheKind {
         CacheKind::Image,
         CacheKind::Video,
         CacheKind::Audio,
-        CacheKind::File,
+        CacheKind::Emoji,
     ];
 
     /// Folder name under the cache root.
@@ -46,7 +48,7 @@ impl CacheKind {
             CacheKind::Image => "images",
             CacheKind::Video => "videos",
             CacheKind::Audio => "audio",
-            CacheKind::File => "files",
+            CacheKind::Emoji => "emoji",
         }
     }
 }
@@ -54,24 +56,24 @@ impl CacheKind {
 /// Byte quotas of the cache kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheLimits {
-    /// Photos, avatars, stickers and animated emoji.
+    /// Photos, avatars, stickers and link preview images.
     pub image: u64,
     /// Videos.
     pub video: u64,
     /// Voice messages.
     pub audio: u64,
-    /// Other files.
-    pub file: u64,
+    /// Animated emoji (Lottie) files.
+    pub emoji: u64,
 }
 
 impl Default for CacheLimits {
-    /// 128 MiB of images, 1 GiB of video, 64 MiB of voice and 256 MiB of files.
+    /// 128 MiB of images, 1 GiB of video, 64 MiB of voice and 32 MiB of animated emoji.
     fn default() -> Self {
         CacheLimits {
             image: 128 * 1024 * 1024,
             video: 1024 * 1024 * 1024,
             audio: 64 * 1024 * 1024,
-            file: 256 * 1024 * 1024,
+            emoji: 32 * 1024 * 1024,
         }
     }
 }
@@ -83,7 +85,7 @@ impl CacheLimits {
             CacheKind::Image => self.image,
             CacheKind::Video => self.video,
             CacheKind::Audio => self.audio,
-            CacheKind::File => self.file,
+            CacheKind::Emoji => self.emoji,
         }
     }
 
@@ -92,7 +94,7 @@ impl CacheLimits {
         self.image
             .saturating_add(self.video)
             .saturating_add(self.audio)
-            .saturating_add(self.file)
+            .saturating_add(self.emoji)
     }
 }
 
@@ -104,6 +106,7 @@ struct Entry {
 
 #[derive(Debug, Default)]
 struct State {
+    limits: CacheLimits,
     entries: HashMap<CacheKind, HashMap<String, Entry>>,
     totals: HashMap<CacheKind, u64>,
 }
@@ -111,7 +114,6 @@ struct State {
 /// A size-bounded LRU cache of immutable blobs on disk. Cheap to share behind an `Arc`.
 pub struct DiskCache {
     root: PathBuf,
-    limits: CacheLimits,
     state: Mutex<State>,
 }
 
@@ -130,10 +132,15 @@ impl DiskCache {
                 Err(e) => return Err(e),
             }
         }
+        // Older versions had an unused `files` bucket; clean it up best-effort.
+        let _ = fs::remove_dir_all(root.join("files"));
+        let state = State {
+            limits,
+            ..State::default()
+        };
         let cache = DiskCache {
             root,
-            limits,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
         };
         cache.scan()?;
         Ok(cache)
@@ -146,7 +153,19 @@ impl DiskCache {
 
     /// Quotas in force.
     pub fn limits(&self) -> CacheLimits {
-        self.limits
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .limits
+    }
+
+    /// Replace the quotas, evicting least recently used entries of any kind now over its new quota.
+    pub fn set_limits(&self, limits: CacheLimits) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.limits = limits;
+        for kind in CacheKind::ALL {
+            self.evict(&mut state, kind);
+        }
     }
 
     /// Bytes stored for `kind`.
@@ -158,6 +177,16 @@ impl DiskCache {
             .get(&kind)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Number of files indexed for `kind`.
+    pub fn count(&self, kind: CacheKind) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(&kind)
+            .map_or(0, HashMap::len)
     }
 
     /// Bytes stored for all kinds together.
@@ -224,9 +253,9 @@ impl DiskCache {
         Some(path)
     }
 
-    /// Store `data` under `key`. Data larger than the kind's quota is not stored.
+    /// Store `data` under `key`. Empty data or data larger than the kind's quota is not stored.
     pub fn put(&self, kind: CacheKind, key: &str, data: &[u8]) -> io::Result<()> {
-        if data.len() as u64 > self.limits.quota(kind) {
+        if data.is_empty() || data.len() as u64 > self.limits().quota(kind) {
             return Ok(());
         }
         let temp = self.temp_path(kind)?;
@@ -239,16 +268,19 @@ impl DiskCache {
             let _ = fs::remove_file(&temp);
             return Err(e);
         }
-        self.commit_file(kind, key, &temp).map(|_| ())
+        self.commit_file(kind, key, &temp)
+            .map(|_| ())
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temp);
+            })
     }
 
     /// Move a finished file into the cache under `key` and return its final path. Fails
-    /// without caching when the file is larger than the kind's quota. The temporary file is
-    /// consumed either way.
+    /// without caching when the file is larger than the kind's quota. On failure the
+    /// temporary file is left in place so the caller can still use or remove it.
     pub fn commit_file(&self, kind: CacheKind, key: &str, temp: &Path) -> io::Result<PathBuf> {
         let size = fs::metadata(temp)?.len();
-        if size > self.limits.quota(kind) {
-            let _ = fs::remove_file(temp);
+        if size > self.limits().quota(kind) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cache entry is larger than its quota",
@@ -265,15 +297,9 @@ impl DiskCache {
             match fs::remove_file(&final_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    let _ = fs::remove_file(temp);
-                    return Err(first);
-                }
+                Err(_) => return Err(first),
             }
-            if let Err(second) = fs::rename(temp, &final_path) {
-                let _ = fs::remove_file(temp);
-                return Err(second);
-            }
+            fs::rename(temp, &final_path)?;
         }
         let now = SystemTime::now();
         let _ = OpenOptions::new()
@@ -315,7 +341,8 @@ impl DiskCache {
         for name in names {
             self.remove_name(kind, &name);
         }
-        let _ = fs::remove_dir_all(self.root.join(kind.name()).join("tmp"));
+        // Leave `tmp/` untouched: a download in flight writes there and is either committed
+        // after the clear or cleaned up on the next open.
     }
 
     /// Remove every entry of every kind.
@@ -417,7 +444,7 @@ impl DiskCache {
         } else {
             *total = total.saturating_add(size);
         }
-        if state.totals.get(&kind).copied().unwrap_or(0) > self.limits.quota(kind) {
+        if state.totals.get(&kind).copied().unwrap_or(0) > state.limits.quota(kind) {
             self.evict(&mut state, kind);
         }
     }
@@ -436,7 +463,7 @@ impl DiskCache {
     }
 
     fn evict(&self, state: &mut State, kind: CacheKind) {
-        let quota = self.limits.quota(kind);
+        let quota = state.limits.quota(kind);
         loop {
             let total = state.totals.get(&kind).copied().unwrap_or(0);
             if total <= quota {
@@ -479,7 +506,7 @@ mod tests {
             image,
             video,
             audio: 1024,
-            file: 1024,
+            emoji: 1024,
         }
     }
 
@@ -601,5 +628,78 @@ mod tests {
         assert!(cache.get(CacheKind::Image, "a").is_none());
         assert!(cache.get(CacheKind::Image, "b").is_some());
         assert!(cache.get(CacheKind::Image, "c").is_some());
+    }
+
+    #[test]
+    fn set_limits_evicts_immediately_and_reports_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().into(), limits(1000, 1000)).unwrap();
+        for key in ["a", "b", "c"] {
+            cache.put(CacheKind::Image, key, b"1234").unwrap();
+            thread::sleep(Duration::from_millis(20));
+        }
+        cache.put(CacheKind::Emoji, "e1", b"xyz").unwrap();
+        assert_eq!(cache.count(CacheKind::Image), 3);
+        assert_eq!(cache.count(CacheKind::Emoji), 1);
+        assert_eq!(cache.total(CacheKind::Emoji), 3);
+
+        cache.set_limits(limits(8, 1000));
+        assert_eq!(cache.limits().image, 8);
+        assert_eq!(cache.total(CacheKind::Image), 8);
+        assert_eq!(cache.count(CacheKind::Image), 2);
+        assert!(cache.get(CacheKind::Image, "a").is_none());
+        assert_eq!(cache.total(CacheKind::Emoji), 3);
+    }
+
+    #[test]
+    fn failed_commit_leaves_temp_for_fallback_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().into(), limits(100, 8)).unwrap();
+        let temp = cache.temp_path(CacheKind::Video).unwrap();
+        fs::write(&temp, b"movie-longer-than-quota").unwrap();
+        let err = cache
+            .commit_file(CacheKind::Video, "video:1", &temp)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            temp.exists(),
+            "caller can still play the downloaded temp file"
+        );
+        assert_eq!(cache.total(CacheKind::Video), 0);
+
+        // A runtime clear leaves in-flight temp downloads alone.
+        cache.clear(CacheKind::Video);
+        assert!(temp.exists());
+        fs::remove_file(&temp).unwrap();
+    }
+
+    #[test]
+    fn open_removes_legacy_files_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join("files").join("stale"), b"old").unwrap();
+        let cache = DiskCache::open(root.clone(), CacheLimits::default()).unwrap();
+        assert!(!root.join("files").exists());
+        assert_eq!(cache.total_all(), 0);
+    }
+
+    #[test]
+    fn unlimited_quota_never_evicts_or_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lim = limits(10, 10);
+        lim.image = u64::MAX;
+        let cache = DiskCache::open(dir.path().into(), lim).unwrap();
+        for key in ["a", "b", "c"] {
+            cache
+                .put(CacheKind::Image, key, b"0123456789abcdef")
+                .unwrap();
+        }
+        assert_eq!(cache.total(CacheKind::Image), 48);
+        assert_eq!(cache.count(CacheKind::Image), 3);
+        assert_eq!(cache.limits().image, u64::MAX);
+        // Switching back down to a finite quota evicts on demand.
+        cache.set_limits(limits(20, 10));
+        assert_eq!(cache.total(CacheKind::Image), 16);
     }
 }

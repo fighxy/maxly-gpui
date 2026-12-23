@@ -543,6 +543,14 @@ impl UiEvent {
     }
 }
 
+/// One file to upload as part of a staged message; `temp` files are deleted by the
+/// backend once their bytes are read for upload.
+#[derive(Debug, Clone)]
+pub struct OutgoingFileSpec {
+    pub path: PathBuf,
+    pub temp: bool,
+}
+
 /// What the UI asks the backend to do.
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -597,10 +605,24 @@ pub enum UiCommand {
         file_id: i64,
         name: String,
     },
-    /// Send a file from disk: images as photos, anything else as a file.
-    SendFile {
+    /// Save a photo into Downloads (from disk cache or over HTTP) with a matching extension.
+    SavePhoto { url: String, stem: String },
+    /// Save a video into Downloads: copy an already downloaded file or fetch and store it.
+    SaveVideo {
         chat_id: i64,
-        path: std::path::PathBuf,
+        message_id: i64,
+        video_id: i64,
+        token: Option<String>,
+        local_path: Option<std::path::PathBuf>,
+    },
+    /// Upload staged files from the composer (images as photos, rest as files) and
+    /// send them in one message with an optional caption and reply link.
+    SendAttachments {
+        chat_id: i64,
+        files: Vec<OutgoingFileSpec>,
+        text: String,
+        reply_to: Option<i64>,
+        elements: Vec<max_proto::schema::types::MessageElement>,
         cid: i64,
     },
     /// Upload and send a voice message.
@@ -774,7 +796,9 @@ impl UiCommand {
             UiCommand::Delete { .. } => "delete",
             UiCommand::FetchImage(_) => "fetch_image",
             UiCommand::DownloadFile { .. } => "download_file",
-            UiCommand::SendFile { .. } => "send_file",
+            UiCommand::SavePhoto { .. } => "save_photo",
+            UiCommand::SaveVideo { .. } => "save_video",
+            UiCommand::SendAttachments { .. } => "send_attachments",
             UiCommand::SendVoice { .. } => "send_voice",
             UiCommand::PlayAudio { .. } => "play_audio",
             UiCommand::LoadVideo { .. } => "load_video",
@@ -1506,7 +1530,9 @@ async fn demo_flow(
             }
             UiCommand::FetchImage(_)
             | UiCommand::DownloadFile { .. }
-            | UiCommand::SendFile { .. }
+            | UiCommand::SavePhoto { .. }
+            | UiCommand::SaveVideo { .. }
+            | UiCommand::SendAttachments { .. }
             | UiCommand::SendVoice { .. }
             | UiCommand::PlayAudio { .. }
             | UiCommand::CancelVideo { .. }
@@ -1823,11 +1849,17 @@ async fn demo_flow(
                 } else if let Some(n) = url.strip_prefix("demo://avatar/") {
                     Some(demo_avatar_svg(n))
                 } else {
-                    // A photo the user picked in the demo: read it locally, nothing leaves.
-                    tokio::fs::read(url.trim_start_matches("demo-file://"))
-                        .await
-                        .ok()
-                        .map(bytes::Bytes::from)
+                    // A photo the user picked or pasted in the demo: read it locally, nothing leaves.
+                    tokio::fs::read(
+                        crate::attachments::local_image_path(&url)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| {
+                                PathBuf::from(url.trim_start_matches("demo-file://"))
+                            }),
+                    )
+                    .await
+                    .ok()
+                    .map(bytes::Bytes::from)
                 };
                 let _ = ui.send(match bytes {
                     Some(bytes) => UiEvent::Image { url, bytes },
@@ -1912,37 +1944,104 @@ async fn demo_flow(
                 let _ = ui.send(UiEvent::ChatRemoved(chat_id));
             }
             UiCommand::DownloadFile { name, .. } => {
-                let _ = ui.send(UiEvent::Notice(format!("Демо: {name} не скачивается")));
+                let body = format!("Демо-файл: {name}\n").into_bytes();
+                let _ = ui.send(match save_download(&name, &body) {
+                    Ok(path) => UiEvent::Notice(format!("Сохранено: {}", path.display())),
+                    Err(e) => UiEvent::Notice(format!("Не удалось сохранить {name}: {e}")),
+                });
             }
-            UiCommand::SendFile { chat_id, path, cid } => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let size = tokio::fs::metadata(&path)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let mut row = demo_row(cid, true, "", now_ms(), Delivery::Sent);
-                row.attachments = vec![if media::is_photo_name(&name) {
-                    Attachment::Photo {
-                        photo_id: None,
-                        url: format!("demo-file://{}", path.display()),
-                        width: 0,
-                        height: 0,
-                    }
+            UiCommand::SavePhoto { url, stem } => {
+                let bytes = if let Some(path) = crate::attachments::local_image_path(&url) {
+                    tokio::fs::read(path).await.ok()
+                } else if let Some(rel) = url.strip_prefix("demo-file://") {
+                    tokio::fs::read(rel).await.ok()
+                } else if url.starts_with("demo://") {
+                    Some(demo_photo_svg().to_vec())
                 } else {
-                    Attachment::File {
-                        file_id: cid,
-                        name,
-                        size: i64::try_from(size).unwrap_or(0),
+                    None
+                };
+                let _ = ui.send(match bytes {
+                    Some(bytes) => {
+                        let ext = crate::attachments::photo_ext_for_bytes(&bytes, &url);
+                        let name = format!("{stem}.{ext}");
+                        match save_download(&name, &bytes) {
+                            Ok(path) => UiEvent::Notice(format!("Сохранено: {}", path.display())),
+                            Err(e) => UiEvent::Notice(format!("Не удалось сохранить фото: {e}")),
+                        }
                     }
-                }];
+                    None => UiEvent::Notice("Не удалось скачать фото".into()),
+                });
+            }
+            UiCommand::SaveVideo {
+                video_id,
+                local_path,
+                ..
+            } => {
+                let from_disk = match local_path {
+                    Some(src) => tokio::fs::read(src).await.ok(),
+                    None => None,
+                };
+                let bytes = from_disk.unwrap_or_else(|| DEMO_VIDEO.to_vec());
+                let name = format!("video_{video_id}.mp4");
+                let _ = ui.send(match save_download(&name, &bytes) {
+                    Ok(path) => UiEvent::Notice(format!("Сохранено: {}", path.display())),
+                    Err(e) => UiEvent::Notice(format!("Не удалось сохранить видео: {e}")),
+                });
+            }
+            UiCommand::SendAttachments {
+                chat_id,
+                files,
+                text,
+                cid,
+                ..
+            } => {
+                let mut attachments = Vec::new();
+                for spec in &files {
+                    let name = spec
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let size = tokio::fs::metadata(&spec.path)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let header = crate::attachments::read_header(&spec.path, 256);
+                    attachments.push(if crate::attachments::looks_like_photo(&name, &header) {
+                        Attachment::Photo {
+                            photo_id: None,
+                            url: crate::attachments::local_image_url(&spec.path),
+                            width: 640,
+                            height: 420,
+                        }
+                    } else {
+                        Attachment::File {
+                            file_id: cid,
+                            name,
+                            size: i64::try_from(size).unwrap_or(0),
+                        }
+                    });
+                }
                 tokio::time::sleep(Duration::from_millis(400)).await;
+                let mut row = demo_row(cid, true, &text, now_ms(), Delivery::Sent);
+                row.attachments = attachments;
                 let _ = ui.send(UiEvent::MessageAdded {
                     chat_id,
                     message: row,
                 });
+                let temp: Vec<PathBuf> = files
+                    .iter()
+                    .filter(|f| f.temp)
+                    .map(|f| f.path.clone())
+                    .collect();
+                if !temp.is_empty() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        for path in temp {
+                            let _ = tokio::fs::remove_file(path).await;
+                        }
+                    });
+                }
             }
             UiCommand::LoadSessions => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2615,6 +2714,25 @@ async fn run_logged_in(
                 let (http, waiters) = (http.clone(), waiters.clone());
                 match cmd {
                     UiCommand::FetchImage(url) => {
+                        // A local preview of an uploading photo: read from disk, never touch the net cache.
+                        if let Some(path) = crate::attachments::local_image_path(&url) {
+                            let path = path.to_path_buf();
+                            tokio::spawn(async move {
+                                let read = tokio::fs::read(&path).await.ok();
+                                let _ = ui.send(match read {
+                                    Some(bytes)
+                                        if crate::attachments::is_raster_photo_bytes(&bytes) =>
+                                    {
+                                        UiEvent::Image {
+                                            url,
+                                            bytes: bytes::Bytes::from(bytes),
+                                        }
+                                    }
+                                    _ => UiEvent::ImageFailed { url },
+                                });
+                            });
+                            continue;
+                        }
                         // A disk-cache hit is answered at once, before any network request —
                         // unless cached bytes are not a decodable image (corrupt entry): drop it.
                         if let Some(bytes) = cache.as_ref().and_then(|cache| cache.image(&url)) {
@@ -2670,9 +2788,147 @@ async fn run_logged_in(
                             });
                         });
                     }
-                    UiCommand::SendFile { chat_id, path, cid } => {
+                    UiCommand::SavePhoto { url, stem } => {
+                        let cache = cache.clone();
                         tokio::spawn(async move {
-                            let result = send_file(&handle, &http, &waiters, chat_id, &path, cid).await;
+                            let result: Result<Vec<u8>, String> = async {
+                                if let Some(path) = crate::attachments::local_image_path(&url) {
+                                    return tokio::fs::read(path).await.map_err(|e| e.to_string());
+                                }
+                                if let Some(bytes) = cache.as_ref().and_then(|c| c.image(&url)) {
+                                    return Ok(bytes.to_vec());
+                                }
+                                http.download(&url, media::MAX_DOWNLOAD)
+                                    .await
+                                    .map(|b| b.to_vec())
+                                    .map_err(|e| message(&e))
+                            }
+                            .await;
+                            let _ = ui.send(match result {
+                                Ok(bytes) => {
+                                    let ext = crate::attachments::photo_ext_for_bytes(&bytes, &url);
+                                    let name = format!("{stem}.{ext}");
+                                    match save_download(&name, &bytes) {
+                                        Ok(path) => UiEvent::Notice(format!("Сохранено: {}", path.display())),
+                                        Err(e) => UiEvent::Notice(format!("Не удалось сохранить фото: {e}")),
+                                    }
+                                }
+                                Err(e) => {
+                                    crate::trace::note(&format!("save photo failed: {e}"));
+                                    UiEvent::Notice(format!("Не удалось скачать фото: {e}"))
+                                }
+                            });
+                        });
+                    }
+                    UiCommand::SaveVideo {
+                        chat_id,
+                        message_id,
+                        video_id,
+                        token,
+                        local_path,
+                    } => {
+                        let cache = cache.clone();
+                        tokio::spawn(async move {
+                            let stem = format!("video_{video_id}");
+                            // 1. An already downloaded local file (player path) copies straight away.
+                            if let Some(src) = local_path.filter(|p| p.is_file()) {
+                                let src2 = src.clone();
+                                let copied = tokio::task::spawn_blocking(move || {
+                                    save_file_copy(&stem, &src2)
+                                })
+                                .await;
+                                let _ = ui.send(match copied {
+                                    Ok(Ok(path)) => UiEvent::Notice(format!("Сохранено: {}", path.display())),
+                                    Ok(Err(e)) => UiEvent::Notice(format!("Не удалось сохранить видео: {e}")),
+                                    Err(e) => UiEvent::Notice(format!("Не удалось сохранить видео: {e}")),
+                                });
+                                return;
+                            }
+                            // 2. Already in the video cache: copy without downloading again.
+                            if let Some(src) = cache.as_ref().and_then(|c| c.video_path(chat_id, message_id, video_id)) {
+                                let copied = tokio::task::spawn_blocking(move || {
+                                    save_file_copy(&stem, &src)
+                                })
+                                .await;
+                                let _ = ui.send(match copied {
+                                    Ok(Ok(path)) => UiEvent::Notice(format!("Сохранено: {}", path.display())),
+                                    Ok(Err(e)) => UiEvent::Notice(format!("Не удалось сохранить видео: {e}")),
+                                    Err(e) => UiEvent::Notice(format!("Не удалось сохранить видео: {e}")),
+                                });
+                                return;
+                            }
+                            let _ = ui.send(UiEvent::Notice("Видео скачивается для сохранения…".into()));
+                            let result: Result<PathBuf, String> = async {
+                                let t = handle.transport().map_err(|e| message(&e))?;
+                                let url = media::video_url(&t, chat_id, message_id, video_id, token.as_deref())
+                                    .await
+                                    .map_err(|e| message(&e))?
+                                    .ok_or_else(|| "сервер не вернул MP4 для этого видео".to_string())?;
+                                let (temp, in_cache) = match &cache {
+                                    Some(c) => (c.video_temp().map_err(|e| e.to_string())?, true),
+                                    None => (
+                                        std::env::temp_dir().join(format!(
+                                            "maxly-save-video-{}-{message_id}-{video_id}.mp4",
+                                            std::process::id()
+                                        )),
+                                        false,
+                                    ),
+                                };
+                                if let Err(e) = http
+                                    .download_file(&url, media::MAX_VIDEO, &temp, |_, _| {})
+                                    .await
+                                {
+                                    let _ = std::fs::remove_file(&temp);
+                                    return Err(message(&e));
+                                }
+                                let committed = if in_cache {
+                                    cache.as_ref().and_then(|c| {
+                                        c.commit_video(chat_id, message_id, video_id, &temp).ok()
+                                    })
+                                } else {
+                                    None
+                                };
+                                let src = committed.unwrap_or_else(|| temp.clone());
+                                let src2 = src.clone();
+                                let temp2 = temp.clone();
+                                let saved = tokio::task::spawn_blocking(move || {
+                                    save_file_copy(&stem, &src2)
+                                })
+                                .await
+                                .map_err(|e| e.to_string())?;
+                                if src == temp || !in_cache {
+                                    let _ = std::fs::remove_file(&temp2);
+                                }
+                                saved.map_err(|e| e.to_string())
+                            }
+                            .await;
+                            let _ = ui.send(match result {
+                                Ok(path) => UiEvent::Notice(format!("Сохранено: {}", path.display())),
+                                Err(e) => {
+                                    crate::trace::note(&format!("save video failed: {e}"));
+                                    UiEvent::Notice(format!("Не удалось сохранить видео: {e}"))
+                                }
+                            });
+                        });
+                    }
+                    UiCommand::SendAttachments {
+                        chat_id,
+                        files,
+                        text,
+                        reply_to,
+                        elements,
+                        cid,
+                    } => {
+                        tokio::spawn(async move {
+                            let batch = AttachmentSendBatch {
+                                files,
+                                text,
+                                reply_to,
+                                elements,
+                                cid,
+                            };
+                            let result =
+                                send_attachments(&handle, &http, &waiters, chat_id, batch).await;
                             let _ = ui.send(match result {
                                 Ok(sent) => {
                                     let names = names.read().unwrap_or_else(PoisonError::into_inner);
@@ -4280,63 +4536,124 @@ async fn run_logged_in(
 
 type FileWaiters = std::collections::HashMap<i64, tokio::sync::oneshot::Sender<Option<String>>>;
 
-/// Largest file the client sends.
-const MAX_UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
+/// Upload staged files one after another (so several files never sit in RAM at once),
+/// clean up clipboard temp files and send them as one message with `text` and `reply_to`.
+struct AttachmentSendBatch {
+    files: Vec<OutgoingFileSpec>,
+    text: String,
+    reply_to: Option<i64>,
+    elements: Vec<max_proto::schema::types::MessageElement>,
+    cid: i64,
+}
 
-/// Upload a file from disk and send it: images as photos, anything else as a file after the
-/// server's NOTIF_ATTACH.
-async fn send_file(
+async fn send_attachments(
     handle: &max_core::SupervisorHandle,
     http: &Http,
     waiters: &std::sync::Mutex<FileWaiters>,
     chat_id: i64,
-    path: &std::path::Path,
-    cid: i64,
+    batch: AttachmentSendBatch,
 ) -> Result<messages::SendResponse, String> {
+    let AttachmentSendBatch {
+        files,
+        text,
+        reply_to,
+        elements,
+        cid,
+    } = batch;
+    if files.is_empty() {
+        return Err("нет вложений для отправки".into());
+    }
+    // Temp files from the clipboard stay on disk until the whole send finishes so
+    // the pending bubble's `local-file://` preview never races with deletion.
+    let cleanup_temp = |files: &[OutgoingFileSpec]| {
+        let temp: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| f.temp)
+            .map(|f| f.path.clone())
+            .collect();
+        tokio::spawn(async move {
+            for path in temp {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        });
+    };
+    let mut attachments = Vec::with_capacity(files.len());
+    for spec in &files {
+        match upload_one_attachment(handle, http, waiters, &spec.path).await {
+            Ok(attachment) => attachments.push(attachment),
+            Err(e) => {
+                cleanup_temp(&files);
+                return Err(e);
+            }
+        }
+    }
+    let result = match handle.transport() {
+        Ok(t) => {
+            let caption = (!text.trim().is_empty()).then_some(text.as_str());
+            media::send_attachments(&t, chat_id, &attachments, caption, reply_to, &elements, cid)
+                .await
+                .map_err(|e| message(&e))
+        }
+        Err(e) => Err(message(&e)),
+    };
+    cleanup_temp(&files);
+    result
+}
+
+/// Upload one file from disk: raster photos as photos, anything else as a file after
+/// the server's NOTIF_ATTACH.
+async fn upload_one_attachment(
+    handle: &max_core::SupervisorHandle,
+    http: &Http,
+    waiters: &std::sync::Mutex<FileWaiters>,
+    path: &std::path::Path,
+) -> Result<OutgoingAttachment, String> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".into());
     let size = tokio::fs::metadata(path)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{name}: {e}"))?
         .len();
-    if size > MAX_UPLOAD {
+    if size > crate::attachments::MAX_UPLOAD_BYTES {
         return Err(format!("{name}: файл больше 2 ГБ"));
     }
-    let data = bytes::Bytes::from(tokio::fs::read(path).await.map_err(|e| e.to_string())?);
-    let t = handle.transport().map_err(|e| message(&e))?;
-    let attachment = if media::is_photo_name(&name) {
-        let token = media::upload_photo(&t, http, data, &name, media::photo_mime(&name))
+    let data = bytes::Bytes::from(
+        tokio::fs::read(path)
             .await
-            .map_err(|e| message(&e))?;
-        OutgoingAttachment::Photo { token }
+            .map_err(|e| format!("{name}: {e}"))?,
+    );
+    let t = handle.transport().map_err(|e| message(&e))?;
+    if crate::attachments::looks_like_photo(&name, &data) {
+        let mime = crate::attachments::photo_mime_for(&name, &data);
+        let token = media::upload_photo(&t, http, data, &name, mime)
+            .await
+            .map_err(|e| format!("{name}: {}", message(&e)))?;
+        Ok(OutgoingAttachment::Photo { token })
     } else {
         // Register before the upload so a fast NOTIF_ATTACH is not missed.
         let (tx, rx) = tokio::sync::oneshot::channel();
         let file_id = media::upload_file(&t, http, data, &name)
             .await
-            .map_err(|e| message(&e))?;
+            .map_err(|e| format!("{name}: {}", message(&e)))?;
         waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(file_id, tx);
         match tokio::time::timeout(Duration::from_secs(120), rx).await {
             Ok(Ok(None)) => {}
-            Ok(Ok(Some(error))) => return Err(format!("сервер не принял файл: {error}")),
+            Ok(Ok(Some(error))) => return Err(format!("сервер не принял файл {name}: {error}")),
             Ok(Err(_)) | Err(_) => {
                 waiters
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&file_id);
-                return Err("сервер не подтвердил файл".into());
+                return Err(format!("сервер не подтвердил файл {name}"));
             }
         }
-        OutgoingAttachment::File { file_id }
-    };
-    media::send_attachment(&t, chat_id, &attachment, None, cid)
-        .await
-        .map_err(|e| message(&e))
+        Ok(OutgoingAttachment::File { file_id })
+    }
 }
 
 /// Read a voice file, upload it and send it as an `AUDIO` message.
@@ -4355,7 +4672,7 @@ async fn send_voice_file(
         .await
         .map_err(|e| e.to_string())?
         .len();
-    if size > MAX_UPLOAD {
+    if size > crate::attachments::MAX_UPLOAD_BYTES {
         return Err(format!("{name}: файл больше 2 ГБ"));
     }
     let duration = crate::audio::duration_ms(path);
@@ -4369,36 +4686,35 @@ async fn send_voice_file(
         .map_err(|e| message(&e))
 }
 
-/// Save bytes into the Downloads folder under a name that does not overwrite anything.
-pub fn save_download(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
-    let clean: String = name
-        .chars()
-        .map(|c| {
-            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let clean = if clean.trim().is_empty() {
-        "file".to_string()
-    } else {
-        clean
-    };
-    let (stem, ext) = match clean.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (clean.clone(), String::new()),
-    };
-    let mut path = dir.join(&clean);
-    let mut n = 1;
-    while path.exists() {
-        path = dir.join(format!("{stem} ({n}){ext}"));
-        n += 1;
+/// Where saved media goes: the configured XDG/system Downloads folder, otherwise
+/// `~/Downloads` (the XDG user-dirs default), and only then a fallback under the
+/// local data dir — never a silent write into a volatile temp path.
+fn download_dir() -> std::path::PathBuf {
+    if let Some(dir) = dirs::download_dir() {
+        return dir;
     }
-    std::fs::write(&path, bytes)?;
-    Ok(path)
+    if let Some(home) = dirs::home_dir() {
+        return home.join("Downloads");
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Maxly")
+        .join("Downloads")
+}
+
+/// Save bytes into Downloads under a sanitized name that never overwrites another
+/// file (atomic exclusive creation; partial files are removed on write errors).
+pub fn save_download(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    crate::attachments::save_unique_in(&download_dir(), name, |file| {
+        std::io::Write::write_all(file, bytes)
+    })
+}
+
+/// Copy an existing local file (such as a cached video with a hash name and no
+/// extension) into Downloads under `stem` plus `.mp4`.
+pub fn save_file_copy(stem: &str, src: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let name = format!("{stem}.mp4");
+    crate::attachments::copy_unique_in(&download_dir(), &name, src)
 }
 
 /// Who is who, for message rows: our id and contact names from the last LOGIN.

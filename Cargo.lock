@@ -4914,6 +4914,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "winsafe",
+ "x11rb",
  "zeroize",
 ]
 

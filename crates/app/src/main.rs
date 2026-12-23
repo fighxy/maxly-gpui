@@ -8,6 +8,7 @@
 
 mod album;
 mod app_view;
+mod attachments;
 mod audio;
 mod backend;
 mod cache;
@@ -204,7 +205,11 @@ icon_assets!(
         Clock,
         Keyboard,
         Languages,
-        Shield
+        Shield,
+        Upload,
+        Image,
+        Images,
+        Film
     ]
 );
 

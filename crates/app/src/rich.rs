@@ -80,6 +80,11 @@ fn bare(url: &str) -> String {
         .to_string()
 }
 
+/// Normalized address key for deduplicating links and cards.
+pub fn url_key(url: &str) -> String {
+    bare(url)
+}
+
 /// The link text says something other than where it leads.
 pub fn is_hidden(label: &str, url: &str) -> bool {
     bare(label) != bare(url)

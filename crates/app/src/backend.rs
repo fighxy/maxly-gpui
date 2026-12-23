@@ -1867,14 +1867,23 @@ async fn demo_flow(
                 });
             }
             UiCommand::LinkInfo(link) => {
+                let slug = link.rsplit('/').next().unwrap_or("demo");
+                let hash = slug
+                    .bytes()
+                    .fold(0usize, |acc, b| acc.wrapping_add(usize::from(b)));
+                let title = match slug {
+                    "demo_rayon" => "Новости района".to_string(),
+                    "demo_scheme" => "Схема работ коммунальных служб".to_string(),
+                    _ => format!("Канал {slug}"),
+                };
                 let _ = ui.send(UiEvent::LinkCard {
                     url: link.clone(),
                     card: Some(Attachment::Share {
                         url: link,
-                        title: "Соседи".into(),
+                        title,
                         description: "12 участников".into(),
                         host: "max.ru".into(),
-                        image: Some("demo://avatar/2".into()),
+                        image: Some(format!("demo://avatar/{}", hash % 5)),
                         sensitive: false,
                     }),
                 });
@@ -2339,7 +2348,7 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
         (false, "Электрички в субботу: 9:12, 9:47, 10:20", 12),
         (false, "До завтра! 👋", 5),
     ];
-    lines
+    let mut rows: Vec<MessageRow> = lines
         .iter()
         .enumerate()
         .map(|(i, (out, text, minutes_ago))| {
@@ -2500,7 +2509,38 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
             }];
             voice
         }))
-        .collect()
+        .collect();
+    if chat_id == 4 {
+        // News posts with several links: repeated `max.ru` addresses collapse into
+        // one preview card, and a post that already has a `SHARE` card keeps just it.
+        let mut multi = demo_row(
+            chat_id * 100 + 20,
+            false,
+            "Подробности отключения: https://max.ru/demo_rayon, схема работ https://max.ru/demo_scheme, повтор https://max.ru/demo_rayon",
+            now - 60_000,
+            Delivery::Sent,
+        );
+        multi.cid = None;
+        let mut with_share = demo_row(
+            chat_id * 100 + 21,
+            false,
+            "Карта отключений на сайте: https://example.com/water и канал https://max.ru/demo_water",
+            now - 30_000,
+            Delivery::Sent,
+        );
+        with_share.cid = None;
+        with_share.attachments.push(Attachment::Share {
+            url: "https://example.com/water".into(),
+            title: "Водоканал — отключения".into(),
+            description: "Официальная карта отключений по районам".into(),
+            host: "example.com".into(),
+            image: Some("demo://photo/640x360".into()),
+            sensitive: false,
+        });
+        rows.push(multi);
+        rows.push(with_share);
+    }
+    rows
 }
 
 // ---- real ----------------------------------------------------------------------------------

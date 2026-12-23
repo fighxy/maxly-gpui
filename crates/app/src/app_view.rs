@@ -468,6 +468,10 @@ fn delivery_tick_icon(tick: DeliveryTick, dark: bool) -> AnyElement {
 /// intrinsic ratio into the layout style, which can override the box height and
 /// overlap the card's text (or misplace the sprite on warm-cache renders).
 const SHARE_CARD_W: f32 = 340.;
+/// At most this many `max.ru` links per message are asked about with `LINK_INFO`.
+const MAX_LINK_INFO_PER_MESSAGE: usize = 4;
+/// Cap on server `SHARE` cards stacked in one bubble.
+const MAX_SHARE_CARDS: usize = 3;
 const SHARE_IMG_H: f32 = 160.;
 
 /// Width of the centered conversation column, px.
@@ -2208,7 +2212,7 @@ impl AppView {
             return;
         };
         for (ix, message) in history.messages.iter().enumerate() {
-            if uncovered_max_links(message).iter().any(|u| u == url) {
+            if link_info_urls(message).iter().any(|u| u == url) {
                 self.history_list.remeasure_items(ix..ix + 1);
             }
         }
@@ -2258,7 +2262,7 @@ impl AppView {
                     }
                     keys.push(key);
                     images.extend(image_urls(message));
-                    links.extend(uncovered_max_links(message));
+                    links.extend(link_info_urls(message));
                     lotties.extend(lottie_urls(message));
                 }
                 (keys, images, links, lotties, window_lotties)
@@ -6541,21 +6545,10 @@ impl AppView {
         });
     }
 
-    /// Link cards under the text: `SHARE` attachments, then a cached `LINK_INFO` card for a
-    /// `max.ru` link that has none.
+    /// Link cards under the text: server `SHARE` cards, or — when the server attached none —
+    /// one `LINK_INFO` card for the first `max.ru` link that has a ready preview.
     fn share_cards(&self, m: &MessageRow) -> Vec<Attachment> {
-        let mut cards: Vec<Attachment> = m
-            .attachments
-            .iter()
-            .filter(|a| matches!(a, Attachment::Share { .. }))
-            .cloned()
-            .collect();
-        for url in uncovered_max_links(m) {
-            if let Some(Some(card)) = self.link_cards.get(&url) {
-                cards.push(card.clone());
-            }
-        }
-        cards
+        pick_link_cards(&m.attachments, &link_info_urls(m), &self.link_cards)
     }
 
     /// One link card. A left click opens the address the way a link in the text does.
@@ -13666,8 +13659,9 @@ fn lottie_urls(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
-/// `max.ru` links in the message that have no `SHARE` card of their own yet.
+/// Unique `max.ru` links in text order that have no `SHARE` card of their own yet.
 fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
+    let mut seen = HashSet::new();
     rich::links(&m.marks)
         .into_iter()
         .filter(|link| rich::is_max_link(&link.url))
@@ -13676,8 +13670,58 @@ fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
                 |a| matches!(a, Attachment::Share { url, .. } if !rich::is_hidden(url, &link.url)),
             )
         })
+        .filter(|link| seen.insert(rich::url_key(&link.url)))
         .map(|link| link.url)
         .collect()
+}
+
+/// Links to ask `LINK_INFO` for. A message with server `SHARE` cards shows those and
+/// fetches nothing extra; otherwise at most `MAX_LINK_INFO_PER_MESSAGE` links, so a
+/// news post listing many addresses never triggers a request storm.
+fn link_info_urls(m: &MessageRow) -> Vec<String> {
+    if m.attachments
+        .iter()
+        .any(|a| matches!(a, Attachment::Share { .. }))
+    {
+        return Vec::new();
+    }
+    uncovered_max_links(m)
+        .into_iter()
+        .take(MAX_LINK_INFO_PER_MESSAGE)
+        .collect()
+}
+
+/// Picks the link cards for a bubble. Same-address `SHARE` duplicates are merged and
+/// extra `LINK_INFO` cards are never stacked: one card for the first link with a
+/// ready preview. Remaining URLs stay clickable in the message text.
+fn pick_link_cards(
+    attachments: &[Attachment],
+    info_urls: &[String],
+    cache: &HashMap<String, Option<Attachment>>,
+) -> Vec<Attachment> {
+    let mut seen = HashSet::new();
+    let mut cards = Vec::new();
+    for a in attachments {
+        let Attachment::Share { url, .. } = a else {
+            continue;
+        };
+        if !url.is_empty() && !seen.insert(rich::url_key(url)) {
+            continue;
+        }
+        cards.push(a.clone());
+        if cards.len() >= MAX_SHARE_CARDS {
+            return cards;
+        }
+    }
+    if cards.is_empty() {
+        for url in info_urls {
+            if let Some(Some(card)) = cache.get(url) {
+                cards.push(card.clone());
+                break;
+            }
+        }
+    }
+    cards
 }
 
 /// Russian plural form of "N файлов" for cache file counts.
@@ -13992,5 +14036,111 @@ mod lottie_cache_tests {
         };
         assert_eq!(normal.frame_delay_ms(), 33);
         assert_eq!(normal.frame_ix(t0 + Duration::from_millis(250)), 7);
+    }
+}
+
+#[cfg(test)]
+mod link_preview_tests {
+    use super::{
+        Attachment, MAX_LINK_INFO_PER_MESSAGE, MessageRow, link_info_urls, pick_link_cards, rich,
+        uncovered_max_links,
+    };
+    use std::collections::HashMap;
+
+    fn share(url: &str, title: &str) -> Attachment {
+        Attachment::Share {
+            url: url.to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            host: String::new(),
+            image: None,
+            sensitive: false,
+        }
+    }
+
+    fn row(text: &str) -> MessageRow {
+        MessageRow {
+            text: text.to_string(),
+            marks: rich::autolinks(text, &[]),
+            ..MessageRow::default()
+        }
+    }
+
+    #[test]
+    fn repeated_links_collapse_to_one_uncovered_entry() {
+        let m = row("Смотри https://max.ru/a, потом https://max.ru/a/ и ещё раз max.ru");
+        assert_eq!(m.marks.len(), 2, "two autolinks (www. missing in third)");
+        let m2 = row("https://max.ru/a https://max.ru/a https://max.ru/b");
+        assert_eq!(
+            uncovered_max_links(&m2),
+            vec![
+                "https://max.ru/a".to_string(),
+                "https://max.ru/b".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_link_info_card_for_first_ready_link_and_none_for_uncovered_preview() {
+        let m = row("https://max.ru/first https://max.ru/second https://max.ru/third");
+        let urls = link_info_urls(&m);
+        assert_eq!(urls.len(), 3);
+
+        let mut cache = HashMap::new();
+        cache.insert("https://max.ru/first".to_string(), None);
+        cache.insert(
+            "https://max.ru/second".to_string(),
+            Some(share("https://max.ru/second", "Второй")),
+        );
+        cache.insert(
+            "https://max.ru/third".to_string(),
+            Some(share("https://max.ru/third", "Третий")),
+        );
+
+        let picked = pick_link_cards(&m.attachments, &urls, &cache);
+        assert_eq!(picked.len(), 1, "only one preview card under the bubble");
+        assert!(matches!(
+            &picked[0],
+            Attachment::Share { title, .. } if title == "Второй"
+        ));
+    }
+
+    #[test]
+    fn server_share_card_suppresses_extra_link_info_fetch_and_cards() {
+        let mut m = row("https://max.ru/a https://max.ru/b");
+        m.attachments.push(share("https://max.ru/a", "Канал A"));
+        assert_eq!(
+            uncovered_max_links(&m),
+            vec!["https://max.ru/b".to_string()]
+        );
+        assert!(link_info_urls(&m).is_empty(), "no LINK_INFO fetch needed");
+
+        let mut cache = HashMap::new();
+        cache.insert(
+            "https://max.ru/b".to_string(),
+            Some(share("https://max.ru/b", "Канал B")),
+        );
+        let picked = pick_link_cards(&m.attachments, &link_info_urls(&m), &cache);
+        assert_eq!(picked, m.attachments);
+    }
+
+    #[test]
+    fn link_info_requests_per_message_and_server_cards_are_bounded() {
+        let text = (0..10)
+            .map(|i| format!("https://max.ru/c{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let m = row(&text);
+        assert_eq!(link_info_urls(&m).len(), MAX_LINK_INFO_PER_MESSAGE);
+
+        let mut m2 = MessageRow::default();
+        for i in 0..(MAX_LINK_INFO_PER_MESSAGE + 3) {
+            m2.attachments
+                .push(share(&format!("https://max.ru/s{i}"), "Канал"));
+            m2.attachments
+                .push(share(&format!("https://max.ru/s{i}/"), "Дубль"));
+        }
+        let picked = pick_link_cards(&m2.attachments, &[], &HashMap::new());
+        assert_eq!(picked.len(), 3, "capped and deduplicated server cards");
     }
 }

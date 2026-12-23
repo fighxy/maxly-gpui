@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::base::MotionReveal;
+use gpui_kit::base::{MotionReveal, MotionStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, *};
@@ -45,6 +46,7 @@ use crate::search::{
     contains_folded, folded_query, highlighted_text, message_haystack, search_snippet,
 };
 use crate::settings::{FONT_SIZE_MAX, FONT_SIZE_MIN, FontChoice, ThemeChoice, UiSettings};
+use crate::transcribe::{self, TranscribeUi};
 use crate::video;
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
 use crate::{motion, palette, qr, rich};
@@ -523,6 +525,12 @@ pub struct AppView {
     transcripts: HashMap<(i64, i64), (Option<String>, i8)>,
     /// Voice messages with a transcription request in flight.
     transcribing: HashSet<(i64, i64)>,
+    /// Voice messages whose cached transcript is expanded below the player.
+    transcript_open: HashSet<(i64, i64)>,
+    /// Last sampled reveal progress per open transcript, for list height remeasurement.
+    transcript_last_progress: RefCell<HashMap<(i64, i64), f32>>,
+    /// Transcript bubbles whose row height must be remeasured on the next frame.
+    transcript_dirty: RefCell<HashSet<(i64, i64)>>,
     histories: HashMap<i64, History>,
     phone: Entity<InputState>,
     code: Entity<InputState>,
@@ -901,6 +909,9 @@ impl AppView {
             pinned: None,
             transcripts: HashMap::new(),
             transcribing: HashSet::new(),
+            transcript_open: HashSet::new(),
+            transcript_last_progress: RefCell::new(HashMap::new()),
+            transcript_dirty: RefCell::new(HashSet::new()),
             phone,
             code,
             password,
@@ -1356,6 +1367,9 @@ impl AppView {
                 self.pinned = None;
                 self.transcripts.clear();
                 self.transcribing.clear();
+                self.transcript_open.clear();
+                self.transcript_last_progress.borrow_mut().clear();
+                self.transcript_dirty.borrow_mut().clear();
                 self.histories.clear();
                 self.history_for = None;
                 self.shown_transcript = None;
@@ -1556,16 +1570,25 @@ impl AppView {
                 status,
             } => {
                 self.transcribing.remove(&(chat_id, message_id));
-                let entry = self
-                    .transcripts
-                    .entry((chat_id, message_id))
-                    .or_insert((None, status));
+                if let Screen::Main { status, .. } = &mut self.screen
+                    && status.as_deref() == Some("Расшифровывается…")
+                {
+                    *status = None;
+                }
+                let key = (chat_id, message_id);
+                let entry = self.transcripts.entry(key).or_insert((None, status));
                 if text.is_some() {
                     entry.0 = text;
                     entry.1 = status;
+                    // Fresh result (or a successful retry) opens automatically.
+                    self.transcript_open.insert(key);
                 } else if entry.0.is_none() {
                     entry.1 = status;
                 }
+                // Update the virtualized row height right away (and on reduced motion,
+                // where the reveal itself plays without frames).
+                self.remeasure_id(chat_id, message_id);
+                self.invalidate_read_check();
             }
             UiEvent::SelfPresence(snapshot) => {
                 self.self_presence_loading = false;
@@ -5888,10 +5911,15 @@ impl AppView {
         chat_id: i64,
         m: &MessageRow,
         a: &Attachment,
-        index: usize,
         meta: Option<AnyElement>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let index = m
+            .attachments
+            .iter()
+            .position(|item| std::ptr::eq(item, a))
+            .unwrap_or(0);
         match a {
             Attachment::Photo { url, .. } | Attachment::Sticker { url } => {
                 let sticker = matches!(a, Attachment::Sticker { .. });
@@ -5940,78 +5968,71 @@ impl AppView {
                 let key = (chat_id, message_id);
                 let transcript = self.transcripts.get(&key);
                 let text = transcript.and_then(|(text, _)| text.clone());
+                let has_text = text.is_some();
                 let status = transcript.map(|(_, status)| *status);
-                let loading = self.transcribing.contains(&key) || status == Some(0);
-                let hint = match status {
-                    _ if text.is_some() => None,
-                    Some(2) => Some("Не удалось расшифровать"),
-                    Some(3) => Some("Голосовое ещё обрабатывается"),
-                    _ => None,
-                };
+                let in_flight = self.transcribing.contains(&key);
+                let open = self.transcript_open.contains(&key);
+                let ui_state = transcribe::state(in_flight, has_text, open, transcript.is_some());
+                let label = transcribe::button_label(ui_state);
+                let hint = transcribe::hint(ui_state, status);
                 let dark = cx.theme().is_dark();
                 let link = palette::link(dark);
-                let label = if loading {
-                    "Расшифровка…"
-                } else if hint.is_some() {
-                    "Повторить"
+                let button_bg = if ui_state == TranscribeUi::Open {
+                    link.opacity(0.18)
                 } else {
-                    "Расшифровать"
+                    link.opacity(0.11)
                 };
-                let icon_color = if hint.is_some() && !loading {
-                    cx.theme().danger
-                } else {
-                    link
+                let icon: AnyElement = match ui_state {
+                    TranscribeUi::Loading => Spinner::new().xsmall().color(link).into_any_element(),
+                    TranscribeUi::Open => Icon::new(Lucide::ChevronUp)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
+                    TranscribeUi::Collapsed => Icon::new(Lucide::ChevronDown)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
+                    TranscribeUi::Failed => Icon::new(Lucide::RotateCcw)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
+                    TranscribeUi::Idle => Icon::new(Lucide::FileText)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
                 };
-                let transcribe = (message_id != 0 && text.is_none()).then(|| {
+                let transcribe_button = (message_id != 0).then(|| {
                     Button::new((
                         "audio-transcribe",
                         u64::from_ne_bytes(m.id.to_ne_bytes()).wrapping_add(index as u64),
                     ))
                     .small()
                     .ghost()
-                    .w(px(30.))
-                    .h(px(24.))
-                    .px_0()
+                    .h(px(26.))
+                    .px_2()
                     .rounded(px(8.))
-                    .bg(link.opacity(0.12))
+                    .bg(button_bg)
+                    .disabled(in_flight)
                     .tooltip(label)
-                    .disabled(loading)
-                    .child(if loading {
-                        h_flex().items_center().justify_center().child(
+                    .child(
+                        h_flex().gap_1p5().items_center().child(icon).child(
                             div()
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(icon_color)
-                                .child("…"),
-                        )
-                    } else {
-                        h_flex()
-                            .gap(px(2.))
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(Lucide::ArrowRight)
-                                    .size_3()
-                                    .text_color(icon_color),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(icon_color)
-                                    .child("T"),
-                            )
-                    })
+                                .text_color(link)
+                                .child(label),
+                        ),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.transcribe_audio(chat_id, message_id, audio_id, cx)
+                        if has_text {
+                            this.toggle_transcript(key, cx);
+                        } else {
+                            this.transcribe_audio(chat_id, message_id, audio_id, cx);
+                        }
                     }))
                 });
                 let waveform = self.audio_waveform(audio_id, *duration, dark);
-                let top = h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(waveform)
-                    .when_some(transcribe, |this, button| this.child(button));
+                let top = h_flex().items_center().gap_2().child(waveform);
                 let bottom = h_flex()
                     .w_full()
                     .items_center()
@@ -6052,13 +6073,74 @@ impl AppView {
                         })),
                     )
                     .child(v_flex().min_w_0().gap(px(2.)).child(top).child(bottom));
-                let mut block = v_flex().gap_2().child(row);
-                if let Some(text) = text {
-                    block = block.child(div().w_full().text_sm().opacity(0.85).child(text));
+
+                // The transcript text lives in `self.transcripts` even while hidden, so
+                // `MotionReveal` plays both expand and collapse smoothly and reverses mid-flight.
+                let show_text = has_text && open;
+                let reveal =
+                    motion::presence((row_key(m), "transcript-reveal"), show_text, window, cx);
+                {
+                    let mut last = self.transcript_last_progress.borrow_mut();
+                    let changed = last
+                        .get(&key)
+                        .is_none_or(|prev| (prev - reveal.progress).abs() > f32::EPSILON);
+                    if changed {
+                        last.insert(key, reveal.progress);
+                        self.transcript_dirty.borrow_mut().insert(key);
+                    } else if !matches!(
+                        reveal.status,
+                        MotionStatus::Delayed | MotionStatus::Running
+                    ) {
+                        last.remove(&key);
+                    }
                 }
-                if let Some(hint) = hint {
-                    block = block.child(div().text_xs().opacity(0.7).child(hint));
+                let key_id = row_key(m);
+                let mut block = v_flex().w_full().gap_2().child(row);
+                if transcribe_button.is_some() {
+                    block = block.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .when_some(transcribe_button, |this, b| this.child(b))
+                            .when_some(hint, |this, text| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if status == Some(3) {
+                                            cx.theme().muted_foreground
+                                        } else {
+                                            cx.theme().danger
+                                        })
+                                        .child(text),
+                                )
+                            }),
+                    );
+                } else if let Some(hint) = hint {
+                    block = block.child(div().text_xs().text_color(cx.theme().danger).child(hint));
                 }
+                block = block.when(reveal.should_render(), |this| {
+                    let fg = palette::bubble(m.out, dark).fg;
+                    let card = div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .bg(link.opacity(if dark { 0.10 } else { 0.07 }))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_sm()
+                                .text_color(fg.opacity(0.92))
+                                .child(text.unwrap_or_default()),
+                        )
+                        .into_any_element();
+                    this.child(motion::reveal(
+                        ("transcript-reveal", key_id),
+                        reveal.progress,
+                        card,
+                    ))
+                });
                 block.into_any_element()
             }
             Attachment::File {
@@ -7707,8 +7789,7 @@ impl AppView {
         attachments.extend(
             m.attachments
                 .iter()
-                .enumerate()
-                .filter(|(_, a)| {
+                .filter(|a| {
                     !matches!(
                         a,
                         Attachment::Other { .. }
@@ -7717,12 +7798,12 @@ impl AppView {
                             | Attachment::Share { .. }
                     )
                 })
-                .map(|(i, a)| {
+                .map(|a| {
                     let meta = voice_only.then(|| {
                         Self::bubble_meta(m, read, checks, status, dark, bpal.muted, cx)
                             .into_any_element()
                     });
-                    self.attachment_view(chat_id, m, a, i, meta, cx)
+                    self.attachment_view(chat_id, m, a, meta, window, cx)
                 }),
         );
         // With an album the caption wraps at the album's width, as in other messengers.
@@ -8392,6 +8473,7 @@ impl AppView {
                 self.history_list.remeasure_items(count - 1..count);
             }
         }
+        self.sync_transcript_reveals(chat.id);
         let chat_id = chat.id;
         let can_write = chat.kind != ChatKind::Channel || chat.can_write;
         // The pickers above the composer keep their content while closed, so
@@ -10302,7 +10384,45 @@ impl AppView {
         }
     }
 
-    /// Ask the server to transcribe one voice message.
+    /// Flip a cached transcript between shown and hidden without touching the network,
+    /// remeasuring the row height and read-mark check for the changed bubble.
+    fn toggle_transcript(&mut self, key: (i64, i64), cx: &mut Context<Self>) {
+        if self.transcript_open.remove(&key) {
+            // now hidden
+        } else {
+            self.transcript_open.insert(key);
+        }
+        self.remeasure_id(key.0, key.1);
+        self.invalidate_read_check();
+        cx.notify();
+    }
+
+    /// Remeasure transcript bubbles whose reveal height changed on the previous frame.
+    /// Must run outside list layout (`render_chat` before building `list`).
+    fn sync_transcript_reveals(&self, chat_id: i64) {
+        let mut dirty = self.transcript_dirty.borrow_mut();
+        if dirty.is_empty() {
+            return;
+        }
+        let keys: Vec<i64> = dirty
+            .iter()
+            .filter_map(|(cid, mid)| (*cid == chat_id).then_some(*mid))
+            .collect();
+        dirty.retain(|(cid, _)| *cid != chat_id);
+        drop(dirty);
+        let Some(history) = self.histories.get(&chat_id) else {
+            return;
+        };
+        for message_id in keys {
+            if message_id != 0
+                && let Some(ix) = history.messages.iter().position(|m| m.id == message_id)
+            {
+                self.history_list.remeasure_items(ix..ix + 1);
+            }
+        }
+    }
+
+    /// Ask the server to transcribe one voice message (or toggle a known text locally).
     fn transcribe_audio(
         &mut self,
         chat_id: i64,
@@ -10311,6 +10431,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let key = (chat_id, message_id);
+        if self
+            .transcripts
+            .get(&key)
+            .is_some_and(|(text, _)| text.is_some())
+        {
+            self.toggle_transcript(key, cx);
+            return;
+        }
         if !self.transcribing.insert(key) {
             return;
         }
@@ -10326,9 +10454,7 @@ impl AppView {
             self.transcribing.remove(&key);
             return;
         }
-        if let Screen::Main { status, .. } = &mut self.screen {
-            *status = Some("Расшифровывается…".into());
-        }
+        // Progress is shown in the bubble itself; a global banner would outlive the reply.
         cx.notify();
     }
 

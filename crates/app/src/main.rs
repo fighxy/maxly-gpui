@@ -26,6 +26,7 @@ mod rich;
 mod search;
 mod settings;
 mod trace;
+mod transcribe;
 mod video;
 mod viewer;
 

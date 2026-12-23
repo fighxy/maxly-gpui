@@ -1872,6 +1872,25 @@ async fn demo_flow(
                 let _ = ui.send(UiEvent::StickerFailed("В демо-режиме стикеров нет.".into()));
             }
             UiCommand::SendSticker { .. } => {}
+            UiCommand::TranscribeAudio {
+                chat_id,
+                message_id,
+                ..
+            } => {
+                let ui = ui.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let _ = ui.send(UiEvent::Transcription {
+                        chat_id,
+                        message_id,
+                        text: Some(
+                            "Привет! Проверка расшифровки: встречаемся завтра в десять у главного входа, ничего дополнительно брать с собой не нужно."
+                                .into(),
+                        ),
+                        status: 1,
+                    });
+                });
+            }
             UiCommand::SetPinned { chat_id, pinned } => {
                 let _ = ui.send(UiEvent::ChatPref {
                     chat_id,
@@ -2327,6 +2346,23 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
             }
             row
         })
+        .chain(std::iter::once({
+            let mut voice = demo_row(
+                chat_id * 100 + 7,
+                false,
+                "",
+                now - 2 * 60_000,
+                Delivery::Sent,
+            );
+            voice.cid = None;
+            voice.attachments = vec![Attachment::Audio {
+                audio_id: 7_001,
+                token: None,
+                duration: 12_000,
+                url: None,
+            }];
+            voice
+        }))
         .collect()
 }
 
@@ -2751,18 +2787,37 @@ async fn run_logged_in(
                                 Ok(last)
                             }
                             .await;
-                            let _ = ui.send(match result {
-                                Ok((text, status)) => UiEvent::Transcription {
-                                    chat_id,
-                                    message_id,
-                                    text,
-                                    status,
-                                },
-                                Err(e) => UiEvent::Notice(format!(
-                                    "Не удалось расшифровать голосовое: {}",
-                                    message(&e)
-                                )),
-                            });
+                            match result {
+                                Ok((text, status)) => {
+                                    // After retries an unfinished 0/3 status is a failure, not
+                                    // an endless "in progress" state in the bubble.
+                                    let status = if text.is_none() && matches!(status, 0 | 3) {
+                                        2
+                                    } else {
+                                        status
+                                    };
+                                    let _ = ui.send(UiEvent::Transcription {
+                                        chat_id,
+                                        message_id,
+                                        text,
+                                        status,
+                                    });
+                                }
+                                Err(e) => {
+                                    // Always deliver Transcription so the bubble leaves its
+                                    // loading state and offers "Повторить", plus the reason.
+                                    let _ = ui.send(UiEvent::Transcription {
+                                        chat_id,
+                                        message_id,
+                                        text: None,
+                                        status: 2,
+                                    });
+                                    let _ = ui.send(UiEvent::Notice(format!(
+                                        "Не удалось расшифровать голосовое: {}",
+                                        message(&e)
+                                    )));
+                                }
+                            }
                         });
                     }
                     UiCommand::LoadVideo {

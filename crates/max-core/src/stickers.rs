@@ -9,16 +9,19 @@ use max_proto::schema::packets::assets::get_by_ids::{common, sticker, sticker_se
 use max_proto::schema::packets::assets::update as assets_update;
 use max_proto::schema::types::assets::Section;
 use max_transport::Transport;
+use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
 /// How many sets the picker keeps.
 const MAX_PACKS: usize = 8;
-/// How many stickers one catalog keeps.
-const MAX_STICKERS: usize = 64;
+/// How many stickers of each set the picker keeps.
+const MAX_PACK_STICKERS: usize = 64;
+/// Upper bound on sticker ids requested in one `ASSETS_GET_BY_IDS` batch.
+const MAX_BATCH_STICKERS: usize = 1024;
 
 /// One sticker image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickerFace {
     /// Server id, sent as `stickerId`.
     pub id: i64,
@@ -33,7 +36,7 @@ pub struct StickerFace {
 }
 
 /// A sticker set the picker shows as a tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickerPack {
     /// Server id, when the set came from `STICKER_SET`.
     pub id: Option<i64>,
@@ -46,7 +49,7 @@ pub struct StickerPack {
 }
 
 /// What the sticker panel shows.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StickerCatalog {
     /// Sets, favourites first.
     pub packs: Vec<StickerPack>,
@@ -89,26 +92,11 @@ pub async fn catalog(transport: &Transport) -> Result<StickerCatalog> {
         }
     }
 
-    let mut wanted: Vec<i64> = Vec::new();
-    let mut set_of = std::collections::BTreeMap::new();
-    for set in &sets {
-        for id in set.stickers.iter().copied().take(MAX_STICKERS) {
-            push_id(&mut wanted, id);
-            set_of.insert(id, set.id);
-            if wanted.len() >= MAX_STICKERS {
-                break;
-            }
-        }
-        if wanted.len() >= MAX_STICKERS {
-            break;
-        }
-    }
-    for id in &recent_ids {
-        if wanted.len() >= MAX_STICKERS {
-            break;
-        }
-        push_id(&mut wanted, *id);
-    }
+    let pack_stickers: Vec<(i64, Vec<i64>)> = sets
+        .iter()
+        .map(|set| (set.id, set.stickers.clone()))
+        .collect();
+    let (wanted, set_of) = select_wanted(&pack_stickers, &recent_ids);
     if wanted.is_empty() {
         return Ok(StickerCatalog::default());
     }
@@ -160,6 +148,36 @@ pub async fn catalog(transport: &Transport) -> Result<StickerCatalog> {
         .filter_map(|id| faces.get(id).cloned())
         .collect();
     Ok(StickerCatalog { packs, recent })
+}
+
+/// Pick the sticker ids to fetch for the catalog: up to [`MAX_PACK_STICKERS`] from every
+/// set (so a full first set never starves later sets) and the recent stickers, capped at
+/// [`MAX_BATCH_STICKERS`] for the single batch request. Returns the ids and each id's set.
+fn select_wanted(
+    packs: &[(i64, Vec<i64>)],
+    recent_ids: &[i64],
+) -> (Vec<i64>, std::collections::BTreeMap<i64, i64>) {
+    let mut wanted: Vec<i64> = Vec::new();
+    let mut set_of = std::collections::BTreeMap::new();
+    for (set_id, ids) in packs {
+        for id in ids.iter().copied().take(MAX_PACK_STICKERS) {
+            if wanted.len() >= MAX_BATCH_STICKERS {
+                break;
+            }
+            push_id(&mut wanted, id);
+            set_of.insert(id, *set_id);
+        }
+        if wanted.len() >= MAX_BATCH_STICKERS {
+            break;
+        }
+    }
+    for id in recent_ids {
+        if wanted.len() >= MAX_BATCH_STICKERS {
+            break;
+        }
+        push_id(&mut wanted, *id);
+    }
+    (wanted, set_of)
 }
 
 /// Read the sets and recent stickers of one asset section.
@@ -267,5 +285,28 @@ mod tests {
         take_section(&section, &mut sets, &mut recent);
         assert_eq!(sets, vec![10, 11]);
         assert_eq!(recent, vec![5, 7]);
+    }
+
+    #[test]
+    fn full_first_pack_does_not_starve_other_packs() {
+        let packs: Vec<(i64, Vec<i64>)> = (1..=8)
+            .map(|set| (set, (1..=100).map(|n| set * 1000 + n).collect()))
+            .collect();
+        let (wanted, set_of) = select_wanted(&packs, &[99_001, 42]);
+        // Every one of the 8 sets contributes its 64 stickers, plus recent 99_001 and 42.
+        for set in 1..=8i64 {
+            let count = wanted
+                .iter()
+                .filter(|id| set_of.get(id) == Some(&set))
+                .count();
+            assert_eq!(count, MAX_PACK_STICKERS, "pack {set}");
+        }
+        assert!(wanted.contains(&99_001) && wanted.contains(&42));
+        assert_eq!(wanted.len(), 8 * MAX_PACK_STICKERS + 2);
+        assert_eq!(
+            set_of.get(&42),
+            None,
+            "recent sticker not in any pack has no set"
+        );
     }
 }

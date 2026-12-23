@@ -1,18 +1,19 @@
 //! The window content: login screens and the main view, driven by backend events.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use gpui_kit::base::MotionReveal;
+use gpui_kit::base::{MotionReveal, MotionStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, *};
@@ -25,13 +26,27 @@ use max_core::media::Attachment;
 use crate::album;
 use crate::backend::{
     ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, OwnProfile,
-    PublicHitRow, Quote, ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent,
-    element_marks, one_line, order_chats, place_row, reaction_counts,
+    PublicHitRow, Quote, ReactionCount, SearchHitRow, SelfPresenceSnapshot, SessionRow, UiCommand,
+    UiEvent, element_marks, one_line, place_row, reaction_counts,
+};
+use crate::cache::{BucketStat, CacheScope, CacheStats, merge_history_page};
+use crate::chat_list::{
+    RowLayoutStamp, apply_pinned_order, chat_rows_stamp, unread_badge_label, upsert_chat,
+    visible_indices,
 };
 use crate::desktop::{self, DesktopEvent};
+use crate::format::{
+    clock, clock_seconds, day_label, glide_step, hit_time, human_size, image_format,
+    media_duration, normalize_phone, presence_seen_text, short_time, zoned,
+};
+use crate::history::{History, Stored, editable, quote_of, row_key, tail_clearance_px};
 use crate::instance::Instance;
 use crate::read_marks::{self, ReadPoint};
+use crate::search::{
+    contains_folded, folded_query, highlighted_text, message_haystack, search_snippet,
+};
 use crate::settings::{FONT_SIZE_MAX, FONT_SIZE_MIN, FontChoice, ThemeChoice, UiSettings};
+use crate::transcribe::{self, TranscribeUi};
 use crate::video;
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
 use crate::{motion, palette, qr, rich};
@@ -99,14 +114,6 @@ const MEDIA_PREFETCH_ROWS: usize = 4;
 /// Start loading older messages when this close to the top, px. A bit more than
 /// the overdraw, so the next page is usually ready before the reader hits the edge.
 const HISTORY_PREFETCH_PX: f32 = 320.;
-
-/// How far one frame of a wheel glide may move, in pixels. Wheel events queue a
-/// distance that is spent over the following frames, so a notch never lands at once.
-const WHEEL_FRAME_PX: f32 = 16.;
-
-/// Largest step of one glide frame, px. Keeps a big notch or a fast trackpad
-/// swipe from jumping a third of its distance in the first frame.
-const WHEEL_MAX_FRAME_PX: f32 = 32.;
 
 /// How long "typing" stays shown after the last typing event.
 const TYPING_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
@@ -299,6 +306,7 @@ fn apply_ui(ui: &UiSettings, window: &mut Window, cx: &mut App) {
     // Theme::update keeps the tokens and the Base layer in step with font_family and
     // font_size and refreshes every window; editing fields through global_mut would skip that.
     Theme::update(cx, |theme| {
+        palette::apply_brand_tokens(theme);
         theme.font_family = family;
         theme.font_size = size;
     });
@@ -320,190 +328,6 @@ enum Compose {
     Reply { quote: Quote },
     /// The composer holds the text of our message `message_id`.
     Edit { message_id: i64, original: String },
-}
-
-/// What [`History::add`] did with a message. The open transcript uses it to
-/// insert or remeasure one virtual row instead of rebuilding the list.
-enum Stored {
-    /// A new row at the end.
-    Pushed,
-    /// An existing row was replaced.
-    Updated(usize),
-    /// The message was already shown.
-    Skipped,
-}
-
-/// The messages of one chat as far as they are loaded.
-#[derive(Default)]
-struct History {
-    messages: Vec<MessageRow>,
-    loading: bool,
-    error: Option<String>,
-    /// Older messages exist on the server.
-    has_more: bool,
-    /// An older page is on its way.
-    loading_older: bool,
-    /// The last older-page request failed; retried only by the button.
-    older_error: Option<String>,
-    /// The newest message we already told the server we read: `(time, id)`.
-    read_marked: Option<ReadPoint>,
-    /// Message keys whose media (photos, link cards, animated emoji) was
-    /// already requested, so only rows coming near the viewport ask for more.
-    prepared: HashSet<u64>,
-}
-
-impl History {
-    /// Put an older page in front, skipping messages already shown.
-    /// Returns how many rows were inserted.
-    fn prepend(&mut self, older: Vec<MessageRow>) -> usize {
-        let mut fresh: Vec<MessageRow> = older
-            .into_iter()
-            .filter(|m| m.id == 0 || !self.messages.iter().any(|k| k.id == m.id))
-            .collect();
-        let added = fresh.len();
-        fresh.append(&mut self.messages);
-        self.messages = fresh;
-        added
-    }
-
-    /// Add a message, or replace our pending copy with the same `cid`; skip known ids. A
-    /// confirmed reply keeps the pending copy's quote if the server's copy has none.
-    fn add(&mut self, mut message: MessageRow) -> Stored {
-        if let Some(cid) = message.cid
-            && let Some(ix) = self
-                .messages
-                .iter()
-                .position(|m| m.out && m.cid == Some(cid))
-        {
-            // The pending copy's key was its client id; the confirmed one's is
-            // the server id. Keep its media marked as requested.
-            let old_key = row_key(&self.messages[ix]);
-            let new_key = row_key(&message);
-            if old_key != new_key && self.prepared.remove(&old_key) {
-                self.prepared.insert(new_key);
-            }
-            if message.reply.is_none() {
-                message.reply = self.messages[ix].reply.take();
-            }
-            self.messages[ix] = message;
-            return Stored::Updated(ix);
-        }
-        if message.id != 0 && self.messages.iter().any(|m| m.id == message.id) {
-            return Stored::Skipped;
-        }
-        self.messages.push(message);
-        Stored::Pushed
-    }
-
-    /// Put an edited copy in place of a known message. What the copy leaves out (time, quote,
-    /// forward, attachments, cid) is kept from the shown one: our edits change text only.
-    fn edit(&mut self, mut new: MessageRow) {
-        let Some(old) = self.messages.iter_mut().find(|m| m.id == new.id) else {
-            return;
-        };
-        if new.time == 0 {
-            new.time = old.time;
-        }
-        if new.reply.is_none() {
-            new.reply = old.reply.take();
-        }
-        if new.forwarded.is_none() {
-            new.forwarded = old.forwarded.take();
-        }
-        if new.attachments.is_empty() {
-            new.attachments = std::mem::take(&mut old.attachments);
-        }
-        new.cid = new.cid.or(old.cid);
-        // Edited text can bring a new link or animated emoji; ask for it again
-        // when the row is rendered near the viewport.
-        self.prepared.remove(&row_key(&new));
-        *old = new;
-    }
-}
-
-/// Our message whose text can be edited: sent, not forwarded, with text and no attachment that
-/// adds a label to it.
-fn editable(m: &MessageRow) -> bool {
-    m.out
-        && m.id != 0
-        && m.delivery == Delivery::Sent
-        && m.forwarded.is_none()
-        && !m.text.is_empty()
-        && m.attachments
-            .iter()
-            .all(|a| matches!(a, Attachment::Photo { .. } | Attachment::File { .. }))
-}
-
-/// A quote of `m` for a reply; `chat_title` names the sender of dialogs and channel posts.
-fn quote_of(m: &MessageRow, chat_title: &str) -> Quote {
-    let sender = if m.out {
-        "Вы".to_string()
-    } else if m.sender.is_empty() {
-        chat_title.to_string()
-    } else {
-        m.sender.clone()
-    };
-    Quote {
-        id: m.id,
-        sender,
-        text: m.preview(),
-    }
-}
-
-/// Put a changed chat into the list: update it in place, or add it by time.
-fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
-    if let Some(row) = chats.iter_mut().find(|c| c.id == new.id) {
-        let preview = if new.preview.is_empty() {
-            std::mem::take(&mut row.preview)
-        } else {
-            new.preview.clone()
-        };
-        let preview_thumb = if new.preview.is_empty() {
-            row.preview_thumb.take()
-        } else {
-            new.preview_thumb.clone()
-        };
-        let preview_sender = if new.preview.is_empty() {
-            std::mem::take(&mut row.preview_sender)
-        } else {
-            new.preview_sender.clone()
-        };
-        let time = row.time.max(new.time);
-        let peer_mark = row.peer_mark.max(new.peer_mark);
-        // A dialog's photo comes from the contact, which a NOTIF_CHAT may not carry.
-        let avatar = new.avatar.clone().or_else(|| row.avatar.take());
-        // A server chat update does not carry pin and mute; those stay until a settings answer.
-        let pin_index = row.pin_index;
-        let muted = row.muted;
-        *row = ChatRow {
-            preview,
-            preview_thumb,
-            preview_sender,
-            time,
-            peer_mark,
-            avatar,
-            pin_index,
-            muted,
-            ..new
-        };
-    } else {
-        place_row(chats, new);
-    }
-}
-
-/// Put pinned chats on top in the order of the all-chats folder's `favorites`;
-/// every other chat keeps its place newest first.
-fn apply_pinned_order(chats: &mut [ChatRow], pinned: &[i64]) {
-    for row in chats.iter_mut() {
-        row.pin_index = 0;
-    }
-    let total = pinned.len() as i64;
-    for (ix, id) in pinned.iter().enumerate() {
-        if let Some(row) = chats.iter_mut().find(|c| c.id == *id) {
-            row.pin_index = total - ix as i64;
-        }
-    }
-    order_chats(chats);
 }
 
 /// A photo or sticker image for display.
@@ -530,21 +354,60 @@ struct LottieClip {
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
 
+/// Delivery indicator on our own bubbles: nothing while sending, a grey single tick once the
+/// server accepted it, and a blue double tick once the peer read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryTick {
+    None,
+    Sent,
+    Read,
+}
+
+fn delivery_tick(out: bool, delivery: Delivery, read: bool) -> DeliveryTick {
+    match delivery {
+        Delivery::Sent if out && read => DeliveryTick::Read,
+        Delivery::Sent if out => DeliveryTick::Sent,
+        _ => DeliveryTick::None,
+    }
+}
+
+// Compact custom vector geometry with almost no empty viewBox margin, so a double tick
+// takes ~15.5 px width instead of two wide font glyphs (~20+ px). Corners align on y=9.25.
+const TICK_SINGLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12.8 11.5" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1.15 5.85 L4.55 9.25 L11.65 2.25"/></svg>"#;
+const TICK_DOUBLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 11.5" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7.6 7.05 L9.8 9.25 L16.8 2.25"/><path d="M1.2 5.85 L4.6 9.25 L11.6 2.25"/></svg>"#;
+
+/// Render the vector tick icon tinted grey (sent) or blue (read).
+fn delivery_tick_icon(tick: DeliveryTick, dark: bool) -> AnyElement {
+    match tick {
+        DeliveryTick::None => div().into_any_element(),
+        DeliveryTick::Sent => svg()
+            .data(TICK_SINGLE_SVG)
+            .w(px(12.))
+            .h(px(10.8))
+            .mt(px(-2.))
+            .flex_shrink_0()
+            .text_color(palette::tick_sent(dark))
+            .into_any_element(),
+        DeliveryTick::Read => svg()
+            .data(TICK_DOUBLE_SVG)
+            .w(px(15.5))
+            .h(px(9.9))
+            .mt(px(-2.))
+            .flex_shrink_0()
+            .text_color(palette::link(dark))
+            .into_any_element(),
+    }
+}
+
+/// Maximum width and height of a link-card cover image, px. The image also gets
+/// this explicit `aspect_ratio`: GPUI otherwise substitutes the decoded image's
+/// intrinsic ratio into the layout style, which can override the box height and
+/// overlap the card's text (or misplace the sprite on warm-cache renders).
+const SHARE_CARD_W: f32 = 340.;
+const SHARE_IMG_H: f32 = 160.;
+
 /// Width of the centered conversation column, px.
 const CANVAS_W: f32 = 680.;
-
-/// The doodle wallpaper of the chat canvas, parsed once and shared by every render.
-fn chat_pattern() -> Arc<Image> {
-    static PATTERN: OnceLock<Arc<Image>> = OnceLock::new();
-    PATTERN
-        .get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Svg,
-                include_bytes!("../assets/chat-pattern.svg").to_vec(),
-            ))
-        })
-        .clone()
-}
 
 /// What the history knows about a video before the player opens.
 struct VideoInfo {
@@ -630,41 +493,6 @@ struct VideoView {
     ended: bool,
 }
 
-/// The image format of downloaded bytes, by their signature.
-fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
-    let head = &bytes[..bytes.len().min(256)];
-    let text = String::from_utf8_lossy(head);
-    if bytes.starts_with(b"\x89PNG") {
-        Some(ImageFormat::Png)
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        Some(ImageFormat::Jpeg)
-    } else if bytes.starts_with(b"GIF8") {
-        Some(ImageFormat::Gif)
-    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some(ImageFormat::Webp)
-    } else if bytes.starts_with(b"BM") {
-        Some(ImageFormat::Bmp)
-    } else if text.trim_start().starts_with("<svg") || text.trim_start().starts_with("<?xml") {
-        Some(ImageFormat::Svg)
-    } else {
-        None
-    }
-}
-
-/// "245 КБ" style size.
-fn human_size(bytes: i64) -> String {
-    let b = bytes.max(0) as f64;
-    if b >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} ГБ", b / (1024.0 * 1024.0 * 1024.0))
-    } else if b >= 1024.0 * 1024.0 {
-        format!("{:.1} МБ", b / (1024.0 * 1024.0))
-    } else if b >= 1024.0 {
-        format!("{:.0} КБ", b / 1024.0)
-    } else {
-        format!("{} Б", bytes.max(0))
-    }
-}
-
 /// One hit of the in-chat search shown in the results panel.
 #[derive(Clone)]
 struct ChatSearchHit {
@@ -742,6 +570,12 @@ pub struct AppView {
     transcripts: HashMap<(i64, i64), (Option<String>, i8)>,
     /// Voice messages with a transcription request in flight.
     transcribing: HashSet<(i64, i64)>,
+    /// Voice messages whose cached transcript is expanded below the player.
+    transcript_open: HashSet<(i64, i64)>,
+    /// Last sampled reveal progress per open transcript, for list height remeasurement.
+    transcript_last_progress: RefCell<HashMap<(i64, i64), f32>>,
+    /// Transcript bubbles whose row height must be remeasured on the next frame.
+    transcript_dirty: RefCell<HashSet<(i64, i64)>>,
     histories: HashMap<i64, History>,
     phone: Entity<InputState>,
     code: Entity<InputState>,
@@ -815,6 +649,10 @@ pub struct AppView {
     /// What the chat list was last measured for, so a new message does not
     /// rebuild every row's height.
     chats_stamp: Cell<u64>,
+    /// Visible chat indices cached for virtualized rows between renders.
+    visible_chats: RefCell<Vec<usize>>,
+    /// Bottom inset of the last transcript row; remeasured when the compose strip toggles.
+    tail_clearance: Cell<f32>,
     /// Scroll position of the contact list.
     contacts_scroll: UniformListScrollHandle,
     commands: UnboundedSender<UiCommand>,
@@ -864,6 +702,11 @@ pub struct AppView {
     settings_page: SettingsPage,
     /// Our own profile; `None` until the backend sends it.
     own_profile: Option<OwnProfile>,
+    self_presence: Option<SelfPresenceSnapshot>,
+    self_presence_loading: bool,
+    self_presence_requested_at: Option<std::time::Instant>,
+    cache_stats: Option<CacheStats>,
+    cache_clear_confirm: bool,
     /// Profile editor inputs.
     profile_first: Entity<InputState>,
     profile_last: Entity<InputState>,
@@ -920,6 +763,7 @@ impl AppView {
         title: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
+        ui: UiSettings,
     ) -> AppView {
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("+7 900 000-00-00"));
         let code = cx.new(|cx| InputState::new(window, cx).placeholder("Код"));
@@ -935,7 +779,6 @@ impl AppView {
         let profile_last = cx.new(|cx| InputState::new(window, cx).placeholder("Фамилия"));
         let profile_bio = cx.new(|cx| TextareaState::new(window, cx).placeholder("О себе"));
         let video_progress = cx.new(|_| VideoProgressView { progress: None });
-        let ui = UiSettings::load();
         let font_slider = cx.new(|_| {
             SliderState::new()
                 .min(f32::from(FONT_SIZE_MIN))
@@ -1111,6 +954,9 @@ impl AppView {
             pinned: None,
             transcripts: HashMap::new(),
             transcribing: HashSet::new(),
+            transcript_open: HashSet::new(),
+            transcript_last_progress: RefCell::new(HashMap::new()),
+            transcript_dirty: RefCell::new(HashSet::new()),
             phone,
             code,
             password,
@@ -1148,6 +994,8 @@ impl AppView {
             glide_on: false,
             chats_list: ListState::new(0, ListAlignment::Top, px(400.)),
             chats_stamp: Cell::new(0),
+            visible_chats: RefCell::new(Vec::new()),
+            tail_clearance: Cell::new(tail_clearance_px(false)),
             contacts_scroll: UniformListScrollHandle::new(),
             images: HashMap::new(),
             link_cards: HashMap::new(),
@@ -1187,6 +1035,11 @@ impl AppView {
             section: Section::Chats,
             settings_page: SettingsPage::Profile,
             own_profile: None,
+            self_presence: None,
+            self_presence_loading: false,
+            self_presence_requested_at: None,
+            cache_stats: None,
+            cache_clear_confirm: false,
             profile_first,
             profile_last,
             profile_bio,
@@ -1258,13 +1111,18 @@ impl AppView {
                 let h = self.histories.entry(chat_id).or_default();
                 let pending: Vec<MessageRow> = h
                     .messages
-                    .drain(..)
+                    .iter()
                     .filter(|m| m.delivery != Delivery::Sent)
+                    .cloned()
                     .collect();
-                h.messages = messages;
+                // Keep cached older pages beyond the fresh server window so opening a chat
+                // does not collapse a long offline transcript back to one 40-row page.
+                let (merged, merged_has_more) =
+                    merge_history_page(std::mem::take(&mut h.messages), &messages, has_more);
+                h.messages = merged;
                 h.loading = false;
                 h.error = None;
-                h.has_more = has_more;
+                h.has_more = merged_has_more;
                 h.loading_older = false;
                 h.older_error = None;
                 // The full page replaces the rows; media is requested again for
@@ -1273,6 +1131,7 @@ impl AppView {
                 for m in pending {
                     h.add(m);
                 }
+                h.messages.sort_by_key(|m| (m.time, m.id));
                 // `--demo-walk` sends a history without a click: open that chat.
                 if let Screen::Main {
                     selected, chats, ..
@@ -1471,7 +1330,8 @@ impl AppView {
                     error = %crate::logging::redact(&note),
                     "animoji catalog failed"
                 );
-                self.animoji = Some(Vec::new());
+                // Keep any cached faces on screen; leave `animoji` as None when nothing loaded
+                // yet so toggling the emoji panel retries instead of staying empty forever.
                 self.animoji_loading = false;
                 self.animoji_note = Some(note);
             }
@@ -1483,10 +1343,12 @@ impl AppView {
                     .chain(catalog.recent.iter().map(|face| face.url.clone()))
                     .collect();
                 self.request_images(urls);
+                if self.sticker_catalog.is_none() {
+                    self.sticker_pack = 0;
+                }
                 self.sticker_catalog = Some(catalog);
                 self.sticker_loading = false;
                 self.sticker_note = None;
-                self.sticker_pack = 0;
             }
             UiEvent::StickerFailed(note) => {
                 tracing::warn!(
@@ -1523,6 +1385,11 @@ impl AppView {
                 self.section = Section::Chats;
                 self.settings_page = SettingsPage::Profile;
                 self.own_profile = None;
+                self.self_presence = None;
+                self.self_presence_loading = false;
+                self.self_presence_requested_at = None;
+                self.cache_stats = None;
+                self.cache_clear_confirm = false;
                 self.profile_saving = false;
                 self.profile_note = None;
                 self.profile_note_error = false;
@@ -1545,6 +1412,9 @@ impl AppView {
                 self.pinned = None;
                 self.transcripts.clear();
                 self.transcribing.clear();
+                self.transcript_open.clear();
+                self.transcript_last_progress.borrow_mut().clear();
+                self.transcript_dirty.borrow_mut().clear();
                 self.histories.clear();
                 self.history_for = None;
                 self.shown_transcript = None;
@@ -1745,16 +1615,30 @@ impl AppView {
                 status,
             } => {
                 self.transcribing.remove(&(chat_id, message_id));
-                let entry = self
-                    .transcripts
-                    .entry((chat_id, message_id))
-                    .or_insert((None, status));
+                if let Screen::Main { status, .. } = &mut self.screen
+                    && status.as_deref() == Some("Расшифровывается…")
+                {
+                    *status = None;
+                }
+                let key = (chat_id, message_id);
+                let entry = self.transcripts.entry(key).or_insert((None, status));
                 if text.is_some() {
                     entry.0 = text;
                     entry.1 = status;
+                    // Fresh result (or a successful retry) opens automatically.
+                    self.transcript_open.insert(key);
                 } else if entry.0.is_none() {
                     entry.1 = status;
                 }
+                // Update the virtualized row height right away (and on reduced motion,
+                // where the reveal itself plays without frames).
+                self.remeasure_id(chat_id, message_id);
+                self.invalidate_read_check();
+            }
+            UiEvent::SelfPresence(snapshot) => {
+                self.self_presence_loading = false;
+                self.self_presence = Some(snapshot);
+                cx.notify();
             }
             UiEvent::OwnProfile(profile) => {
                 if let Some(url) = &profile.avatar {
@@ -1765,6 +1649,10 @@ impl AppView {
                     && let Screen::Main { me, .. } = &mut self.screen
                 {
                     *me = name;
+                }
+                if self.own_profile.as_ref().map(|p| p.id) != Some(profile.id) {
+                    self.self_presence = None;
+                    self.self_presence_requested_at = None;
                 }
                 self.own_profile = Some(profile);
             }
@@ -2036,6 +1924,9 @@ impl AppView {
                 // Folders may have arrived before LOGIN finished; put their pins on top.
                 self.apply_pinned_from_folders();
             }
+            UiEvent::CacheStats(stats) => {
+                self.cache_stats = Some(stats);
+            }
             other => self.apply_screen(other),
         }
         // New chats, contacts or photo addresses: fetch what is missing (known ones are skipped).
@@ -2267,6 +2158,27 @@ impl AppView {
         self.request_lotties(lotties);
     }
 
+    /// Re-ask images that failed earlier (e.g. while offline or on a flaky CDN), once per
+    /// chat entry so a permanently broken URL is not hammered on every render.
+    fn retry_failed_images(&mut self, chat_id: i64) {
+        let failed: Vec<String> = self
+            .images
+            .iter()
+            .filter(|(_, state)| matches!(state, ImageState::Failed))
+            .map(|(url, _)| url.clone())
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        for url in failed {
+            self.images.remove(&url);
+        }
+        if let Some(history) = self.histories.get_mut(&chat_id) {
+            history.prepared.clear();
+        }
+        self.request_avatars();
+    }
+
     fn request_images(&mut self, urls: Vec<String>) {
         for url in urls {
             if !self.images.contains_key(&url) {
@@ -2301,6 +2213,8 @@ impl AppView {
     /// Keep a fully rasterized emoji. A file ThorVG cannot draw stays the plain character.
     fn store_lottie(&mut self, url: String, rendered: Option<Vec<Vec<u8>>>) {
         let Some(rendered) = rendered.filter(|frames| !frames.is_empty()) else {
+            // Do not serve these bytes from the disk cache again on the next run.
+            let _ = self.commands.send(UiCommand::EvictLottie(url.clone()));
             self.lotties.insert(url, LottieState::Failed);
             return;
         };
@@ -2809,7 +2723,7 @@ impl AppView {
     /// results for the query once they arrive.
     fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let raw = self.search.read(cx).value().trim().to_string();
-        let query = raw.to_lowercase();
+        let query = folded_query(&raw);
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
         let primary = cx.theme().primary;
@@ -2838,9 +2752,7 @@ impl AppView {
             if chat_rows.len() >= 20 {
                 break;
             }
-            if !chat.title.to_lowercase().contains(&query)
-                && !chat.preview.to_lowercase().contains(&query)
-            {
+            if !contains_folded(&chat.title, &query) && !contains_folded(&chat.preview, &query) {
                 continue;
             }
             let id = chat.id;
@@ -2901,15 +2813,8 @@ impl AppView {
                 if messages.len() >= 30 {
                     break;
                 }
-                let hay = if message.text.trim().is_empty() {
-                    message.preview()
-                } else {
-                    message.text.clone()
-                };
-                if !hay.to_lowercase().contains(&query)
-                    && (message.sender.is_empty()
-                        || !message.sender.to_lowercase().contains(&query))
-                {
+                let hay = message_haystack(message);
+                if !contains_folded(&hay, &query) && !contains_folded(&message.sender, &query) {
                     continue;
                 }
                 messages.push(FoundMessage {
@@ -3433,7 +3338,10 @@ impl AppView {
 
     /// Messages in the loaded history of the chat that match the query, newest first.
     fn chat_search_local(&self, chat_id: i64, query: &str) -> Vec<ChatSearchHit> {
-        let needle = query.to_lowercase();
+        let needle = folded_query(query);
+        if needle.is_empty() {
+            return Vec::new();
+        }
         let Some(history) = self.histories.get(&chat_id) else {
             return Vec::new();
         };
@@ -3442,13 +3350,8 @@ impl AppView {
             .iter()
             .rev()
             .filter(|m| {
-                let hay = if m.text.trim().is_empty() {
-                    m.preview()
-                } else {
-                    m.text.clone()
-                };
-                hay.to_lowercase().contains(&needle)
-                    || (!m.sender.is_empty() && m.sender.to_lowercase().contains(&needle))
+                contains_folded(&message_haystack(m), &needle)
+                    || contains_folded(&m.sender, &needle)
             })
             .take(40)
             .map(|m| ChatSearchHit {
@@ -3606,65 +3509,6 @@ impl AppView {
         apply_pinned_order(chats, &pinned);
     }
 
-    /// Chat indices shown for the selected folder. Explicit `include`/`favorites` ids are always
-    /// kept; the folder's `filters` bit codes narrow the result further.
-    fn visible_chat_indices(&self, chats: &[ChatRow]) -> Vec<usize> {
-        let Some(id) = self.folder.as_deref() else {
-            return (0..chats.len()).collect();
-        };
-        let Some(folder) = self.folders.iter().find(|f| f.id == id) else {
-            return (0..chats.len()).collect();
-        };
-        if max_core::folders::is_all_chats(folder) {
-            return (0..chats.len()).collect();
-        }
-        let include = folder.include.as_deref().unwrap_or(&[]);
-        let favorites = folder.favorites.as_deref().unwrap_or(&[]);
-        let filters = folder.filters.as_deref().unwrap_or(&[]);
-        if include.is_empty() && favorites.is_empty() && filters.is_empty() {
-            return (0..chats.len()).collect();
-        }
-        chats
-            .iter()
-            .enumerate()
-            .filter(|(_, chat)| {
-                include.contains(&chat.id)
-                    || favorites.contains(&chat.id)
-                    || (!filters.is_empty() && Self::chat_matches_filters(chat, filters))
-            })
-            .map(|(ix, _)| ix)
-            .collect()
-    }
-
-    /// Folder filter codes from MAX: 0 unread, 1 read, 2 channel, 3 group, 4 dialog,
-    /// 7 muted, 8/9 contact/not contact (both dialogs, not bots), 10 bot, 11 not muted,
-    /// 12 marked unread. Owner/admin/organization codes carry no data here and are ignored.
-    fn chat_matches_filters(chat: &ChatRow, filters: &[i8]) -> bool {
-        let has_type = filters.iter().any(|f| matches!(f, 2 | 3 | 4 | 8 | 9 | 10));
-        if has_type {
-            let type_ok = filters.iter().any(|f| match f {
-                2 => chat.kind == ChatKind::Channel,
-                3 => chat.kind == ChatKind::Group,
-                4 | 8 | 9 => chat.kind == ChatKind::Dialog && !chat.is_bot,
-                10 => chat.is_bot,
-                _ => false,
-            });
-            if !type_ok {
-                return false;
-            }
-        }
-        for f in filters {
-            match f {
-                0 | 12 if chat.unread <= 0 => return false,
-                1 if chat.unread > 0 => return false,
-                7 if !chat.muted => return false,
-                11 if chat.muted => return false,
-                _ => {}
-            }
-        }
-        true
-    }
-
     fn folder_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let all = self.folder.is_none();
         let mut row = h_flex()
@@ -3767,6 +3611,7 @@ impl AppView {
             .map(|h| h.messages.len())
             .unwrap_or(0);
         if self.history_for != Some(chat_id) {
+            self.retry_failed_images(chat_id);
             self.history_list.reset(count);
             self.history_for = Some(chat_id);
             self.cancel_pending_read();
@@ -3841,7 +3686,7 @@ impl AppView {
         let recent = self
             .typing_sent
             .is_some_and(|(id, at)| id == chat_id && now.duration_since(at) < TYPING_EVERY);
-        if !recent && self.commands.send(UiCommand::Typing { chat_id }).is_ok() {
+        if !self.ui.ghost && !recent && self.commands.send(UiCommand::Typing { chat_id }).is_ok() {
             self.typing_sent = Some((chat_id, now));
         }
     }
@@ -3884,12 +3729,46 @@ impl AppView {
         self.profile_note = None;
         self.profile_note_error = false;
         self.profile_logout_confirm = false;
+        self.cache_clear_confirm = false;
         match page {
-            SettingsPage::Profile => self.sync_profile_inputs(window, cx),
+            SettingsPage::Profile => {
+                self.sync_profile_inputs(window, cx);
+                self.request_self_presence(cx);
+            }
             SettingsPage::Devices => self.open_account(cx),
+            SettingsPage::Data => {
+                let _ = self.commands.send(UiCommand::CacheStats);
+            }
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Ask the backend for our own `CONTACT_PRESENCE` snapshot. Automatic calls
+    /// on opening the profile page share a 3-second cooldown; `self_presence_loading`
+    /// prevents overlapping requests.
+    fn request_self_presence(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.own_profile.as_ref() else {
+            return;
+        };
+        let user_id = profile.id;
+        if user_id == 0 || self.self_presence_loading {
+            return;
+        }
+        if let Some(at) = self.self_presence_requested_at
+            && at.elapsed() < std::time::Duration::from_secs(3)
+        {
+            return;
+        }
+        if self
+            .commands
+            .send(UiCommand::CheckSelfPresence { user_id })
+            .is_ok()
+        {
+            self.self_presence_loading = true;
+            self.self_presence_requested_at = Some(std::time::Instant::now());
+            cx.notify();
+        }
     }
 
     /// Copy the stored profile into the editor fields.
@@ -3984,6 +3863,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let changed = ui != self.ui;
+        let ghost_changed = ui.ghost != self.ui.ghost;
+        let cache_changed = ui.cache_limits() != self.ui.cache_limits()
+            || ui.cache_messages != self.ui.cache_messages;
         if !changed && !save {
             return;
         }
@@ -3996,6 +3878,32 @@ impl AppView {
                 "settings changed"
             );
             self.ui = ui;
+            if ghost_changed {
+                if self.ui.ghost {
+                    self.cancel_pending_read();
+                    self.read_check_pending = false;
+                }
+                if self
+                    .commands
+                    .send(UiCommand::SetGhost { on: self.ui.ghost })
+                    .is_err()
+                    && let Screen::Main { status, .. } = &mut self.screen
+                {
+                    *status =
+                        Some("Не удалось применить режим призрака: канал с ядром закрыт.".into());
+                }
+            }
+            if cache_changed
+                && self
+                    .commands
+                    .send(UiCommand::UpdateCacheSettings {
+                        limits: ui.cache_limits(),
+                        history: ui.cache_messages,
+                    })
+                    .is_err()
+            {
+                tracing::debug!(target: "cache", "cannot reach backend to update cache settings");
+            }
             apply_ui(&self.ui, window, cx);
             self.history_list.remeasure();
             self.chats_list.remeasure();
@@ -4071,6 +3979,147 @@ impl AppView {
     }
 
     /// The profile editor page: avatar, name, surname, about-me, logout and bottom actions.
+    /// Compact self-check card placed directly below the avatar/phone block and above
+    /// the name fields: what the server returns for our own id, with no local log.
+    fn self_presence_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dark = cx.theme().is_dark();
+        let bg = cx.theme().background;
+        let muted = cx.theme().muted_foreground;
+        let primary = palette::link(dark);
+        let danger = cx.theme().danger;
+        let chip_bg = cx.theme().foreground.opacity(0.07);
+
+        let loading = self.self_presence_loading;
+        let (headline, detail, is_error) = if loading && self.self_presence.is_none() {
+            ("Запрашиваем у сервера…".to_string(), String::new(), false)
+        } else if let Some(snap) = self.self_presence.as_ref() {
+            if let Some(err) = &snap.error {
+                (format!("Не удалось проверить: {err}"), String::new(), true)
+            } else if !snap.found {
+                (
+                    "Сервер не вернул запись о вашем присутствии".to_string(),
+                    "Запрос выполнен, но в карте ответа нет вашего ID.".to_string(),
+                    false,
+                )
+            } else {
+                let now = jiff::Timestamp::now();
+                let tz = jiff::tz::TimeZone::system();
+                let main = match snap.seen.and_then(|v| presence_seen_text(v, now, &tz)) {
+                    Some(t) => format!("Отметка активности (seen): {t}"),
+                    None => "Сервер вернул запись присутствия".to_string(),
+                };
+                (main, String::new(), false)
+            }
+        } else {
+            (
+                "Статус у сервера ещё не проверен".to_string(),
+                "Нажмите «Проверить», чтобы запросить запись о вашем ID.".to_string(),
+                false,
+            )
+        };
+
+        let mut chips: Vec<String> = Vec::new();
+        if let Some(snap) = self.self_presence.as_ref()
+            && snap.error.is_none()
+            && snap.found
+        {
+            if let Some(on) = &snap.on {
+                chips.push(format!("on: {on}"));
+            }
+            if let Some(st) = snap.status {
+                chips.push(format!("status: {st}"));
+            }
+        }
+
+        let footer = self.self_presence.as_ref().and_then(|snap| {
+            if snap.error.is_some() {
+                return None;
+            }
+            let source = if snap.from_login_sync {
+                "Из синхронизации при входе"
+            } else {
+                "Ответ сервера"
+            };
+            Some(format!(
+                "{source} · {}. Подпись в клиенте собеседника может отличаться.",
+                clock_seconds(snap.checked_at_ms)
+            ))
+        });
+
+        v_flex()
+            .w_full()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .rounded(px(12.))
+            .bg(bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(Lucide::Shield).size(px(15.)).text_color(primary))
+                            .child(div().text_sm().font_semibold().child("Моё присутствие")),
+                    )
+                    .child(
+                        Button::new("self-presence-check")
+                            .outline()
+                            .small()
+                            .label(if loading {
+                                "Проверяем…"
+                            } else {
+                                "Проверить"
+                            })
+                            .disabled(loading || self.own_profile.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                // Explicit button click bypasses only the open-page cooldown.
+                                this.self_presence_requested_at = None;
+                                this.request_self_presence(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .text_color(if is_error {
+                        danger
+                    } else {
+                        cx.theme().foreground
+                    })
+                    .child(headline),
+            )
+            .when(!detail.is_empty(), |this| {
+                this.child(div().text_xs().text_color(muted).child(detail))
+            })
+            .when(!chips.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(chips.into_iter().map(|text| {
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .bg(chip_bg)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(text)
+                        })),
+                )
+            })
+            .when_some(footer, |this, text| {
+                this.child(div().text_xs().text_color(muted).child(text))
+            })
+            .into_any_element()
+    }
+
     fn render_profile_settings(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let profile = self.own_profile.clone().unwrap_or_default();
@@ -4139,6 +4188,7 @@ impl AppView {
                         this.child(div().text_sm().text_color(muted).child(phone))
                     }),
             )
+            .child(self.self_presence_card(cx))
             .child(Self::profile_field(
                 Input::new(&self.profile_first)
                     .appearance(false)
@@ -4462,6 +4512,7 @@ impl AppView {
 
     /// Security notes; the actual password/2FA settings live in the official client.
     fn render_security(&self, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui;
         let muted = cx.theme().muted_foreground;
         let line = |text: &str| {
             div()
@@ -4474,6 +4525,24 @@ impl AppView {
             "security",
             SettingsPage::Security.title(),
             vec![
+                Self::group(
+                    "Приватность и присутствие",
+                    vec![
+                        Self::setting_switch(
+                            "ghost-mode",
+                            "Режим призрака",
+                            "Не передавать статус «онлайн», не ставить отметки о прочтении и не слать «печатает…»",
+                            ui.ghost,
+                            true,
+                            |ui, on| ui.ghost = on,
+                            cx,
+                        ),
+                        line(
+                            "Блокировка идёт на клиенте: фоновые сетевые сигналы не уходят даже при просмотре открытого чата. Сообщения и реакции, которые вы отправляете сами, видны собеседнику как обычно.",
+                        ),
+                    ],
+                    cx,
+                ),
                 Self::group(
                     "Защита аккаунта",
                     vec![
@@ -4797,6 +4866,9 @@ impl AppView {
     /// Runs after a frame is laid out: propose the newest visible bubble as the
     /// read mark. Already marked or pending-newer bubbles are skipped.
     fn check_read_mark(&mut self, cx: &mut Context<Self>) {
+        if self.ui.ghost {
+            return;
+        }
         let Some(chat_id) = self.shown_chat() else {
             return;
         };
@@ -4836,6 +4908,9 @@ impl AppView {
         generation: u64,
         cx: &mut Context<Self>,
     ) {
+        if self.ui.ghost {
+            return;
+        }
         if generation != self.read_gen || self.read_pending != Some((chat_id, point)) {
             return;
         }
@@ -5343,17 +5418,20 @@ impl AppView {
                             .when(row.pin_index > 0 || row.muted, |this| {
                                 this.child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .gap_1()
                                         .items_center()
                                         .when(row.pin_index > 0, |this| {
                                             this.child(
-                                                Icon::new(Lucide::Pin).size_4().text_color(muted),
+                                                Icon::new(Lucide::Pin)
+                                                    .size(px(14.))
+                                                    .text_color(muted),
                                             )
                                         })
                                         .when(row.muted, |this| {
                                             this.child(
                                                 Icon::new(Lucide::BellOff)
-                                                    .size_4()
+                                                    .size(px(14.))
                                                     .text_color(muted),
                                             )
                                         }),
@@ -5361,6 +5439,7 @@ impl AppView {
                             })
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(muted)
                                     .child(short_time(row.time)),
@@ -5393,11 +5472,17 @@ impl AppView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(if is_typing { cx.theme().primary } else { muted })
+                                    .text_color(if is_typing {
+                                        palette::link(cx.theme().is_dark())
+                                    } else {
+                                        muted
+                                    })
                                     .line_clamp(2)
                                     .when(show_preview_line, |this| this.child(preview_text)),
                             )
-                            .when(row.unread > 0, |this| {
+                            .when_some(unread_badge_label(row.unread), |this, label| {
+                                let is_muted = row.muted;
+                                let dark = cx.theme().is_dark();
                                 this.child(
                                     div()
                                         .flex_shrink_0()
@@ -5408,11 +5493,19 @@ impl AppView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .bg(cx.theme().primary)
-                                        .text_color(cx.theme().primary_foreground)
+                                        .bg(if is_muted {
+                                            muted.opacity(0.2)
+                                        } else {
+                                            palette::brand(dark)
+                                        })
+                                        .text_color(if is_muted {
+                                            muted
+                                        } else {
+                                            cx.theme().primary_foreground
+                                        })
                                         .text_xs()
                                         .font_semibold()
-                                        .child(row.unread.to_string()),
+                                        .child(label),
                                 )
                             }),
                     ),
@@ -5672,22 +5765,27 @@ impl AppView {
             url: url.clone(),
             hidden: !rich::same_host(&shown_host, url),
         };
-        let muted = cx.theme().foreground.opacity(0.65);
+        let dark = cx.theme().is_dark();
         let id = message_key.wrapping_add(index as u64);
         let open = link.clone();
         v_flex()
             .w_full()
-            .max_w(px(320.))
-            .gap_1()
-            .rounded(cx.theme().radius_lg)
+            .max_w(px(SHARE_CARD_W))
+            .rounded(px(12.))
             .overflow_hidden()
-            .bg(cx.theme().foreground.opacity(0.08))
+            .bg(cx.theme().foreground.opacity(0.045))
+            .border_1()
+            .border_color(cx.theme().foreground.opacity(0.08))
             .when(show_image, |this| {
                 let url = image.clone().unwrap_or_default();
                 let link = link.clone();
                 this.child(
                     div()
                         .id(("share-img", id))
+                        .w_full()
+                        .h(px(SHARE_IMG_H))
+                        .overflow_hidden()
+                        .bg(cx.theme().foreground.opacity(0.06))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_link(&link, window, cx);
@@ -5698,14 +5796,17 @@ impl AppView {
             .when(*sensitive && !revealed && image.is_some(), |this| {
                 let url = image.clone().unwrap_or_default();
                 this.child(
-                    v_flex()
-                        .px_2()
+                    h_flex()
+                        .w_full()
+                        .px_3()
                         .pt_2()
-                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(muted)
+                                .text_color(cx.theme().muted_foreground)
                                 .child("Изображение скрыто"),
                         )
                         .child(
@@ -5724,22 +5825,30 @@ impl AppView {
             .child(
                 v_flex()
                     .id(("share", id))
-                    .px_2()
-                    .py_2()
-                    .gap_1()
+                    .w_full()
+                    .px_3()
+                    .py(px(10.))
+                    .gap(px(3.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_link(&open, window, cx);
                     }))
-                    .child(div().text_sm().font_medium().truncate().child(heading))
+                    .child(div().text_sm().font_semibold().line_clamp(2).child(heading))
                     .when(!description.is_empty(), |this| {
-                        this.child(div().text_xs().truncate().child(description.clone()))
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground.opacity(0.78))
+                                .line_clamp(2)
+                                .child(description.clone()),
+                        )
                     })
                     .when(!shown_host.is_empty(), |this| {
                         this.child(
                             div()
                                 .text_xs()
-                                .text_color(muted)
+                                .font_medium()
+                                .text_color(palette::link(dark))
                                 .truncate()
                                 .child(shown_host),
                         )
@@ -5753,16 +5862,15 @@ impl AppView {
         match self.images.get(url) {
             Some(ImageState::Ready(image)) => img(image.clone())
                 .w_full()
-                .h(px(140.))
+                .h(px(SHARE_IMG_H))
+                .aspect_ratio(SHARE_CARD_W / SHARE_IMG_H)
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             state => div()
-                .w_full()
-                .h(px(140.))
+                .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(cx.theme().foreground.opacity(0.06))
                 .text_xs()
                 .text_color(cx.theme().foreground.opacity(0.65))
                 .child(match state {
@@ -5802,18 +5910,19 @@ impl AppView {
         bars
     }
 
-    /// Time, "edited", delivery checks and status for the bottom-right corner of a bubble.
+    /// Time, "edited", delivery tick and status for the bottom-right corner of a bubble.
     fn bubble_meta(
         m: &MessageRow,
         read: bool,
-        checks: &str,
         status: &str,
         dark: bool,
         muted: Hsla,
         cx: &App,
     ) -> Div {
+        let tick = delivery_tick(m.out, m.delivery, read);
         h_flex()
             .flex_shrink_0()
+            .h(px(16.))
             .items_center()
             .gap_1()
             .child(div().text_xs().text_color(muted).child(format!(
@@ -5821,13 +5930,8 @@ impl AppView {
                 if m.edited { "изменено · " } else { "" },
                 clock(m.time)
             )))
-            .when(!checks.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(if read { palette::link(dark) } else { muted })
-                        .child(checks.to_string()),
-                )
+            .when(tick != DeliveryTick::None, |this| {
+                this.child(delivery_tick_icon(tick, dark))
             })
             .when(!status.is_empty(), |this| {
                 this.child(
@@ -5848,10 +5952,15 @@ impl AppView {
         chat_id: i64,
         m: &MessageRow,
         a: &Attachment,
-        index: usize,
         meta: Option<AnyElement>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let index = m
+            .attachments
+            .iter()
+            .position(|item| std::ptr::eq(item, a))
+            .unwrap_or(0);
         match a {
             Attachment::Photo { url, .. } | Attachment::Sticker { url } => {
                 let sticker = matches!(a, Attachment::Sticker { .. });
@@ -5900,78 +6009,71 @@ impl AppView {
                 let key = (chat_id, message_id);
                 let transcript = self.transcripts.get(&key);
                 let text = transcript.and_then(|(text, _)| text.clone());
+                let has_text = text.is_some();
                 let status = transcript.map(|(_, status)| *status);
-                let loading = self.transcribing.contains(&key) || status == Some(0);
-                let hint = match status {
-                    _ if text.is_some() => None,
-                    Some(2) => Some("Не удалось расшифровать"),
-                    Some(3) => Some("Голосовое ещё обрабатывается"),
-                    _ => None,
-                };
+                let in_flight = self.transcribing.contains(&key);
+                let open = self.transcript_open.contains(&key);
+                let ui_state = transcribe::state(in_flight, has_text, open, transcript.is_some());
+                let label = transcribe::button_label(ui_state);
+                let hint = transcribe::hint(ui_state, status);
                 let dark = cx.theme().is_dark();
                 let link = palette::link(dark);
-                let label = if loading {
-                    "Расшифровка…"
-                } else if hint.is_some() {
-                    "Повторить"
+                let button_bg = if ui_state == TranscribeUi::Open {
+                    link.opacity(0.18)
                 } else {
-                    "Расшифровать"
+                    link.opacity(0.11)
                 };
-                let icon_color = if hint.is_some() && !loading {
-                    cx.theme().danger
-                } else {
-                    link
+                let icon: AnyElement = match ui_state {
+                    TranscribeUi::Loading => Spinner::new().xsmall().color(link).into_any_element(),
+                    TranscribeUi::Open => Icon::new(Lucide::ChevronUp)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
+                    TranscribeUi::Collapsed => Icon::new(Lucide::ChevronDown)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
+                    TranscribeUi::Failed => Icon::new(Lucide::RotateCcw)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
+                    TranscribeUi::Idle => Icon::new(Lucide::FileText)
+                        .size_3()
+                        .text_color(link)
+                        .into_any_element(),
                 };
-                let transcribe = (message_id != 0 && text.is_none()).then(|| {
+                let transcribe_button = (message_id != 0).then(|| {
                     Button::new((
                         "audio-transcribe",
                         u64::from_ne_bytes(m.id.to_ne_bytes()).wrapping_add(index as u64),
                     ))
                     .small()
                     .ghost()
-                    .w(px(30.))
-                    .h(px(24.))
-                    .px_0()
+                    .h(px(26.))
+                    .px_2()
                     .rounded(px(8.))
-                    .bg(link.opacity(0.12))
+                    .bg(button_bg)
+                    .disabled(in_flight)
                     .tooltip(label)
-                    .disabled(loading)
-                    .child(if loading {
-                        h_flex().items_center().justify_center().child(
+                    .child(
+                        h_flex().gap_1p5().items_center().child(icon).child(
                             div()
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(icon_color)
-                                .child("…"),
-                        )
-                    } else {
-                        h_flex()
-                            .gap(px(2.))
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(Lucide::ArrowRight)
-                                    .size_3()
-                                    .text_color(icon_color),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(icon_color)
-                                    .child("T"),
-                            )
-                    })
+                                .text_color(link)
+                                .child(label),
+                        ),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.transcribe_audio(chat_id, message_id, audio_id, cx)
+                        if has_text {
+                            this.toggle_transcript(key, cx);
+                        } else {
+                            this.transcribe_audio(chat_id, message_id, audio_id, cx);
+                        }
                     }))
                 });
                 let waveform = self.audio_waveform(audio_id, *duration, dark);
-                let top = h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(waveform)
-                    .when_some(transcribe, |this, button| this.child(button));
+                let top = h_flex().items_center().gap_2().child(waveform);
                 let bottom = h_flex()
                     .w_full()
                     .items_center()
@@ -6012,13 +6114,74 @@ impl AppView {
                         })),
                     )
                     .child(v_flex().min_w_0().gap(px(2.)).child(top).child(bottom));
-                let mut block = v_flex().gap_2().child(row);
-                if let Some(text) = text {
-                    block = block.child(div().w_full().text_sm().opacity(0.85).child(text));
+
+                // The transcript text lives in `self.transcripts` even while hidden, so
+                // `MotionReveal` plays both expand and collapse smoothly and reverses mid-flight.
+                let show_text = has_text && open;
+                let reveal =
+                    motion::presence((row_key(m), "transcript-reveal"), show_text, window, cx);
+                {
+                    let mut last = self.transcript_last_progress.borrow_mut();
+                    let changed = last
+                        .get(&key)
+                        .is_none_or(|prev| (prev - reveal.progress).abs() > f32::EPSILON);
+                    if changed {
+                        last.insert(key, reveal.progress);
+                        self.transcript_dirty.borrow_mut().insert(key);
+                    } else if !matches!(
+                        reveal.status,
+                        MotionStatus::Delayed | MotionStatus::Running
+                    ) {
+                        last.remove(&key);
+                    }
                 }
-                if let Some(hint) = hint {
-                    block = block.child(div().text_xs().opacity(0.7).child(hint));
+                let key_id = row_key(m);
+                let mut block = v_flex().w_full().gap_2().child(row);
+                if transcribe_button.is_some() {
+                    block = block.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .when_some(transcribe_button, |this, b| this.child(b))
+                            .when_some(hint, |this, text| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if status == Some(3) {
+                                            cx.theme().muted_foreground
+                                        } else {
+                                            cx.theme().danger
+                                        })
+                                        .child(text),
+                                )
+                            }),
+                    );
+                } else if let Some(hint) = hint {
+                    block = block.child(div().text_xs().text_color(cx.theme().danger).child(hint));
                 }
+                block = block.when(reveal.should_render(), |this| {
+                    let fg = palette::bubble(m.out, dark).fg;
+                    let card = div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .bg(link.opacity(if dark { 0.10 } else { 0.07 }))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_sm()
+                                .text_color(fg.opacity(0.92))
+                                .child(text.unwrap_or_default()),
+                        )
+                        .into_any_element();
+                    this.child(motion::reveal(
+                        ("transcript-reveal", key_id),
+                        reveal.progress,
+                        card,
+                    ))
+                });
                 block.into_any_element()
             }
             Attachment::File {
@@ -6094,7 +6257,7 @@ impl AppView {
     ) -> AnyElement {
         let open = self.reaction_picker == Some((chat_id, m.id));
         let message_id = m.id;
-        let (_, fg, _) = Self::bubble_colors(m.out, cx);
+        let fg = palette::bubble(m.out, cx.theme().is_dark()).fg;
         let accent = cx.theme().primary;
         let accent_fg = cx.theme().primary_foreground;
         // The plate belongs to this message and its palette never leaves the
@@ -7615,10 +7778,6 @@ impl AppView {
     /// Fill, text and the dimmer time colour of a message bubble.
     ///
     /// Own messages keep MAX's blue in both themes; see [`palette`].
-    fn bubble_colors(out: bool, cx: &App) -> (Hsla, Hsla, Hsla) {
-        palette::bubble(out, cx.theme().is_dark())
-    }
-
     fn bubble(
         &self,
         chat: &ChatRow,
@@ -7641,20 +7800,15 @@ impl AppView {
         let album_width = album.as_ref().map(|(w, _)| *w);
         let cards = self.share_cards(m);
         let read = m.out && m.time <= peer_mark;
-        let checks = match m.delivery {
-            Delivery::Sent if m.out && read => "✓✓",
-            Delivery::Sent if m.out => "✓",
-            _ => "",
-        };
         let status = match m.delivery {
             Delivery::Pending => "отправка…",
             Delivery::Failed => "не отправлено",
             _ => "",
         };
         let dark = cx.theme().is_dark();
-        let (bg, fg, muted) = Self::bubble_colors(m.out, cx);
+        let bpal = palette::bubble(m.out, dark);
         let show_sender = !m.out && !m.sender.is_empty() && m.sender != chat_title;
-        let accent = cx.theme().primary;
+        let accent = bpal.accent;
         // A lone voice message carries its duration and time inside the voice row.
         let voice_only = cards.is_empty()
             && m.text.is_empty()
@@ -7671,8 +7825,7 @@ impl AppView {
         attachments.extend(
             m.attachments
                 .iter()
-                .enumerate()
-                .filter(|(_, a)| {
+                .filter(|a| {
                     !matches!(
                         a,
                         Attachment::Other { .. }
@@ -7681,24 +7834,26 @@ impl AppView {
                             | Attachment::Share { .. }
                     )
                 })
-                .map(|(i, a)| {
+                .map(|a| {
                     let meta = voice_only.then(|| {
-                        Self::bubble_meta(m, read, checks, status, dark, muted, cx)
-                            .into_any_element()
+                        Self::bubble_meta(m, read, status, dark, bpal.muted, cx).into_any_element()
                     });
-                    self.attachment_view(chat_id, m, a, i, meta, cx)
+                    self.attachment_view(chat_id, m, a, meta, window, cx)
                 }),
         );
         // With an album the caption wraps at the album's width, as in other messengers.
-        let max_w = album_width.map_or(520., |w| w + 24.);
+        let max_w = album_width.map_or(540., |w| w + 24.);
         let bubble = v_flex()
             .max_w(px(max_w))
-            .px(px(10.))
-            .py(px(6.))
-            .gap(px(2.))
-            .rounded(px(12.))
-            .bg(bg)
-            .text_color(fg)
+            .px(px(12.))
+            .pt(px(8.))
+            .pb(px(5.))
+            .gap(px(3.))
+            .rounded(px(14.))
+            .bg(bpal.bg)
+            .text_color(bpal.fg)
+            .border_1()
+            .border_color(bpal.border)
             .when(m.delivery == Delivery::Failed, |this| {
                 this.border_1().border_color(cx.theme().danger)
             })
@@ -7707,7 +7862,7 @@ impl AppView {
                     div()
                         .text_xs()
                         .font_semibold()
-                        .text_color(cx.theme().primary)
+                        .text_color(bpal.accent)
                         .child(m.sender.clone()),
                 )
             })
@@ -7716,7 +7871,7 @@ impl AppView {
                     div()
                         .text_xs()
                         .italic()
-                        .text_color(muted)
+                        .text_color(bpal.muted)
                         .child(format!("Переслано от {from}")),
                 )
             })
@@ -7734,7 +7889,13 @@ impl AppView {
                                 q.sender
                             },
                         ))
-                        .child(div().text_xs().text_color(muted).truncate().child(q.text)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(bpal.muted)
+                                .truncate()
+                                .child(q.text),
+                        ),
                 )
             })
             .children(attachments)
@@ -7744,7 +7905,7 @@ impl AppView {
                         .gap_2()
                         .items_end()
                         .child(self.rich_text(m, message_key, cx))
-                        .child(Self::bubble_meta(m, read, checks, status, dark, muted, cx)),
+                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
                 )
             })
             .when(!plain_short && !m.text.is_empty(), |this| {
@@ -7760,9 +7921,10 @@ impl AppView {
                 this.child(
                     h_flex()
                         .w_full()
+                        .mt(px(-1.))
                         .justify_end()
                         .items_center()
-                        .child(Self::bubble_meta(m, read, checks, status, dark, muted, cx)),
+                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
                 )
             })
             .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
@@ -8249,11 +8411,17 @@ impl AppView {
                 .get(ix - 1)
                 .is_none_or(|prev| day_label(prev.time) != day);
         let bubble = self.bubble(chat, message, window, cx);
+        let bottom_pad = if ix + 1 == history.messages.len() {
+            tail_clearance_px(self.compose.is_some())
+        } else {
+            0.
+        };
         // The row takes the wheel before the list sees it, so the list never jumps
         // by a whole notch: the glide alone moves the offset, one slice per frame.
         v_flex()
             .id(("hist-row", row))
             .w_full()
+            .when(bottom_pad > 0., |this| this.pb(px(bottom_pad)))
             .on_scroll(
                 cx.listener(|this, ev: &ScrollEvent, window, cx| {
                     this.wheel_history(ev, window, cx)
@@ -8336,6 +8504,14 @@ impl AppView {
     fn render_chat(&self, chat: &ChatRow, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let history = self.histories.get(&chat.id);
         let count = history.map(|h| h.messages.len()).unwrap_or(0);
+        let tail_clearance = tail_clearance_px(self.compose.is_some());
+        if self.tail_clearance.get() != tail_clearance {
+            self.tail_clearance.set(tail_clearance);
+            if count > 0 {
+                self.history_list.remeasure_items(count - 1..count);
+            }
+        }
+        self.sync_transcript_reveals(chat.id);
         let chat_id = chat.id;
         let can_write = chat.kind != ChatKind::Channel || chat.can_write;
         // The pickers above the composer keep their content while closed, so
@@ -8378,7 +8554,6 @@ impl AppView {
         )
         .size_full();
         let dark = cx.theme().is_dark();
-        let pattern = chat_pattern();
         let has_text = !self.composer.read(cx).value().trim().is_empty()
             || matches!(self.compose, Some(Compose::Edit { .. }));
         v_flex()
@@ -8397,13 +8572,11 @@ impl AppView {
                         div()
                             .absolute()
                             .inset_0()
-                            .bg(palette::chat_canvas(dark))
-                            .child(
-                                img(pattern)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .opacity(if dark { 0.08 } else { 0.55 }),
-                            ),
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(palette::chat_canvas_start(dark), 0.),
+                                linear_color_stop(palette::chat_canvas_end(dark), 1.),
+                            )),
                     )
                     .child(
                         v_flex()
@@ -8529,13 +8702,17 @@ impl AppView {
                                     ),
                             )
                             .vertical_scrollbar(&self.history_list)
+                            // Floating overlay: the feed and its canvas continue underneath it.
                             .child(
                                 h_flex()
-                                    .w_full()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
                                     .justify_center()
                                     .px_4()
                                     .pt_2()
-                                    .pb_4()
+                                    .pb_3()
                                     .child(
                                         v_flex()
                                             .w(px(CANVAS_W))
@@ -8578,6 +8755,8 @@ impl AppView {
                                                         .items_center()
                                                         .rounded(px(14.))
                                                         .bg(cx.theme().popover)
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
                                                         .shadow_md()
                                                         .child(
                                                             Button::new("attach")
@@ -9095,7 +9274,7 @@ impl AppView {
                                     div()
                                         .text_xs()
                                         .text_color(if highlight {
-                                            cx.theme().primary
+                                            palette::link(cx.theme().is_dark())
                                         } else {
                                             cx.theme().muted_foreground
                                         })
@@ -9104,6 +9283,32 @@ impl AppView {
                             }),
                     ),
             )
+            .when(self.ui.ghost, |this| {
+                let dark = cx.theme().is_dark();
+                this.child(
+                    h_flex()
+                        .id("ghost-indicator")
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .bg(palette::brand_soft(dark))
+                        .child(
+                            Icon::new(Lucide::Shield)
+                                .size(px(14.))
+                                .text_color(palette::link(dark)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette::link(dark))
+                                .child("Призрак"),
+                        ),
+                )
+            })
             .child(
                 Button::new("chat-search")
                     .ghost()
@@ -10040,7 +10245,7 @@ impl AppView {
                     .text_color(cx.theme().muted_foreground)
                     .child("Анимированные"),
             )
-            .child(if self.animoji_loading {
+            .child(if self.animoji_loading && faces.is_empty() {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
@@ -10133,12 +10338,14 @@ impl AppView {
                     })),
             );
         }
-        panel = if self.sticker_loading {
+        panel = if self.sticker_loading && packs.is_empty() {
             panel.child(div().text_sm().text_color(muted).child("Загрузка…"))
-        } else if let Some(note) = &self.sticker_note {
-            panel.child(div().text_sm().text_color(muted).child(note.clone()))
         } else if packs.is_empty() {
-            panel.child(div().text_sm().text_color(muted).child("Стикеров нет."))
+            let text = self
+                .sticker_note
+                .clone()
+                .unwrap_or_else(|| "Стикеров нет.".to_string());
+            panel.child(div().text_sm().text_color(muted).child(text))
         } else {
             let faces = packs[selected].1.clone();
             let mut grid = h_flex().flex_wrap().gap_1();
@@ -10215,7 +10422,45 @@ impl AppView {
         }
     }
 
-    /// Ask the server to transcribe one voice message.
+    /// Flip a cached transcript between shown and hidden without touching the network,
+    /// remeasuring the row height and read-mark check for the changed bubble.
+    fn toggle_transcript(&mut self, key: (i64, i64), cx: &mut Context<Self>) {
+        if self.transcript_open.remove(&key) {
+            // now hidden
+        } else {
+            self.transcript_open.insert(key);
+        }
+        self.remeasure_id(key.0, key.1);
+        self.invalidate_read_check();
+        cx.notify();
+    }
+
+    /// Remeasure transcript bubbles whose reveal height changed on the previous frame.
+    /// Must run outside list layout (`render_chat` before building `list`).
+    fn sync_transcript_reveals(&self, chat_id: i64) {
+        let mut dirty = self.transcript_dirty.borrow_mut();
+        if dirty.is_empty() {
+            return;
+        }
+        let keys: Vec<i64> = dirty
+            .iter()
+            .filter_map(|(cid, mid)| (*cid == chat_id).then_some(*mid))
+            .collect();
+        dirty.retain(|(cid, _)| *cid != chat_id);
+        drop(dirty);
+        let Some(history) = self.histories.get(&chat_id) else {
+            return;
+        };
+        for message_id in keys {
+            if message_id != 0
+                && let Some(ix) = history.messages.iter().position(|m| m.id == message_id)
+            {
+                self.history_list.remeasure_items(ix..ix + 1);
+            }
+        }
+    }
+
+    /// Ask the server to transcribe one voice message (or toggle a known text locally).
     fn transcribe_audio(
         &mut self,
         chat_id: i64,
@@ -10224,6 +10469,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let key = (chat_id, message_id);
+        if self
+            .transcripts
+            .get(&key)
+            .is_some_and(|(text, _)| text.is_some())
+        {
+            self.toggle_transcript(key, cx);
+            return;
+        }
         if !self.transcribing.insert(key) {
             return;
         }
@@ -10239,9 +10492,7 @@ impl AppView {
             self.transcribing.remove(&key);
             return;
         }
-        if let Screen::Main { status, .. } = &mut self.screen {
-            *status = Some("Расшифровывается…".into());
-        }
+        // Progress is shown in the bubble itself; a global banner would outlive the reply.
         cx.notify();
     }
 
@@ -10538,11 +10789,12 @@ impl AppView {
             .child(
                 div()
                     .id("sidebar-splitter")
-                    .w(px(6.))
+                    .w(px(8.))
+                    .ml(px(-4.))
                     .h_full()
                     .flex_shrink_0()
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|this| this.bg(cx.theme().secondary_hover))
+                    .hover(|this| this.bg(palette::brand(cx.theme().is_dark()).opacity(0.25)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -10726,7 +10978,7 @@ impl AppView {
     ) -> Stateful<Div> {
         let active = self.section == section;
         let color = if active {
-            cx.theme().primary
+            palette::link(cx.theme().is_dark())
         } else {
             cx.theme().muted_foreground
         };
@@ -10747,12 +10999,12 @@ impl AppView {
                 div()
                     .relative()
                     .child(icon.text_color(color).size_5())
-                    .when(badge > 0, |this| {
+                    .when_some(unread_badge_label(badge), |this, label| {
                         this.child(
                             div()
                                 .absolute()
-                                .top(px(-9.))
-                                .left(px(10.))
+                                .top(px(-10.))
+                                .left(px(13.))
                                 .h(px(20.))
                                 .min_w(px(20.))
                                 .px(px(6.))
@@ -10767,11 +11019,7 @@ impl AppView {
                                 // The theme's danger foreground is red text for light
                                 // backgrounds; on the red pill it vanishes.
                                 .text_color(gpui_kit::white())
-                                .child(if badge > 99 {
-                                    "99+".to_string()
-                                } else {
-                                    badge.to_string()
-                                }),
+                                .child(label),
                         )
                     }),
             )
@@ -10976,8 +11224,26 @@ impl AppView {
     /// badge change a row's height, so each row is measured on its own.
     fn chat_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Screen::Main { chats, .. } = &self.screen {
-            let visible = self.visible_chat_indices(chats);
-            let stamp = chat_rows_stamp(chats);
+            let visible = visible_indices(chats, &self.folders, self.folder.as_deref());
+            let stamp = chat_rows_stamp(visible.iter().filter_map(|ix| {
+                let row = chats.get(*ix)?;
+                let thumb_loaded = row
+                    .preview_thumb
+                    .as_ref()
+                    .is_some_and(|url| matches!(self.images.get(url), Some(ImageState::Ready(_))));
+                Some(RowLayoutStamp {
+                    id: row.id,
+                    pin_index: row.pin_index,
+                    muted: row.muted,
+                    unread: row.unread,
+                    preview_chars: row.preview.chars().count(),
+                    sender_chars: row.preview_sender.chars().count(),
+                    has_thumb: row.preview_thumb.is_some(),
+                    thumb_loaded,
+                    typing: self.typing_label(row).is_some(),
+                })
+            }));
+            self.visible_chats.borrow_mut().clone_from(&visible);
             if self.chats_list.item_count() != visible.len() {
                 self.chats_list.reset(visible.len());
             } else if self.chats_stamp.get() != stamp {
@@ -11010,11 +11276,8 @@ impl AppView {
         else {
             return div().into_any_element();
         };
-        let Some(row) = self
-            .visible_chat_indices(chats)
-            .get(ix)
-            .and_then(|i| chats.get(*i))
-        else {
+        let row_ix = self.visible_chats.borrow().get(ix).copied();
+        let Some(row) = row_ix.and_then(|i| chats.get(i)) else {
             return div().into_any_element();
         };
         let typing = self.typing_label(row);
@@ -11100,6 +11363,7 @@ impl AppView {
             .next()
             .map(|c| c.to_uppercase().collect())
             .unwrap_or_default();
+        let (bg, fg) = palette::avatar_colors(name, cx.theme().is_dark());
         div()
             .flex()
             .flex_shrink_0()
@@ -11107,9 +11371,14 @@ impl AppView {
             .justify_center()
             .size(px(size))
             .rounded_full()
-            .bg(cx.theme().primary)
-            .text_color(cx.theme().primary_foreground)
-            .when(size >= 64., |this| this.text_3xl())
+            .bg(bg)
+            .text_color(fg)
+            .font_semibold()
+            .when(size < 30., |this| this.text_xs())
+            .when((30. ..44.).contains(&size), |this| this.text_base())
+            .when((44. ..64.).contains(&size), |this| this.text_lg())
+            .when((64. ..88.).contains(&size), |this| this.text_2xl())
+            .when(size >= 88., |this| this.text_3xl())
             .child(initial)
             .into_any_element()
     }
@@ -11657,38 +11926,41 @@ impl AppView {
         }
     }
 
+    fn setting_switch(
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        on: bool,
+        enabled: bool,
+        set: fn(&mut UiSettings, bool),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .gap_4()
+            .justify_between()
+            .items_center()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(div().child(label))
+                    .child(div().text_sm().text_color(muted).child(hint)),
+            )
+            .child(
+                Switch::new(id)
+                    .checked(on)
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                        let mut ui = this.ui;
+                        set(&mut ui, *checked);
+                        this.set_ui(ui, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn render_notifications(&self, cx: &mut Context<Self>) -> Div {
         let ui = self.ui;
-        let muted = cx.theme().muted_foreground;
-        let toggle = |id: &'static str,
-                      label: &'static str,
-                      hint: &'static str,
-                      on: bool,
-                      enabled: bool,
-                      set: fn(&mut UiSettings, bool),
-                      cx: &mut Context<Self>| {
-            h_flex()
-                .gap_4()
-                .justify_between()
-                .items_center()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .child(div().child(label))
-                        .child(div().text_sm().text_color(muted).child(hint)),
-                )
-                .child(
-                    Switch::new(id)
-                        .checked(on)
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                            let mut ui = this.ui;
-                            set(&mut ui, *checked);
-                            this.set_ui(ui, window, cx);
-                        })),
-                )
-                .into_any_element()
-        };
         let tray = self.desktop.has_tray();
         Self::page(
             "notifications",
@@ -11697,7 +11969,7 @@ impl AppView {
                 Self::group(
                     "Новые сообщения",
                     vec![
-                        toggle(
+                        Self::setting_switch(
                             "notify-on",
                             "Уведомления системы",
                             "О сообщениях в чатах, которые сейчас не открыты перед вами",
@@ -11706,7 +11978,7 @@ impl AppView {
                             |ui, on| ui.notifications = on,
                             cx,
                         ),
-                        toggle(
+                        Self::setting_switch(
                             "notify-preview",
                             "Показывать текст",
                             "Выключите, чтобы в уведомлении было только название чата",
@@ -11720,7 +11992,7 @@ impl AppView {
                 ),
                 Self::group(
                     "Окно",
-                    vec![toggle(
+                    vec![Self::setting_switch(
                         "close-to-tray",
                         "Закрывать в трей",
                         if tray {
@@ -11850,8 +12122,19 @@ impl AppView {
                         "От {FONT_SIZE_MIN} до {FONT_SIZE_MAX} px. Перетаскивайте ползунок — размер применяется сразу."
                     )),
             );
+        let dark = cx.theme().is_dark();
+        let incoming = palette::bubble(false, dark);
+        let outgoing = palette::bubble(true, dark);
         let sample = v_flex()
-            .gap_2()
+            .w_full()
+            .gap_3()
+            .p_3()
+            .rounded(px(12.))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(palette::chat_canvas_start(dark), 0.),
+                linear_color_stop(palette::chat_canvas_end(dark), 1.),
+            ))
             .child(
                 h_flex()
                     .items_end()
@@ -11862,11 +12145,13 @@ impl AppView {
                             .px_3()
                             .py_2()
                             .rounded(px(14.))
-                            .bg(cx.theme().secondary)
-                            .text_color(cx.theme().secondary_foreground)
+                            .bg(incoming.bg)
+                            .text_color(incoming.fg)
+                            .border_1()
+                            .border_color(incoming.border)
                             .child("Привет! Так выглядит текст сообщений."),
                     )
-                    .child(div().text_xs().text_color(muted).child("12:00")),
+                    .child(div().text_xs().text_color(incoming.muted).child("12:00")),
             )
             .child(
                 h_flex()
@@ -11874,15 +12159,17 @@ impl AppView {
                     .items_end()
                     .justify_end()
                     .gap_2()
-                    .child(div().text_xs().text_color(muted).child("12:01"))
+                    .child(div().text_xs().text_color(outgoing.muted).child("12:01"))
                     .child(
                         div()
                             .max_w(px(460.))
                             .px_3()
                             .py_2()
                             .rounded(px(14.))
-                            .bg(primary)
-                            .text_color(cx.theme().primary_foreground)
+                            .bg(outgoing.bg)
+                            .text_color(outgoing.fg)
+                            .border_1()
+                            .border_color(outgoing.border)
                             .child("Проверка шрифта: Аа Бб Вв Гг Дд Её Жж 1234567890"),
                     ),
             );
@@ -11902,7 +12189,121 @@ impl AppView {
         )
     }
 
+    fn cache_bucket_row(
+        &self,
+        title: &'static str,
+        stat: BucketStat,
+        scope: CacheScope,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let fraction = stat.fraction();
+        let bar_fill = if stat.bytes > 0 {
+            fraction.max(0.012)
+        } else {
+            0.0
+        };
+        let unlimited = stat.quota == u64::MAX;
+        let usage = if unlimited {
+            format!(
+                "{} · без лимита · {}",
+                human_size(stat.bytes as i64),
+                files_label(stat.files)
+            )
+        } else {
+            format!(
+                "{} из {} · {}",
+                human_size(stat.bytes as i64),
+                human_size(stat.quota as i64),
+                files_label(stat.files)
+            )
+        };
+        v_flex()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_sm().font_semibold().child(title))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().text_xs().text_color(muted).child(usage))
+                            .child(
+                                Button::new(("cache-clear-kind", scope.index() as u64))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Очистить")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Ok(()) =
+                                            this.commands.send(UiCommand::ClearCache { scope })
+                                        {
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .when(!unlimited, |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(cx.theme().muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(bar_fill))
+                                .rounded_full()
+                                .bg(palette::brand(cx.theme().is_dark())),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn quota_chips(
+        id_tag: &'static str,
+        label: &'static str,
+        current: u16,
+        options: &[(u16, &'static str)],
+        set: fn(&mut UiSettings, u16),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .w(px(46.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .children(options.iter().map(|(value, text)| {
+                let value = *value;
+                let active = current == value;
+                Button::new((id_tag, u64::from(value)))
+                    .small()
+                    .when(active, |this| this.primary())
+                    .when(!active, |this| this.outline())
+                    .label(*text)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let mut ui = this.ui;
+                        set(&mut ui, value);
+                        this.set_ui(ui, window, cx);
+                    }))
+            }))
+            .into_any_element()
+    }
+
     fn render_data(&self, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui;
         let downloads = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
         let profiles = max_store::default_profiles_dir();
         let open = downloads.clone();
@@ -11918,6 +12319,132 @@ impl AppView {
                 )
                 .into_any_element(),
         ];
+
+        let stats = self
+            .cache_stats
+            .unwrap_or_else(|| CacheStats::from_limits(ui.cache_limits()));
+        let mut media_rows = vec![
+            Self::info_row(
+                "Всего занято кэшем",
+                human_size(stats.total_bytes() as i64),
+                cx,
+            ),
+            self.cache_bucket_row(
+                "Фото, аватарки, стикеры и обложки ссылок",
+                stats.images,
+                CacheScope::Images,
+                cx,
+            ),
+            Self::quota_chips(
+                "quota-images",
+                "Лимит",
+                ui.cache_images_mb,
+                &[
+                    (512, "512 МБ"),
+                    (1024, "1 ГБ"),
+                    (3072, "3 ГБ"),
+                    (5120, "5 ГБ"),
+                    (0, "Без лимита"),
+                ],
+                |u, mb| u.cache_images_mb = mb,
+                cx,
+            ),
+            self.cache_bucket_row("Видео", stats.videos, CacheScope::Videos, cx),
+            Self::quota_chips(
+                "quota-video",
+                "Лимит",
+                ui.cache_video_mb,
+                &[
+                    (512, "512 МБ"),
+                    (1024, "1 ГБ"),
+                    (3072, "3 ГБ"),
+                    (5120, "5 ГБ"),
+                    (0, "Без лимита"),
+                ],
+                |u, mb| u.cache_video_mb = mb,
+                cx,
+            ),
+            self.cache_bucket_row("Голосовые сообщения", stats.audio, CacheScope::Audio, cx),
+            Self::quota_chips(
+                "quota-audio",
+                "Лимит",
+                ui.cache_audio_mb,
+                &[
+                    (32, "32 МБ"),
+                    (64, "64 МБ"),
+                    (128, "128 МБ"),
+                    (256, "256 МБ"),
+                    (0, "Без лимита"),
+                ],
+                |u, mb| u.cache_audio_mb = mb,
+                cx,
+            ),
+            self.cache_bucket_row(
+                "Анимированные смайлы (Lottie)",
+                stats.emoji,
+                CacheScope::Emoji,
+                cx,
+            ),
+        ];
+        media_rows.push(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(concat!(
+                    "Старые файлы удаляются автоматически при превышении лимита (при «Без лимита» — только вручную). ",
+                    "Файлы медиакэша лежат на диске в открытом виде (не в SQLCipher). ",
+                    "Очистка не удаляет ничего на сервере; уже открытые на экране картинки ",
+                    "остаются в памяти до перезапуска.",
+                ))
+                .into_any_element(),
+        );
+
+        let history_db = vec![
+            Self::info_row(
+                "В зашифрованной базе",
+                format!(
+                    "Кэш переписки: {} чатов; данные кэша (с расшифровками и каталогами): {}",
+                    stats.history_chats,
+                    human_size(stats.db_bytes as i64)
+                ),
+                cx,
+            ),
+            Self::setting_switch(
+                "cache-messages",
+                "Кэшировать сообщения на этом устройстве",
+                "Последние сообщения и список чатов сохраняются в базе SQLCipher для мгновенного открытия и чтения без сети.",
+                ui.cache_messages,
+                true,
+                |u, on| u.cache_messages = on,
+                cx,
+            ),
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("clear-history-cache")
+                        .outline()
+                        .small()
+                        .label("Очистить кэш сообщений")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.commands.send(UiCommand::ClearCache {
+                                scope: CacheScope::History,
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("refresh-cache-stats")
+                        .ghost()
+                        .small()
+                        .label("Обновить размеры")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.commands.send(UiCommand::CacheStats);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        ];
+
         let mut local = vec![Self::info_row(
             "Профиль",
             profiles
@@ -11932,29 +12459,46 @@ impl AppView {
                 .child(local_store_note())
                 .into_any_element(),
         );
-        local.push(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                    "Кэш хранит загруженные фото, видео, голосовые и последние сообщения, \
-                     чтобы чаты открывались сразу и оставались доступны без сети. \
-                     Размер кэша ограничен, старые файлы удаляются автоматически.",
-                )
-                .into_any_element(),
-        );
+        let confirm = self.cache_clear_confirm;
         local.push(
             h_flex()
+                .gap_2()
+                .items_center()
                 .child(
                     Button::new("clear-cache")
-                        .outline()
+                        .when(confirm, |this| this.primary())
+                        .when(!confirm, |this| this.outline())
                         .small()
-                        .label("Очистить кэш")
+                        .label(if confirm {
+                            "Нажмите ещё раз: удалить все файлы кэша и снимки чатов"
+                        } else {
+                            "Очистить весь кэш"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = this.commands.send(UiCommand::ClearCache);
+                            if !this.cache_clear_confirm {
+                                this.cache_clear_confirm = true;
+                                cx.notify();
+                                return;
+                            }
+                            this.cache_clear_confirm = false;
+                            let _ = this.commands.send(UiCommand::ClearCache {
+                                scope: CacheScope::All,
+                            });
                             cx.notify();
                         })),
                 )
+                .when(confirm, |this| {
+                    this.child(
+                        Button::new("cancel-clear-cache")
+                            .ghost()
+                            .small()
+                            .label("Отмена")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cache_clear_confirm = false;
+                                cx.notify();
+                            })),
+                    )
+                })
                 .into_any_element(),
         );
         if let Some(p) = UiSettings::path() {
@@ -11998,6 +12542,8 @@ impl AppView {
             SettingsPage::Data.title(),
             vec![
                 Self::group("Файлы", files, cx),
+                Self::group("Кэш медиа (диск)", media_rows, cx),
+                Self::group("Кэш сообщений и истории (база SQLCipher)", history_db, cx),
                 Self::group("Данные на этом компьютере", local, cx),
             ],
             cx,
@@ -12042,11 +12588,6 @@ impl AppView {
     }
 }
 
-/// Stable key of a message row: its server id, or the client id while pending.
-fn row_key(m: &MessageRow) -> u64 {
-    u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes())
-}
-
 /// Image addresses a message needs.
 fn image_urls(m: &MessageRow) -> Vec<String> {
     m.attachments
@@ -12063,7 +12604,7 @@ fn image_urls(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
-/// `max.ru` links in the message that have no `SHARE` card of their own yet.
+/// Animated emoji file addresses marked in the message.
 fn lottie_urls(m: &MessageRow) -> Vec<String> {
     m.marks
         .iter()
@@ -12074,6 +12615,7 @@ fn lottie_urls(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
+/// `max.ru` links in the message that have no `SHARE` card of their own yet.
 fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
     rich::links(&m.marks)
         .into_iter()
@@ -12087,226 +12629,32 @@ fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
-/// "0:42", "12:05" or "1:02:03" for a length in ms.
-fn media_duration(ms: i64) -> String {
-    let s = ms.max(0) / 1000;
-    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
-
-/// `+79000000000` from what the user typed: digits with a leading `+`; a Russian `8...` or
-/// `9...` gets `+7`. `None` when it cannot be a phone number.
-fn normalize_phone(raw: &str) -> Option<String> {
-    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-    let digits = match (
-        raw.trim_start().starts_with('+'),
-        digits.len(),
-        digits.chars().next(),
-    ) {
-        (false, 11, Some('8')) => format!("7{}", &digits[1..]),
-        (false, 10, Some('9')) => format!("7{digits}"),
-        _ => digits,
+/// Russian plural form of "N файлов" for cache file counts.
+fn files_label(count: usize) -> String {
+    let word = match count % 100 {
+        11..=14 => "файлов",
+        _ => match count % 10 {
+            1 => "файл",
+            2..=4 => "файла",
+            _ => "файлов",
+        },
     };
-    (10..=15)
-        .contains(&digits.len())
-        .then(|| format!("+{digits}"))
+    format!("{count} {word}")
 }
 
-fn zoned(ms: i64, tz: &jiff::tz::TimeZone) -> Option<jiff::ZonedDateTime> {
-    jiff::Timestamp::from_millisecond(ms)
-        .ok()
-        .map(|t| t.to_zoned_datetime(tz.clone()))
-}
-
-/// "14:05" for today, "19.11" for other days, in the system time zone.
-fn short_time(ms: i64) -> String {
-    short_time_in(ms, jiff::Timestamp::now(), &jiff::tz::TimeZone::system())
-}
-
-fn short_time_in(ms: i64, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
-    if ms <= 0 {
-        return String::new();
-    }
-    let Some(at) = zoned(ms, tz) else {
-        return String::new();
-    };
-    if at.date() == now.to_zoned_datetime(tz.clone()).date() {
-        at.strftime("%H:%M").to_string()
-    } else {
-        at.strftime("%d.%m").to_string()
-    }
-}
-
-/// "14:05" in the system time zone.
-fn clock(ms: i64) -> String {
-    zoned(ms, &jiff::tz::TimeZone::system())
-        .map(|z| z.strftime("%H:%M").to_string())
-        .unwrap_or_default()
-}
-
-/// "14.12 09:30" for messages of this year, with the year for older ones.
-fn hit_time(ms: i64) -> String {
-    let tz = jiff::tz::TimeZone::system();
-    let Some(at) = zoned(ms, &tz) else {
-        return String::new();
-    };
-    let now = jiff::Timestamp::now().to_zoned_datetime(tz);
-    if at.year() == now.year() {
-        at.strftime("%d.%m %H:%M").to_string()
-    } else {
-        at.strftime("%d.%m.%Y %H:%M").to_string()
-    }
-}
-
-/// Byte ranges of `text` where `query` occurs, ignoring case.
-fn query_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let lower = text.to_lowercase();
-    let mut ranges = Vec::new();
-    let mut from = 0;
-    while from < lower.len() {
-        let Some(found) = lower[from..].find(&needle) else {
-            break;
-        };
-        let start = from + found;
-        let end = (start + needle.len()).min(text.len());
-        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-            ranges.push(start..end);
-        }
-        from = start + needle.len();
-    }
-    ranges
-}
-
-/// `text` on one line, cut to at most `max` characters around the first match of `query`.
-fn search_snippet(text: &str, query: &str, max: usize) -> String {
-    let line = one_line(text);
-    let total = line.chars().count();
-    if total <= max || max == 0 {
-        return line;
-    }
-    let needle = query.trim().to_lowercase();
-    let lower = line.to_lowercase();
-    let at = if needle.is_empty() {
-        0
-    } else {
-        lower
-            .find(&needle)
-            .map(|byte| lower[..byte].chars().count())
-            .unwrap_or(0)
-    };
-    let start = at.saturating_sub(max / 3).min(total - max);
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    let room = if start > 0 {
-        max.saturating_sub(1)
-    } else {
-        max
-    };
-    out.extend(line.chars().skip(start).take(room));
-    if start + room < total {
-        out.push('…');
-    }
-    out
-}
-
-/// `text` with every occurrence of `query` highlighted in `bg`.
-fn highlighted_text(text: &str, query: &str, bg: Hsla, color: Hsla) -> StyledText {
-    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = query_ranges(text, query)
-        .into_iter()
-        .map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(color),
-                    font_weight: Some(FontWeight::BOLD),
-                    background_color: Some(bg),
-                    ..HighlightStyle::default()
-                },
-            )
-        })
-        .collect();
-    StyledText::new(text.to_string()).with_highlights(highlights)
-}
-
-/// The part of a wheel notch the list applied beyond one frame.
-///
-/// The list moves by `-delta_y` immediately. The returned distance is what we
-/// scroll back, then play out over the following frames. A small notch is `0`.
-/// Where the database key and the login token are kept, in the language of the settings page.
 fn local_store_note() -> &'static str {
     if cfg!(windows) {
-        "Переписка хранится в базе SQLCipher; её ключ и токен входа лежат в Диспетчере учётных данных Windows и без вашей учётной записи не читаются."
+        "Кэш сообщений хранится в базе SQLCipher; её ключ и токен входа лежат в Диспетчере учётных данных Windows и без вашей учётной записи не читаются."
     } else if cfg!(target_os = "linux") {
-        "Переписка хранится в базе SQLCipher; её ключ и токен входа лежат в связке ключей системы (Secret Service) и без вашей сессии не читаются."
+        "Кэш сообщений хранится в базе SQLCipher; её ключ и токен входа лежат в связке ключей системы (Secret Service) и без вашей сессии не читаются."
     } else {
-        "Переписка хранится в базе SQLCipher; её ключ и токен входа лежат в защищённом хранилище системы."
+        "Кэш сообщений хранится в базе SQLCipher; её ключ и токен входа лежат в защищённом хранилище системы."
     }
-}
-
-/// How far to move on this frame. A fraction of what is left, capped at
-/// [`WHEEL_MAX_FRAME_PX`] so a big notch starts smoothly, and never less than
-/// [`WHEEL_FRAME_PX`] until the tail, so 120 Hz does not turn into a crawl.
-fn glide_step(remaining: f32) -> f32 {
-    let mag = remaining.abs();
-    if mag < 0.5 {
-        return 0.;
-    }
-    let step = (mag * 0.22)
-        .clamp(WHEEL_FRAME_PX, WHEEL_MAX_FRAME_PX)
-        .min(mag);
-    remaining.signum() * step
 }
 
 /// Positive pixels down the list. The scrollbar helper reports the same distance negated.
 fn list_scroll_px(list: &ListState) -> f32 {
     -f32::from(list.scroll_px_offset_for_scrollbar().y)
-}
-
-/// Order, pin, mute and whether a badge is shown. Preview text is left out:
-/// it does not change the row's height.
-fn chat_rows_stamp(chats: &[ChatRow]) -> u64 {
-    let mut stamp = chats.len() as u64;
-    for chat in chats {
-        stamp = stamp.wrapping_mul(67).wrapping_add(chat.id as u64);
-        stamp = stamp
-            .wrapping_mul(67)
-            .wrapping_add(u64::from(chat.pin_index > 0));
-        stamp = stamp.wrapping_mul(67).wrapping_add(u64::from(chat.muted));
-        stamp = stamp
-            .wrapping_mul(67)
-            .wrapping_add(u64::from(chat.unread > 0));
-        stamp = stamp.wrapping_mul(67).wrapping_add(u64::from(chat.is_bot));
-    }
-    stamp
-}
-
-/// "Сегодня", "Вчера" or "19.11.2026" for the day of `ms`.
-fn day_label(ms: i64) -> String {
-    day_label_in(ms, jiff::Timestamp::now(), &jiff::tz::TimeZone::system())
-}
-
-fn day_label_in(ms: i64, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
-    let Some(at) = zoned(ms, tz) else {
-        return String::new();
-    };
-    let today = now.to_zoned_datetime(tz.clone()).date();
-    if at.date() == today {
-        "Сегодня".into()
-    } else if today.yesterday().ok() == Some(at.date()) {
-        "Вчера".into()
-    } else {
-        at.strftime("%d.%m.%Y").to_string()
-    }
 }
 
 impl Render for AppView {
@@ -12423,428 +12771,6 @@ impl Render for AppView {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        Delivery, History, MessageRow, day_label_in, glide_step, normalize_phone, short_time_in,
-    };
-
-    #[test]
-    fn a_wheel_notch_is_spread_over_frames() {
-        // A queued notch glides in 16px slices, capped at 32px per frame, and a
-        // short tail is applied whole. clamp would panic on the tail: the floor is
-        // above it.
-        assert_eq!(glide_step(-44.), -16.);
-        assert_eq!(glide_step(-12.), -12.);
-        assert_eq!(glide_step(-300.), -32.);
-        assert_eq!(glide_step(44.), 16.);
-        assert_eq!(glide_step(0.2), 0.);
-    }
-
-    #[test]
-    fn local_time_today_and_date_otherwise() {
-        let tz = jiff::tz::TimeZone::get("Asia/Krasnoyarsk").unwrap();
-        // 2026-11-19 12:00 UTC is 19:00 in Krasnoyarsk (UTC+7).
-        let noon_utc = 1_795_089_600_000;
-        let now = jiff::Timestamp::from_millisecond(noon_utc + 60_000).unwrap();
-        assert_eq!(short_time_in(noon_utc, now, &tz), "19:00");
-        // A day earlier shows the local date.
-        assert_eq!(short_time_in(noon_utc - 86_400_000, now, &tz), "18.11");
-        // 2026-11-19 20:00 UTC is already 2026-11-20 in Krasnoyarsk.
-        assert_eq!(short_time_in(noon_utc + 8 * 3_600_000, now, &tz), "20.11");
-        assert_eq!(short_time_in(0, now, &tz), "");
-    }
-
-    #[test]
-    fn day_labels() {
-        let tz = jiff::tz::TimeZone::get("Asia/Krasnoyarsk").unwrap();
-        let noon_utc = 1_795_089_600_000;
-        let now = jiff::Timestamp::from_millisecond(noon_utc).unwrap();
-        assert_eq!(day_label_in(noon_utc, now, &tz), "Сегодня");
-        assert_eq!(day_label_in(noon_utc - 86_400_000, now, &tz), "Вчера");
-        assert_eq!(
-            day_label_in(noon_utc - 3 * 86_400_000, now, &tz),
-            "16.11.2026"
-        );
-    }
-
-    #[test]
-    fn phone_numbers() {
-        assert_eq!(
-            normalize_phone("+7 900 123-45-67").as_deref(),
-            Some("+79001234567")
-        );
-        assert_eq!(
-            normalize_phone("8 (900) 123-45-67").as_deref(),
-            Some("+79001234567")
-        );
-        assert_eq!(
-            normalize_phone("9001234567").as_deref(),
-            Some("+79001234567")
-        );
-        assert_eq!(
-            normalize_phone("+375 29 123 45 67").as_deref(),
-            Some("+375291234567")
-        );
-        assert_eq!(normalize_phone("123"), None);
-    }
-
-    fn row(id: i64, cid: Option<i64>, out: bool, delivery: Delivery) -> MessageRow {
-        MessageRow {
-            id,
-            cid,
-            out,
-            sender: String::new(),
-            text: format!("m{id}"),
-            time: id,
-            delivery,
-            ..MessageRow::default()
-        }
-    }
-
-    #[test]
-    fn confirmed_message_replaces_the_pending_copy_and_duplicates_are_skipped() {
-        let mut h = History::default();
-        h.add(row(1, None, false, Delivery::Sent));
-        h.add(row(0, Some(77), true, Delivery::Pending));
-        h.add(row(5, Some(77), true, Delivery::Sent));
-        h.add(row(1, None, false, Delivery::Sent));
-        let ids: Vec<(i64, Delivery)> = h.messages.iter().map(|m| (m.id, m.delivery)).collect();
-        assert_eq!(ids, [(1, Delivery::Sent), (5, Delivery::Sent)]);
-    }
-}
-
-#[cfg(test)]
-mod media_tests {
-    use super::{human_size, image_format};
-    use gpui_kit::ImageFormat;
-
-    #[test]
-    fn image_signatures() {
-        assert!(matches!(
-            image_format(b"\x89PNG\r\n\x1a\n...."),
-            Some(ImageFormat::Png)
-        ));
-        assert!(matches!(
-            image_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
-            Some(ImageFormat::Jpeg)
-        ));
-        assert!(matches!(
-            image_format(b"RIFF\0\0\0\0WEBPVP8 "),
-            Some(ImageFormat::Webp)
-        ));
-        assert!(matches!(
-            image_format(b"<svg xmlns=..."),
-            Some(ImageFormat::Svg)
-        ));
-        assert!(image_format(b"not an image").is_none());
-    }
-
-    #[test]
-    fn sizes() {
-        assert_eq!(human_size(512), "512 Б");
-        assert_eq!(human_size(245_760), "240 КБ");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 МБ");
-    }
-}
-
-#[cfg(test)]
-mod chat_list_tests {
-    use super::{ChatRow, upsert_chat};
-
-    fn chat(id: i64, time: i64, preview: &str) -> ChatRow {
-        ChatRow {
-            id,
-            title: format!("чат {id}"),
-            preview: preview.into(),
-            unread: 0,
-            time,
-            peer_mark: 0,
-            ..ChatRow::default()
-        }
-    }
-
-    #[test]
-    fn changed_chat_keeps_its_preview_and_new_chat_goes_by_time() {
-        let mut first = chat(1, 300, "привет");
-        first.avatar = Some("https://i.oneme.ru/a".into());
-        let mut chats = vec![first, chat(2, 100, "пока")];
-        let mut renamed = chat(1, 200, "");
-        renamed.title = "Новое имя".into();
-        upsert_chat(&mut chats, renamed);
-        assert_eq!(chats[0].title, "Новое имя");
-        assert_eq!((chats[0].preview.as_str(), chats[0].time), ("привет", 300));
-        assert_eq!(
-            chats[0].avatar.as_deref(),
-            Some("https://i.oneme.ru/a"),
-            "a change without a photo keeps the old one"
-        );
-        upsert_chat(&mut chats, chat(3, 150, ""));
-        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [1, 3, 2]);
-    }
-}
-
-#[cfg(test)]
-mod paging_tests {
-    use super::{Delivery, History, MessageRow};
-
-    fn row(id: i64, delivery: Delivery) -> MessageRow {
-        MessageRow {
-            id,
-            cid: None,
-            out: false,
-            sender: String::new(),
-            text: String::new(),
-            time: id * 10,
-            delivery,
-            ..MessageRow::default()
-        }
-    }
-
-    #[test]
-    fn older_page_goes_in_front_without_duplicates() {
-        let mut h = History {
-            messages: vec![row(5, Delivery::Sent), row(6, Delivery::Sent)],
-            ..History::default()
-        };
-        h.prepend(vec![
-            row(3, Delivery::Sent),
-            row(4, Delivery::Sent),
-            row(5, Delivery::Sent),
-        ]);
-        let ids: Vec<i64> = h.messages.iter().map(|m| m.id).collect();
-        assert_eq!(ids, [3, 4, 5, 6]);
-    }
-
-    #[test]
-    fn an_edited_message_is_checked_for_media_again() {
-        let mut h = History::default();
-        h.add(row(5, Delivery::Sent));
-        let key = super::row_key(&h.messages[0]);
-        h.prepared.insert(key);
-        assert!(h.prepared.contains(&key));
-        h.edit(MessageRow {
-            text: "новый текст".into(),
-            ..row(5, Delivery::Sent)
-        });
-        assert!(
-            !h.prepared.contains(&key),
-            "an edit can bring a new link or animated emoji"
-        );
-    }
-}
-
-#[cfg(test)]
-mod compose_tests {
-    use max_core::media::Attachment;
-
-    use super::{Delivery, History, MessageRow, Quote, editable, quote_of};
-
-    fn ours(id: i64, text: &str) -> MessageRow {
-        MessageRow {
-            id,
-            out: true,
-            text: text.into(),
-            time: 1_000,
-            ..MessageRow::default()
-        }
-    }
-
-    #[test]
-    fn confirmed_reply_keeps_the_pending_quote() {
-        let quote = Quote {
-            id: 5,
-            sender: "Анна".into(),
-            text: "вопрос".into(),
-        };
-        let mut h = History::default();
-        h.add(MessageRow {
-            cid: Some(9),
-            delivery: Delivery::Pending,
-            reply: Some(quote.clone()),
-            ..ours(0, "ответ")
-        });
-        h.add(MessageRow {
-            cid: Some(9),
-            ..ours(6, "ответ")
-        });
-        assert_eq!(h.messages.len(), 1);
-        assert_eq!(
-            (h.messages[0].id, h.messages[0].reply.clone()),
-            (6, Some(quote))
-        );
-    }
-
-    #[test]
-    fn an_edit_changes_text_and_keeps_what_it_leaves_out() {
-        let mut h = History::default();
-        h.add(MessageRow {
-            attachments: vec![Attachment::File {
-                file_id: 1,
-                name: "a.pdf".into(),
-                size: 1,
-            }],
-            reply: Some(Quote::default()),
-            ..ours(6, "старый")
-        });
-        h.edit(MessageRow {
-            edited: true,
-            time: 0,
-            ..ours(6, "новый")
-        });
-        let m = &h.messages[0];
-        assert_eq!((m.text.as_str(), m.time, m.edited), ("новый", 1_000, true));
-        assert_eq!(m.attachments.len(), 1);
-        assert!(m.reply.is_some());
-        h.edit(ours(99, "чужой id"));
-        assert_eq!(h.messages[0].text, "новый", "unknown ids change nothing");
-    }
-
-    #[test]
-    fn only_our_sent_plain_messages_are_editable() {
-        assert!(editable(&ours(1, "текст")));
-        assert!(!editable(&ours(0, "отправка")), "pending");
-        assert!(!editable(&MessageRow {
-            out: false,
-            ..ours(1, "текст")
-        }));
-        assert!(!editable(&MessageRow {
-            forwarded: Some("Канал".into()),
-            ..ours(1, "текст")
-        }));
-        assert!(!editable(&MessageRow {
-            attachments: vec![Attachment::Other {
-                kind: "VIDEO".into()
-            }],
-            ..ours(1, "[Видео] текст")
-        }));
-    }
-
-    #[test]
-    fn quotes_name_the_sender() {
-        assert_eq!(quote_of(&ours(1, "да"), "Анна").sender, "Вы");
-        let post = MessageRow {
-            out: false,
-            ..ours(2, "новость")
-        };
-        assert_eq!(
-            quote_of(&post, "Канал").sender,
-            "Канал",
-            "channel posts have no sender"
-        );
-    }
-}
-
-#[cfg(test)]
-mod duration_tests {
-    use super::media_duration;
-
-    #[test]
-    fn durations() {
-        assert_eq!(media_duration(0), "0:00");
-        assert_eq!(media_duration(42_000), "0:42");
-        assert_eq!(media_duration(725_400), "12:05");
-        assert_eq!(media_duration(3_723_000), "1:02:03");
-    }
-}
-
-#[cfg(test)]
-mod folder_filter_tests {
-    use super::{AppView, ChatKind, ChatRow, apply_pinned_order};
-
-    fn chat(kind: ChatKind, unread: i32, muted: bool) -> ChatRow {
-        ChatRow {
-            id: 1,
-            kind,
-            unread,
-            muted,
-            ..ChatRow::default()
-        }
-    }
-
-    #[test]
-    fn filter_codes_match_kind_and_state() {
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Group, 0, false),
-            &[3]
-        ));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, false),
-            &[3]
-        ));
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 2, false),
-            &[0]
-        ));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, false),
-            &[0]
-        ));
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, true),
-            &[4, 7]
-        ));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, true),
-            &[4, 11]
-        ));
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Channel, 0, false),
-            &[1, 2]
-        ));
-        // Owner/admin codes carry no data here and do not exclude the chat.
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Group, 0, false),
-            &[5, 6]
-        ));
-    }
-
-    #[test]
-    fn bot_folder_shows_only_bots_and_dialog_folder_skips_them() {
-        let mut bot = chat(ChatKind::Dialog, 0, false);
-        bot.is_bot = true;
-        let person = chat(ChatKind::Dialog, 0, false);
-        assert!(AppView::chat_matches_filters(&bot, &[10]));
-        assert!(!AppView::chat_matches_filters(&person, &[10]));
-        assert!(AppView::chat_matches_filters(&person, &[4]));
-        assert!(!AppView::chat_matches_filters(&bot, &[4]));
-        assert!(!AppView::chat_matches_filters(&bot, &[8]));
-        assert!(!AppView::chat_matches_filters(&bot, &[9]));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Group, 0, false),
-            &[10]
-        ));
-    }
-
-    #[test]
-    fn pinned_order_follows_the_server_favorites() {
-        let row = |id: i64, time: i64, pin_index: i64| ChatRow {
-            id,
-            title: format!("Чат {id}"),
-            time,
-            pin_index,
-            ..ChatRow::default()
-        };
-        // 10 was pinned by the older favIndex; the folder favorites say 3 then 1.
-        let mut chats = vec![
-            row(10, 500, 99),
-            row(1, 100, 0),
-            row(2, 400, 0),
-            row(3, 50, 0),
-        ];
-        apply_pinned_order(&mut chats, &[3, 1]);
-        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [3, 1, 10, 2]);
-        assert_eq!((chats[0].pin_index, chats[1].pin_index), (2, 1));
-        assert_eq!((chats[2].pin_index, chats[3].pin_index), (0, 0));
-        // An empty favorites list unpins everything.
-        apply_pinned_order(&mut chats, &[]);
-        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [10, 2, 1, 3]);
-    }
-}
-
-#[cfg(test)]
 mod notification_tests {
     use super::{ChatKind, ChatRow, MessageRow, notification_text};
 
@@ -12885,5 +12811,38 @@ mod notification_tests {
         let long = notification_text(&dialog, &msg("", &"я".repeat(500)), true).1;
         assert_eq!(long.chars().count(), 200);
         assert!(long.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod delivery_tick_tests {
+    use super::{Delivery, DeliveryTick, delivery_tick};
+
+    #[test]
+    fn ticks_only_on_outgoing_server_confirmed_messages() {
+        assert_eq!(
+            delivery_tick(false, Delivery::Sent, false),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(false, Delivery::Sent, true),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Pending, false),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Failed, false),
+            DeliveryTick::None
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Sent, false),
+            DeliveryTick::Sent
+        );
+        assert_eq!(
+            delivery_tick(true, Delivery::Sent, true),
+            DeliveryTick::Read
+        );
     }
 }

@@ -143,6 +143,41 @@ fn profile(root: &tempfile::TempDir, secrets: &Arc<dyn SecretStore>) -> Profile 
 }
 
 #[tokio::test]
+async fn contact_presence_roundtrips_ids_and_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+        let (seq, body) = s.expect(Opcode::Presence).await;
+        let ids = get(&body, "contactIds").as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].as_i64(), Some(77));
+        assert_eq!(ids[1].as_i64(), Some(88));
+        let entry = map(&[
+            ("seen", 1_795_089_600_000i64.into()),
+            ("status", Value::from(1i8)),
+        ]);
+        let presence_map = Value::Map(vec![(Value::from(77i64), entry)]);
+        s.reply(Opcode::Presence, seq, &map(&[("presence", presence_map)]))
+            .await;
+    });
+    let cfg = config();
+    let session = Session::start(client, &cfg, &mut p, &env()).await.unwrap();
+    let map = max_core::contacts::presence(session.transport(), &[77, 88])
+        .await
+        .unwrap();
+    assert_eq!(map.len(), 1);
+    let entry = map.get(&77).unwrap();
+    assert_eq!(entry.seen, Some(1_795_089_600_000));
+    assert_eq!(entry.status, Some(1));
+    assert_eq!(entry.on, None);
+    srv.await.unwrap();
+}
+
+#[tokio::test]
 async fn session_init_sends_the_desktop_identity_and_counts_launches() {
     let root = tempfile::tempdir().unwrap();
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
@@ -430,6 +465,79 @@ async fn supervisor_reconnects_and_logs_in_again() {
     assert_eq!(get(&init1, "clientSessionId").as_i64(), Some(1));
     assert_eq!(get(&init2, "clientSessionId").as_i64(), Some(2));
     handle.stop();
+}
+
+#[tokio::test]
+async fn supervisor_ghost_flag_controls_login_and_shared_ping_state() {
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let p = profile(&root, &secrets);
+    p.set_auth_token("saved-token").unwrap();
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let connector = Arc::new(QueueConnector {
+        streams: Mutex::new(rx),
+    });
+    let mut server_sides = Vec::new();
+    for _ in 0..2 {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tx.send(client).unwrap();
+        server_sides.push(server);
+    }
+    let second = server_sides.pop().unwrap();
+    let first = server_sides.pop().unwrap();
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (login1_tx, login1_rx) = tokio::sync::oneshot::channel::<Value>();
+    let (login2_tx, login2_rx) = tokio::sync::oneshot::channel::<Value>();
+    let (close2_tx, close2_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let mut s1 = Server::new(first);
+        s1.session_init().await;
+        let login1 = s1.login(1).await;
+        let _ = login1_tx.send(login1);
+        let _ = drop_rx.await;
+        drop(s1);
+        let mut s2 = Server::new(second);
+        s2.session_init().await;
+        let login2 = s2.login(1).await;
+        let _ = login2_tx.send(login2);
+        let _ = close2_rx.await;
+    });
+
+    let (handle, mut events) = Supervisor::spawn(config(), connector, p, env());
+    while !matches!(events.recv().await, Some(CoreEvent::LoggedIn(_))) {}
+    let login1 = login1_rx.await.unwrap();
+    assert_eq!(get(&login1, "interactive").as_bool(), Some(true));
+    assert!(handle.is_interactive());
+    assert!(handle.transport().unwrap().is_interactive());
+
+    // Toggle ghost mode on: the live transport's PING flag flips through the same Arc,
+    // and the next LOGIN after a reconnect must carry interactive=false.
+    handle.set_interactive(false);
+    assert!(!handle.is_interactive());
+    assert!(!handle.transport().unwrap().is_interactive());
+
+    drop_tx.send(()).unwrap();
+    while !matches!(events.recv().await, Some(CoreEvent::LoggedIn(_))) {}
+    let login2 = login2_rx.await.unwrap();
+    assert_eq!(get(&login2, "interactive").as_bool(), Some(false));
+    // LoggedIn is emitted just before the supervisor publishes `current`.
+    let mut current = None;
+    for _ in 0..100 {
+        if let Ok(t) = handle.transport() {
+            current = Some(t);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let current = current.expect("reconnected transport published");
+    assert!(!current.is_interactive());
+
+    handle.set_interactive(true);
+    assert!(current.is_interactive());
+    handle.stop();
+    drop(close2_tx);
+    drop(srv);
 }
 
 #[tokio::test]

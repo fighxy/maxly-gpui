@@ -21,7 +21,7 @@ use rmpv::Value;
 use crate::Result;
 
 /// One animated emoji the picker can insert.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnimojiFace {
     /// Server id (`Animoji.id`), sent as the element's `entityId`.
     pub id: i64,

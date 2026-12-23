@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -123,6 +125,7 @@ struct Inner {
     out: mpsc::Sender<Bytes>,
     stop: CancellationToken,
     config: TransportConfig,
+    interactive: Arc<AtomicBool>,
 }
 
 impl Drop for Inner {
@@ -154,6 +157,21 @@ impl Transport {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
+        let interactive = Arc::new(AtomicBool::new(config.interactive));
+        Self::spawn_with_interactive(stream, config, interactive)
+    }
+
+    /// Like [`Transport::spawn`], but the `PING` task shares `interactive` with the caller
+    /// (`SupervisorHandle`): flipping the flag applies to the very next ping of this
+    /// connection and to `LOGIN` on future connections without respawning the transport.
+    pub fn spawn_with_interactive<S>(
+        stream: S,
+        config: TransportConfig,
+        interactive: Arc<AtomicBool>,
+    ) -> (Transport, mpsc::UnboundedReceiver<Incoming>)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
         let (rd, wr) = tokio::io::split(stream);
         let (out_tx, out_rx) = mpsc::channel::<Bytes>(64);
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -173,15 +191,15 @@ impl Transport {
             stop.clone(),
         ));
         let ping = config.ping_interval;
-        let interactive = config.interactive;
         let inner = Arc::new(Inner {
             state,
             out: out_tx,
             stop: stop.clone(),
             config,
+            interactive,
         });
         if let Some(every) = ping {
-            tokio::spawn(pinger(Arc::downgrade(&inner), every, interactive, stop));
+            tokio::spawn(pinger(Arc::downgrade(&inner), every, stop));
         }
         (Transport { inner }, in_rx)
     }
@@ -245,6 +263,17 @@ impl Transport {
     {
         let payload = to_msgpack(request)?;
         self.request(opcode.as_u16(), payload).await?.decode()
+    }
+
+    /// Set whether `PING` reports `interactive: true` (foreground/online presence).
+    /// The next scheduled ping uses the new value; keepalive pings still run.
+    pub fn set_interactive(&self, interactive: bool) {
+        self.inner.interactive.store(interactive, Ordering::Relaxed);
+    }
+
+    /// Whether `PING` currently reports an interactive session.
+    pub fn is_interactive(&self) -> bool {
+        self.inner.interactive.load(Ordering::Relaxed)
     }
 
     /// Close the connection. Pending requests fail with [`TransportError::Closed`].
@@ -389,22 +418,24 @@ fn dispatch(
     }
 }
 
-async fn pinger(inner: Weak<Inner>, every: Duration, interactive: bool, stop: CancellationToken) {
+async fn pinger(inner: Weak<Inner>, every: Duration, stop: CancellationToken) {
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let payload = match to_msgpack(&Ping { interactive }) {
-        Ok(p) => Bytes::from(p),
-        Err(e) => {
-            warn!(error = %e, "ping payload");
-            return;
-        }
-    };
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             _ = tick.tick() => {}
         }
         let Some(inner) = inner.upgrade() else { return };
+        // Read on every tick: the ghost/online switch applies to the next ping.
+        let interactive = inner.interactive.load(Ordering::Relaxed);
+        let payload = match to_msgpack(&Ping { interactive }) {
+            Ok(p) => Bytes::from(p),
+            Err(e) => {
+                warn!(error = %e, "ping payload");
+                return;
+            }
+        };
         let transport = Transport { inner };
         match transport
             .request(Opcode::Ping.as_u16(), payload.clone())

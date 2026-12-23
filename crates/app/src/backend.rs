@@ -3,7 +3,8 @@
 //! same screens on made-up data without any network access.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::error::SendError;
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::LocalCache;
+use crate::cache::{CacheScope, CacheStats, LocalCache, looks_like_lottie};
 use crate::rich;
 use max_core::{
     AuthStep, CodeRequest, CoreConfig, CoreError, CoreEvent, LoginResponse, QrLogin, QrPoll,
@@ -21,7 +22,9 @@ use max_core::{
 };
 use max_identity::Environment;
 use max_proto::schema::types::{Chat, ChatLink, ChatMember, Contact};
-use max_store::{OsSecrets, Profile, SecretStore, default_profiles_dir};
+use max_store::{
+    CacheKind, CacheLimits, DiskCache, OsSecrets, Profile, SecretStore, default_profiles_dir,
+};
 use max_transport::TransportError;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -31,6 +34,11 @@ static VIDEO_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 /// How often a running video download reports its progress to the UI.
 const VIDEO_PROGRESS_EVERY: Duration = Duration::from_millis(500);
+
+/// Upper bound of a downloaded image (photos, stickers, avatars). Larger bodies are not cached.
+const MAX_IMAGE_DOWNLOAD: usize = 64 * 1024 * 1024;
+/// Upper bound of a Lottie emoji JSON file.
+const MAX_LOTTIE_DOWNLOAD: usize = 4 * 1024 * 1024;
 
 /// A two-second clip with a tone: the demo opens it in the video player without a network.
 const DEMO_VIDEO: &[u8] = include_bytes!("../assets/demo-video.mp4");
@@ -174,6 +182,58 @@ impl OwnProfile {
     }
 }
 
+/// Snapshot of our own presence as the server reports it (self-check, level 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfPresenceSnapshot {
+    /// Local time the snapshot was built, Unix ms.
+    pub checked_at_ms: i64,
+    /// `true` when taken from the initial `LOGIN` map without an extra request.
+    pub from_login_sync: bool,
+    /// Whether the server included our user id in the presence map.
+    pub found: bool,
+    /// Raw `T::Presence.on` string, when present.
+    pub on: Option<String>,
+    /// Raw `T::Presence.status` byte, when present.
+    pub status: Option<i8>,
+    /// Raw `T::Presence.seen` timestamp (unit normalized only when displaying).
+    pub seen: Option<i64>,
+    /// Error text when the query could not be completed.
+    pub error: Option<String>,
+}
+
+impl SelfPresenceSnapshot {
+    /// Build a failed check snapshot stamped with the current time.
+    pub fn failed(error: String) -> Self {
+        Self {
+            checked_at_ms: now_ms(),
+            from_login_sync: false,
+            found: false,
+            on: None,
+            status: None,
+            seen: None,
+            error: Some(error),
+        }
+    }
+
+    /// Build a snapshot for `user_id` from a server presence map.
+    fn from_map(
+        map: &std::collections::BTreeMap<i64, max_proto::schema::types::Presence>,
+        user_id: i64,
+        from_login_sync: bool,
+    ) -> Self {
+        let entry = map.get(&user_id);
+        Self {
+            checked_at_ms: now_ms(),
+            from_login_sync,
+            found: entry.is_some(),
+            on: entry.and_then(|e| e.on.clone()),
+            status: entry.and_then(|e| e.status),
+            seen: entry.and_then(|e| e.seen),
+            error: None,
+        }
+    }
+}
+
 /// What the UI shows next.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -199,6 +259,8 @@ pub enum UiEvent {
     LoggedIn { me: String, chats: Vec<ChatRow> },
     /// The account's own profile, after login or after a change on another device.
     OwnProfile(OwnProfile),
+    /// Answer to a self-presence check (`CONTACT_PRESENCE` for our own id or `LOGIN` map).
+    SelfPresence(SelfPresenceSnapshot),
     /// The profile was saved on the server.
     ProfileSaved(OwnProfile),
     /// Saving the profile failed.
@@ -329,6 +391,8 @@ pub enum UiEvent {
     AnimojiCatalog(Vec<max_core::assets::AnimojiFace>),
     /// The animated catalog did not load. The plain emoji stay available.
     AnimojiFailed(String),
+    /// Current sizes and quotas of the local cache.
+    CacheStats(CacheStats),
     /// Sticker sets for the picker.
     StickerCatalog(max_core::stickers::StickerCatalog),
     /// The sticker catalog did not load.
@@ -413,6 +477,7 @@ impl UiEvent {
             UiEvent::NeedPassword { .. } => "need_password",
             UiEvent::LoggedIn { .. } => "logged_in",
             UiEvent::OwnProfile(_) => "own_profile",
+            UiEvent::SelfPresence(_) => "self_presence",
             UiEvent::ProfileSaved(_) => "profile_saved",
             UiEvent::ProfileSaveFailed(_) => "profile_save_failed",
             UiEvent::History { .. } => "history",
@@ -454,6 +519,7 @@ impl UiEvent {
             UiEvent::LottieFailed { .. } => "lottie_failed",
             UiEvent::AnimojiCatalog(_) => "animoji_catalog",
             UiEvent::AnimojiFailed(_) => "animoji_failed",
+            UiEvent::CacheStats(_) => "cache_stats",
             UiEvent::StickerCatalog(_) => "sticker_catalog",
             UiEvent::StickerFailed(_) => "sticker_failed",
             UiEvent::Contacts(_) => "contacts",
@@ -560,12 +626,22 @@ pub enum UiCommand {
     },
     /// The player was closed or moved on: stop downloading this message's video.
     CancelVideo { chat_id: i64, message_id: i64 },
-    /// Drop cached chats, histories and media files.
-    ClearCache,
+    /// Clear one group of cached data (or everything, with `CacheScope::All`).
+    ClearCache { scope: CacheScope },
+    /// Apply new media disk quotas and the message-cache toggle.
+    UpdateCacheSettings { limits: CacheLimits, history: bool },
+    /// Report current cache sizes to the settings page.
+    CacheStats,
+    /// Drop a cached Lottie file whose contents failed to render.
+    EvictLottie(String),
     /// Load messages older than `before` (Unix ms).
     LoadOlder { chat_id: i64, before: i64 },
     /// Tell the server the chat is read up to `message_id`.
     MarkRead { chat_id: i64, message_id: i64 },
+    /// Switch ghost mode on/off: updates PING/LOGIN interactivity and filters passive read/typing signals.
+    SetGhost { on: bool },
+    /// Ask the server for our own presence entry (`CONTACT_PRESENCE` for `user_id`).
+    CheckSelfPresence { user_id: i64 },
     /// Load the account's active sessions.
     LoadSessions,
     /// Rename a contact for this account.
@@ -703,9 +779,14 @@ impl UiCommand {
             UiCommand::PlayAudio { .. } => "play_audio",
             UiCommand::LoadVideo { .. } => "load_video",
             UiCommand::CancelVideo { .. } => "cancel_video",
-            UiCommand::ClearCache => "clear_cache",
+            UiCommand::ClearCache { .. } => "clear_cache",
+            UiCommand::UpdateCacheSettings { .. } => "update_cache_settings",
+            UiCommand::CacheStats => "cache_stats",
+            UiCommand::EvictLottie(_) => "evict_lottie",
             UiCommand::LoadOlder { .. } => "load_older",
             UiCommand::MarkRead { .. } => "mark_read",
+            UiCommand::SetGhost { .. } => "set_ghost",
+            UiCommand::CheckSelfPresence { .. } => "check_self_presence",
             UiCommand::LoadSessions => "load_sessions",
             UiCommand::RenameContact { .. } => "rename_contact",
             UiCommand::CreateContact { .. } => "create_contact",
@@ -1195,8 +1276,13 @@ pub struct Backend {
 
 impl Backend {
     /// Start the backend; `demo` uses made-up data and no network, `walk` steps through every
-    /// demo screen on a timer.
-    pub fn start(demo: bool, walk: bool) -> std::io::Result<Backend> {
+    /// demo screen on a timer. `initial_ui` (ghost mode, cache quotas) applies before the
+    /// first connection or cache open.
+    pub fn start(
+        demo: bool,
+        walk: bool,
+        initial_ui: crate::settings::UiSettings,
+    ) -> std::io::Result<Backend> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("maxly-gpui-core")
@@ -1205,10 +1291,11 @@ impl Backend {
         let (ui_tx, events) = unbounded_channel();
         let (commands, cmd_rx) = unbounded_channel();
         if demo {
-            runtime.spawn(demo_flow(ui_tx, cmd_rx, walk));
+            runtime.spawn(demo_flow(ui_tx, cmd_rx, walk, initial_ui));
         } else {
+            let ghost = Arc::new(AtomicBool::new(initial_ui.ghost));
             runtime.spawn(async move {
-                if let Err(e) = real_flow(ui_tx.clone(), cmd_rx).await {
+                if let Err(e) = real_flow(ui_tx.clone(), cmd_rx, ghost, initial_ui).await {
                     tracing::error!(
                         target: "app",
                         error = %crate::logging::redact(&e),
@@ -1224,6 +1311,13 @@ impl Backend {
             commands,
         })
     }
+}
+
+/// Whether ghost mode drops this command at the backend boundary. Only passive
+/// read/typing signals are blocked: explicit user actions (sending a message,
+/// reacting, marking a chat manually unread, logging out) still reach the server.
+fn ghost_blocks_command(cmd: &UiCommand, ghost: bool) -> bool {
+    ghost && matches!(cmd, UiCommand::MarkRead { .. } | UiCommand::Typing { .. })
 }
 
 fn settings_hash_now(slot: &Mutex<String>) -> String {
@@ -1279,6 +1373,7 @@ async fn demo_flow(
     ui: UnboundedSender<UiEvent>,
     mut commands: UnboundedReceiver<UiCommand>,
     walk: bool,
+    initial_ui: crate::settings::UiSettings,
 ) {
     let _ = ui.send(UiEvent::Status("Подключение…".into()));
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1415,7 +1510,10 @@ async fn demo_flow(
             | UiCommand::SendVoice { .. }
             | UiCommand::PlayAudio { .. }
             | UiCommand::CancelVideo { .. }
-            | UiCommand::ClearCache
+            | UiCommand::ClearCache { .. }
+            | UiCommand::UpdateCacheSettings { .. }
+            | UiCommand::CacheStats
+            | UiCommand::EvictLottie(_)
             | UiCommand::LinkInfo(_)
             | UiCommand::React { .. }
             | UiCommand::CancelReaction { .. }
@@ -1431,9 +1529,32 @@ async fn demo_flow(
             | UiCommand::SetMuted { .. }
             | UiCommand::MarkUnread { .. }
             | UiCommand::LeaveChat(_)
-            | UiCommand::DeleteChat(_) => {}
+            | UiCommand::DeleteChat(_)
+            | UiCommand::SetGhost { .. }
+            | UiCommand::CheckSelfPresence { .. } => {}
         }
     }
+    let demo_dir = std::env::temp_dir().join(format!("maxly-demo-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    let demo_cache = DiskCache::open(demo_dir.clone(), initial_ui.cache_limits()).ok();
+    let mut demo_limits = initial_ui.cache_limits();
+    let mut demo_history_cleared = false;
+    // Seed small placeholder blobs so the settings bars show non-zero usage in demo screenshots.
+    for (kind, count, size) in [
+        (CacheKind::Image, 24, 96 * 1024usize),
+        (CacheKind::Emoji, 18, 24 * 1024usize),
+        (CacheKind::Audio, 12, 48 * 1024usize),
+        (CacheKind::Video, 2, 2 * 1024 * 1024usize),
+    ] {
+        let blob = vec![0u8; size];
+        for i in 0..count {
+            if let Some(demo_cache) = &demo_cache {
+                let _ = demo_cache.put(kind, &format!("seed-{kind:?}-{i}"), &blob);
+            }
+        }
+    }
+    let _demo_cache_guard = DemoCacheGuard(demo_dir);
+
     let t = now_ms();
     let chats = [
         ("Анна Смирнова", "До завтра! 👋", 2, 5),
@@ -1542,6 +1663,19 @@ async fn demo_flow(
     // Serve the chat screen: history, sending, images and files.
     while let Some(cmd) = commands.recv().await {
         match cmd {
+            UiCommand::CheckSelfPresence { .. } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let snap = SelfPresenceSnapshot {
+                    checked_at_ms: now_ms(),
+                    from_login_sync: false,
+                    found: true,
+                    on: None,
+                    status: Some(1),
+                    seen: Some(now_ms() - 45_000),
+                    error: None,
+                };
+                let _ = ui.send(UiEvent::SelfPresence(snap));
+            }
             UiCommand::OpenChat(chat_id) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let _ = ui.send(UiEvent::History {
@@ -1738,6 +1872,25 @@ async fn demo_flow(
                 let _ = ui.send(UiEvent::StickerFailed("В демо-режиме стикеров нет.".into()));
             }
             UiCommand::SendSticker { .. } => {}
+            UiCommand::TranscribeAudio {
+                chat_id,
+                message_id,
+                ..
+            } => {
+                let ui = ui.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let _ = ui.send(UiEvent::Transcription {
+                        chat_id,
+                        message_id,
+                        text: Some(
+                            "Привет! Проверка расшифровки: встречаемся завтра в десять у главного входа, ничего дополнительно брать с собой не нужно."
+                                .into(),
+                        ),
+                        status: 1,
+                    });
+                });
+            }
             UiCommand::SetPinned { chat_id, pinned } => {
                 let _ = ui.send(UiEvent::ChatPref {
                     chat_id,
@@ -1800,6 +1953,72 @@ async fn demo_flow(
                 let _ = ui.send(UiEvent::Sessions(demo_sessions(now_ms(), true)));
                 let _ = ui.send(UiEvent::Notice("Другие сеансы завершены".into()));
             }
+            UiCommand::CacheStats => {
+                let _ = ui.send(UiEvent::CacheStats(demo_stats(
+                    demo_cache.as_ref(),
+                    demo_limits,
+                    demo_history_cleared,
+                )));
+            }
+            UiCommand::UpdateCacheSettings { limits, history } => {
+                demo_limits = limits;
+                if let Some(c) = &demo_cache {
+                    c.set_limits(limits);
+                }
+                if !history {
+                    demo_history_cleared = true;
+                }
+                let _ = ui.send(UiEvent::CacheStats(demo_stats(
+                    demo_cache.as_ref(),
+                    demo_limits,
+                    demo_history_cleared,
+                )));
+            }
+            UiCommand::ClearCache { scope } => {
+                let cleared_label = match scope {
+                    CacheScope::Images => {
+                        if let Some(c) = &demo_cache {
+                            c.clear(CacheKind::Image);
+                        }
+                        "Кэш фото и стикеров очищен (демо)"
+                    }
+                    CacheScope::Emoji => {
+                        if let Some(c) = &demo_cache {
+                            c.clear(CacheKind::Emoji);
+                        }
+                        "Кэш анимированных смайлов очищен (демо)"
+                    }
+                    CacheScope::Videos => {
+                        if let Some(c) = &demo_cache {
+                            c.clear(CacheKind::Video);
+                        }
+                        "Кэш видео очищен (демо)"
+                    }
+                    CacheScope::Audio => {
+                        if let Some(c) = &demo_cache {
+                            c.clear(CacheKind::Audio);
+                        }
+                        "Кэш голосовых сообщений очищен (демо)"
+                    }
+                    CacheScope::History => {
+                        demo_history_cleared = true;
+                        "Кэш сообщений и списка чатов очищен (демо)"
+                    }
+                    CacheScope::All => {
+                        if let Some(c) = &demo_cache {
+                            c.clear_all();
+                        }
+                        demo_history_cleared = true;
+                        "Весь кэш очищен (демо)"
+                    }
+                };
+                let _ = ui.send(UiEvent::CacheStats(demo_stats(
+                    demo_cache.as_ref(),
+                    demo_limits,
+                    demo_history_cleared,
+                )));
+                let _ = ui.send(UiEvent::Notice(cleared_label.into()));
+            }
             UiCommand::Logout => {
                 let _ = ui.send(UiEvent::LoggedOut);
                 let _ = ui.send(UiEvent::Qr(
@@ -1808,6 +2027,30 @@ async fn demo_flow(
             }
             _ => {}
         }
+    }
+}
+
+struct DemoCacheGuard(PathBuf);
+
+impl Drop for DemoCacheGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn demo_stats(cache: Option<&DiskCache>, limits: CacheLimits, history_cleared: bool) -> CacheStats {
+    let bucket = |kind: CacheKind, quota: u64| crate::cache::BucketStat {
+        bytes: cache.map_or(0, |c| c.total(kind)),
+        files: cache.map_or(0, |c| c.count(kind)),
+        quota,
+    };
+    CacheStats {
+        images: bucket(CacheKind::Image, limits.image),
+        emoji: bucket(CacheKind::Emoji, limits.emoji),
+        videos: bucket(CacheKind::Video, limits.video),
+        audio: bucket(CacheKind::Audio, limits.audio),
+        history_chats: if history_cleared { 0 } else { 5 },
+        db_bytes: if history_cleared { 0 } else { 2_400_000 },
     }
 }
 
@@ -2103,6 +2346,41 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
             }
             row
         })
+        .chain([
+            {
+                let mut m = demo_row(
+                    chat_id * 100 + 8,
+                    true,
+                    "Документацию обновил, можно смотреть",
+                    now - 4 * 60_000,
+                    Delivery::Sent,
+                );
+                m.cid = None;
+                m
+            },
+            {
+                let mut m = demo_row(
+                    chat_id * 100 + 9,
+                    true,
+                    "Проверь, пожалуйста, перед созвоном",
+                    now - 2 * 60_000,
+                    Delivery::Sent,
+                );
+                m.cid = None;
+                m
+            },
+        ])
+        .chain(std::iter::once({
+            let mut voice = demo_row(chat_id * 100 + 7, false, "", now - 90_000, Delivery::Sent);
+            voice.cid = None;
+            voice.attachments = vec![Attachment::Audio {
+                audio_id: 7_001,
+                token: None,
+                duration: 12_000,
+                url: None,
+            }];
+            voice
+        }))
         .collect()
 }
 
@@ -2135,6 +2413,8 @@ fn open_secrets(profiles: &std::path::Path) -> Arc<dyn SecretStore> {
 async fn real_flow(
     ui: UnboundedSender<UiEvent>,
     mut commands: UnboundedReceiver<UiCommand>,
+    ghost: Arc<AtomicBool>,
+    initial_ui: crate::settings::UiSettings,
 ) -> Result<(), String> {
     let root = default_profiles_dir().ok_or("no local data folder")?;
     let secrets = open_secrets(&root);
@@ -2142,9 +2422,19 @@ async fn real_flow(
     config.transport.trace = crate::trace::transport_trace();
     // Each pass is one logged-in run; logout starts the next pass at the login screens.
     loop {
+        config.transport.interactive = !ghost.load(Ordering::Relaxed);
         let profile =
             Profile::open(&root, "default", secrets.clone()).map_err(|e| e.to_string())?;
-        if !run_logged_in(profile, &config, &ui, &mut commands).await? {
+        if !run_logged_in(
+            profile,
+            &config,
+            &ui,
+            &mut commands,
+            ghost.clone(),
+            initial_ui,
+        )
+        .await?
+        {
             return Ok(());
         }
     }
@@ -2156,11 +2446,14 @@ async fn run_logged_in(
     config: &CoreConfig,
     ui: &UnboundedSender<UiEvent>,
     commands: &mut UnboundedReceiver<UiCommand>,
+    ghost: Arc<AtomicBool>,
+    initial_ui: crate::settings::UiSettings,
 ) -> Result<bool, String> {
     let env = Environment::detect();
     let config = config.clone();
+    let mut cache_limits = initial_ui.cache_limits();
 
-    let cache = match LocalCache::open(&profile) {
+    let cache = match LocalCache::open(&profile, cache_limits, initial_ui.cache_messages) {
         Ok(cache) => Some(cache),
         Err(e) => {
             tracing::warn!(target: "cache", error = %e, "local cache is off");
@@ -2170,6 +2463,13 @@ async fn run_logged_in(
     let had_token = profile.auth_token().map_err(|e| e.to_string())?.is_some();
     let ui = UiSink::new(ui.clone(), cache.clone());
     if !had_token {
+        // A fresh login starts with an empty cache: wipe leftovers of a previous account
+        // BEFORE login can emit and cache any new snapshots (and even if an earlier logout's
+        // background wipe did not finish before exit).
+        match &cache {
+            Some(cache) => cache.clear_now(),
+            None => LocalCache::clear_profile(&profile),
+        }
         let _ = ui.send(UiEvent::Status("Подключение…".into()));
         let session = Session::connect(&config, &mut profile, &env)
             .await
@@ -2177,11 +2477,6 @@ async fn run_logged_in(
         let token = login(&session, &ui, commands, &env.system_language).await?;
         profile.set_auth_token(&token).map_err(|e| e.to_string())?;
         session.transport().close();
-        // A fresh login starts with an empty cache: nothing from a previous account.
-        match &cache {
-            Some(cache) => cache.clear_all(),
-            None => LocalCache::clear_profile(&profile),
-        }
     } else if let Some((me, chats)) = cache.as_ref().and_then(|cache| cache.cached_chats()) {
         // Show the last known chat list at once; the network answer replaces it when it arrives.
         tracing::debug!(target: "cache", chats = chats.len(), "chats restored from cache");
@@ -2189,6 +2484,8 @@ async fn run_logged_in(
     }
 
     let videos = Arc::new(VideoDownloads::default());
+    let audio_inflight: Arc<Mutex<BTreeSet<(i64, i64, i64)>>> =
+        Arc::new(Mutex::new(BTreeSet::new()));
     let (handle, mut events) = Supervisor::spawn(
         config.clone(),
         Arc::new(TlsConnector::new(config)),
@@ -2216,6 +2513,12 @@ async fn run_logged_in(
                         let _ = ui.send(UiEvent::OwnProfile(own_profile_from_contact(
                             &login.profile.contact,
                         )));
+                        let me_id = login.profile.contact.id;
+                        if let Some(map) = login.presence.as_ref().filter(|m| m.contains_key(&me_id)) {
+                            let _ = ui.send(UiEvent::SelfPresence(
+                                SelfPresenceSnapshot::from_map(map, me_id, true),
+                            ));
+                        }
                         let (me, chats) = rows_from_login(&login);
                         let peers = dialog_peers(&login);
                         let all_peers = all_dialog_peers(&login);
@@ -2296,26 +2599,49 @@ async fn run_logged_in(
             }
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break };
+                if let UiCommand::SetGhost { on } = cmd {
+                    // Shared with Supervisor and the live PING loop: applies at once.
+                    ghost.store(on, Ordering::Relaxed);
+                    handle.set_interactive(!on);
+                    tracing::info!(target: "net", ghost = on, "ghost mode changed");
+                    continue;
+                }
+                if ghost_blocks_command(&cmd, ghost.load(Ordering::Relaxed)) {
+                    // Passive read/typing signal suppressed while ghost mode is on.
+                    continue;
+                }
                 tracing::debug!(target: "ui", command = cmd.kind(), "ui command");
                 let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
                 let (http, waiters) = (http.clone(), waiters.clone());
                 match cmd {
                     UiCommand::FetchImage(url) => {
-                        // A disk-cache hit is answered at once, before any network request.
+                        // A disk-cache hit is answered at once, before any network request —
+                        // unless cached bytes are not a decodable image (corrupt entry): drop it.
                         if let Some(bytes) = cache.as_ref().and_then(|cache| cache.image(&url)) {
-                            crate::trace::note(&format!("image {url} cache, {} bytes", bytes.len()));
-                            let _ = ui.send(UiEvent::Image { url, bytes });
-                            continue;
+                            if crate::format::image_format(&bytes).is_some() {
+                                crate::trace::note(&format!("image {url} cache, {} bytes", bytes.len()));
+                                let _ = ui.send(UiEvent::Image { url, bytes });
+                                continue;
+                            }
+                            tracing::debug!(target: "cache", "dropping undecodable cached image");
+                            if let Some(cache) = &cache {
+                                cache.remove_image(&url);
+                            }
                         }
                         let cache = cache.clone();
                         tokio::spawn(async move {
-                            let _ = ui.send(match http.download(&url, media::MAX_DOWNLOAD).await {
-                                Ok(bytes) => {
+                            let _ = ui.send(match http.download(&url, MAX_IMAGE_DOWNLOAD).await {
+                                Ok(bytes) if crate::format::image_format(&bytes).is_some() => {
                                     if let Some(cache) = &cache {
                                         cache.put_image(&url, &bytes);
                                     }
                                     crate::trace::note(&format!("image {url} ok, {} bytes", bytes.len()));
                                     UiEvent::Image { url, bytes }
+                                }
+                                Ok(_) => {
+                                    // Error pages or wrong content types are never written to cache.
+                                    crate::trace::note(&format!("image {url} non-image body skipped"));
+                                    UiEvent::ImageFailed { url }
                                 }
                                 Err(e) => {
                                     crate::trace::note(&format!("image {url} failed: {e}"));
@@ -2385,7 +2711,15 @@ async fn run_logged_in(
                         token,
                         url,
                     } => {
+                        {
+                            let mut inflight = audio_inflight.lock().unwrap_or_else(PoisonError::into_inner);
+                            if !inflight.insert((chat_id, message_id, audio_id)) {
+                                // Already being fetched and cached by another task.
+                                continue;
+                            }
+                        }
                         let cache = cache.clone();
+                        let audio_inflight = audio_inflight.clone();
                         tokio::spawn(async move {
                             let result = async {
                                 if let Some(bytes) = cache
@@ -2419,6 +2753,10 @@ async fn run_logged_in(
                                 Ok::<_, CoreError>(bytes)
                             }
                             .await;
+                            audio_inflight
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&(chat_id, message_id, audio_id));
                             let _ = ui.send(match result {
                                 Ok(bytes) => {
                                     crate::audio::play(bytes.to_vec());
@@ -2436,6 +2774,19 @@ async fn run_logged_in(
                         message_id,
                         audio_id,
                     } => {
+                        // Immutable voice message: a finished transcription never changes.
+                        if let Some((text, status)) = cache
+                            .as_ref()
+                            .and_then(|cache| cache.transcript(chat_id, message_id))
+                        {
+                            let _ = ui.send(UiEvent::Transcription {
+                                chat_id,
+                                message_id,
+                                text: Some(text),
+                                status,
+                            });
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let result = async {
                                 let t = handle.transport()?;
@@ -2454,18 +2805,37 @@ async fn run_logged_in(
                                 Ok(last)
                             }
                             .await;
-                            let _ = ui.send(match result {
-                                Ok((text, status)) => UiEvent::Transcription {
-                                    chat_id,
-                                    message_id,
-                                    text,
-                                    status,
-                                },
-                                Err(e) => UiEvent::Notice(format!(
-                                    "Не удалось расшифровать голосовое: {}",
-                                    message(&e)
-                                )),
-                            });
+                            match result {
+                                Ok((text, status)) => {
+                                    // After retries an unfinished 0/3 status is a failure, not
+                                    // an endless "in progress" state in the bubble.
+                                    let status = if text.is_none() && matches!(status, 0 | 3) {
+                                        2
+                                    } else {
+                                        status
+                                    };
+                                    let _ = ui.send(UiEvent::Transcription {
+                                        chat_id,
+                                        message_id,
+                                        text,
+                                        status,
+                                    });
+                                }
+                                Err(e) => {
+                                    // Always deliver Transcription so the bubble leaves its
+                                    // loading state and offers "Повторить", plus the reason.
+                                    let _ = ui.send(UiEvent::Transcription {
+                                        chat_id,
+                                        message_id,
+                                        text: None,
+                                        status: 2,
+                                    });
+                                    let _ = ui.send(UiEvent::Notice(format!(
+                                        "Не удалось расшифровать голосовое: {}",
+                                        message(&e)
+                                    )));
+                                }
+                            }
                         });
                     }
                     UiCommand::LoadVideo {
@@ -2567,16 +2937,24 @@ async fn run_logged_in(
                                     let _ = std::fs::remove_file(&temp);
                                     return Ok(None);
                                 }
+                                // Cache write failures (over quota, disk full, rename error) must not
+                                // stop playback: play the downloaded temp file, which the cache's
+                                // `tmp` cleanup removes on the next start.
                                 let path = if in_cache {
-                                    match cache.as_ref().map(|cache| {
-                                        cache.commit_video(chat_id, message_id, video_id, &temp)
-                                    }) {
-                                        Some(Ok(path)) => path,
-                                        Some(Err(e)) => {
-                                            let _ = std::fs::remove_file(&temp);
-                                            return Err(CoreError::Http(format!("cache: {e}")));
+                                    if bytes > cache.as_ref().map_or(0, |c| c.limits().video) {
+                                        tracing::debug!(target: "cache", bytes, "video over cache quota; playing temp file");
+                                        temp
+                                    } else {
+                                        match cache.as_ref().map(|cache| {
+                                            cache.commit_video(chat_id, message_id, video_id, &temp)
+                                        }) {
+                                            Some(Ok(path)) => path,
+                                            Some(Err(e)) => {
+                                                tracing::warn!(target: "cache", error = %e, "video cache commit failed; playing temp file");
+                                                temp
+                                            }
+                                            None => temp,
                                         }
-                                        None => temp,
                                     }
                                 } else {
                                     temp
@@ -2613,12 +2991,47 @@ async fn run_logged_in(
                     } => {
                         videos.cancel_message(chat_id, message_id);
                     }
-                    UiCommand::ClearCache => {
-                        match &cache {
-                            Some(cache) => cache.clear_all(),
-                            None => tracing::debug!(target: "cache", "no cache to clear"),
+                    UiCommand::ClearCache { scope } => {
+                        if matches!(scope, CacheScope::Videos | CacheScope::All) {
+                            videos.cancel_all();
                         }
-                        let _ = ui.send(UiEvent::Notice("Кэш очищен".into()));
+                        let stats = match &cache {
+                            Some(cache) => cache.clear(scope).await,
+                            None => {
+                                tracing::debug!(target: "cache", "no cache to clear");
+                                CacheStats::from_limits(cache_limits)
+                            }
+                        };
+                        let _ = ui.send(UiEvent::CacheStats(stats));
+                        let label = match scope {
+                            CacheScope::Images => "Кэш фото и стикеров очищен",
+                            CacheScope::Emoji => "Кэш анимированных смайлов очищен",
+                            CacheScope::Videos => "Кэш видео очищен",
+                            CacheScope::Audio => "Кэш голосовых сообщений очищен",
+                            CacheScope::History => "Кэш сообщений и списка чатов очищен",
+                            CacheScope::All => "Весь кэш очищен",
+                        };
+                        let _ = ui.send(UiEvent::Notice(label.into()));
+                    }
+                    UiCommand::UpdateCacheSettings { limits, history } => {
+                        cache_limits = limits;
+                        let stats = match &cache {
+                            Some(cache) => cache.configure(limits, history).await,
+                            None => CacheStats::from_limits(limits),
+                        };
+                        let _ = ui.send(UiEvent::CacheStats(stats));
+                    }
+                    UiCommand::CacheStats => {
+                        let stats = match &cache {
+                            Some(cache) => cache.stats().await,
+                            None => CacheStats::from_limits(cache_limits),
+                        };
+                        let _ = ui.send(UiEvent::CacheStats(stats));
+                    }
+                    UiCommand::EvictLottie(url) => {
+                        if let Some(cache) = &cache {
+                            cache.remove_lottie(&url);
+                        }
                     }
                     UiCommand::OpenChat(chat_id) => {
                         let (handle_r, ui_r) = (handle.clone(), ui.clone());
@@ -2715,6 +3128,18 @@ async fn run_logged_in(
                                     error: message(&e),
                                 },
                             });
+                        });
+                    }
+                    UiCommand::CheckSelfPresence { user_id } => {
+                        tokio::spawn(async move {
+                            let snap = match handle.transport() {
+                                Ok(t) => match max_core::contacts::presence(&t, &[user_id]).await {
+                                    Ok(map) => SelfPresenceSnapshot::from_map(&map, user_id, false),
+                                    Err(e) => SelfPresenceSnapshot::failed(message(&e)),
+                                },
+                                Err(e) => SelfPresenceSnapshot::failed(message(&e)),
+                            };
+                            let _ = ui.send(UiEvent::SelfPresence(snap));
                         });
                     }
                     UiCommand::MarkRead { chat_id, message_id } => {
@@ -2833,17 +3258,25 @@ async fn run_logged_in(
                     }
                     UiCommand::FetchLottie(url) => {
                         if let Some(bytes) = cache.as_ref().and_then(|cache| cache.lottie(&url)) {
-                            let _ = ui.send(UiEvent::Lottie { url, bytes });
-                            continue;
+                            if looks_like_lottie(&bytes) {
+                                let _ = ui.send(UiEvent::Lottie { url, bytes });
+                                continue;
+                            }
+                            if let Some(cache) = &cache {
+                                cache.remove_lottie(&url);
+                            }
                         }
                         let cache = cache.clone();
                         tokio::spawn(async move {
-                            let _ = ui.send(match http.download(&url, media::MAX_DOWNLOAD).await {
-                                Ok(bytes) => {
+                            let _ = ui.send(match http.download(&url, MAX_LOTTIE_DOWNLOAD).await {
+                                Ok(bytes) if looks_like_lottie(&bytes) => {
                                     if let Some(cache) = &cache {
                                         cache.put_lottie(&url, &bytes);
                                     }
                                     UiEvent::Lottie { url, bytes }
+                                }
+                                Ok(_) => {
+                                    UiEvent::LottieFailed { url }
                                 }
                                 Err(e) => {
                                     crate::trace::note(&format!("lottie {url} failed: {e}"));
@@ -3013,6 +3446,10 @@ async fn run_logged_in(
                         });
                     }
                     UiCommand::LoadAnimoji => {
+                        // Stale-while-revalidate: show cached faces at once, then refresh from server.
+                        if let Some(faces) = cache.as_ref().and_then(|c| c.animoji_catalog()) {
+                            let _ = ui.tx.send(UiEvent::AnimojiCatalog(faces));
+                        }
                         tokio::spawn(async move {
                             let loaded = match handle.transport() {
                                 Ok(t) => max_core::assets::animoji_faces(&t).await,
@@ -3031,6 +3468,9 @@ async fn run_logged_in(
                         });
                     }
                     UiCommand::LoadStickers => {
+                        if let Some(catalog) = cache.as_ref().and_then(|c| c.stickers_catalog()) {
+                            let _ = ui.tx.send(UiEvent::StickerCatalog(catalog));
+                        }
                         tokio::spawn(async move {
                             let loaded = match handle.transport() {
                                 Ok(t) => max_core::stickers::catalog(&t).await,
@@ -4973,6 +5413,53 @@ fn peer_mark(chat: &Chat, me_id: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ghost_mode_blocks_only_passive_presence_signals() {
+        assert!(ghost_blocks_command(
+            &UiCommand::MarkRead {
+                chat_id: 1,
+                message_id: 2
+            },
+            true
+        ));
+        assert!(ghost_blocks_command(
+            &UiCommand::Typing { chat_id: 1 },
+            true
+        ));
+        assert!(!ghost_blocks_command(
+            &UiCommand::MarkRead {
+                chat_id: 1,
+                message_id: 2
+            },
+            false
+        ));
+        assert!(!ghost_blocks_command(
+            &UiCommand::Typing { chat_id: 1 },
+            false
+        ));
+
+        for explicit in [
+            UiCommand::MarkUnread {
+                chat_id: 1,
+                message_id: None,
+            },
+            UiCommand::OpenChat(1),
+            UiCommand::Logout,
+            UiCommand::React {
+                chat_id: 1,
+                message_id: 2,
+                emoji: "👍".into(),
+            },
+            UiCommand::SetGhost { on: true },
+        ] {
+            assert!(
+                !ghost_blocks_command(&explicit, true),
+                "{}",
+                explicit.kind()
+            );
+        }
+    }
     use max_proto::schema::types::{ContactName, Message, Profile as ProfileT};
 
     use super::*;

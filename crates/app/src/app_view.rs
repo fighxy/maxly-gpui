@@ -1,6 +1,6 @@
 //! The window content: login screens and the main view, driven by backend events.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,11 +26,23 @@ use crate::album;
 use crate::backend::{
     ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, OwnProfile,
     PublicHitRow, Quote, ReactionCount, SearchHitRow, SessionRow, UiCommand, UiEvent,
-    element_marks, one_line, order_chats, place_row, reaction_counts,
+    element_marks, one_line, place_row, reaction_counts,
+};
+use crate::chat_list::{
+    RowLayoutStamp, apply_pinned_order, chat_rows_stamp, unread_badge_label, upsert_chat,
+    visible_indices,
 };
 use crate::desktop::{self, DesktopEvent};
+use crate::format::{
+    clock, day_label, glide_step, hit_time, human_size, image_format, media_duration,
+    normalize_phone, short_time, zoned,
+};
+use crate::history::{History, Stored, editable, quote_of, row_key};
 use crate::instance::Instance;
 use crate::read_marks::{self, ReadPoint};
+use crate::search::{
+    contains_folded, folded_query, highlighted_text, message_haystack, search_snippet,
+};
 use crate::settings::{FONT_SIZE_MAX, FONT_SIZE_MIN, FontChoice, ThemeChoice, UiSettings};
 use crate::video;
 use crate::viewer::{Viewer, ViewerPhoto, clamp_pan, fit_scale, rotate_pixels};
@@ -99,14 +111,6 @@ const MEDIA_PREFETCH_ROWS: usize = 4;
 /// Start loading older messages when this close to the top, px. A bit more than
 /// the overdraw, so the next page is usually ready before the reader hits the edge.
 const HISTORY_PREFETCH_PX: f32 = 320.;
-
-/// How far one frame of a wheel glide may move, in pixels. Wheel events queue a
-/// distance that is spent over the following frames, so a notch never lands at once.
-const WHEEL_FRAME_PX: f32 = 16.;
-
-/// Largest step of one glide frame, px. Keeps a big notch or a fast trackpad
-/// swipe from jumping a third of its distance in the first frame.
-const WHEEL_MAX_FRAME_PX: f32 = 32.;
 
 /// How long "typing" stays shown after the last typing event.
 const TYPING_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
@@ -322,190 +326,6 @@ enum Compose {
     Edit { message_id: i64, original: String },
 }
 
-/// What [`History::add`] did with a message. The open transcript uses it to
-/// insert or remeasure one virtual row instead of rebuilding the list.
-enum Stored {
-    /// A new row at the end.
-    Pushed,
-    /// An existing row was replaced.
-    Updated(usize),
-    /// The message was already shown.
-    Skipped,
-}
-
-/// The messages of one chat as far as they are loaded.
-#[derive(Default)]
-struct History {
-    messages: Vec<MessageRow>,
-    loading: bool,
-    error: Option<String>,
-    /// Older messages exist on the server.
-    has_more: bool,
-    /// An older page is on its way.
-    loading_older: bool,
-    /// The last older-page request failed; retried only by the button.
-    older_error: Option<String>,
-    /// The newest message we already told the server we read: `(time, id)`.
-    read_marked: Option<ReadPoint>,
-    /// Message keys whose media (photos, link cards, animated emoji) was
-    /// already requested, so only rows coming near the viewport ask for more.
-    prepared: HashSet<u64>,
-}
-
-impl History {
-    /// Put an older page in front, skipping messages already shown.
-    /// Returns how many rows were inserted.
-    fn prepend(&mut self, older: Vec<MessageRow>) -> usize {
-        let mut fresh: Vec<MessageRow> = older
-            .into_iter()
-            .filter(|m| m.id == 0 || !self.messages.iter().any(|k| k.id == m.id))
-            .collect();
-        let added = fresh.len();
-        fresh.append(&mut self.messages);
-        self.messages = fresh;
-        added
-    }
-
-    /// Add a message, or replace our pending copy with the same `cid`; skip known ids. A
-    /// confirmed reply keeps the pending copy's quote if the server's copy has none.
-    fn add(&mut self, mut message: MessageRow) -> Stored {
-        if let Some(cid) = message.cid
-            && let Some(ix) = self
-                .messages
-                .iter()
-                .position(|m| m.out && m.cid == Some(cid))
-        {
-            // The pending copy's key was its client id; the confirmed one's is
-            // the server id. Keep its media marked as requested.
-            let old_key = row_key(&self.messages[ix]);
-            let new_key = row_key(&message);
-            if old_key != new_key && self.prepared.remove(&old_key) {
-                self.prepared.insert(new_key);
-            }
-            if message.reply.is_none() {
-                message.reply = self.messages[ix].reply.take();
-            }
-            self.messages[ix] = message;
-            return Stored::Updated(ix);
-        }
-        if message.id != 0 && self.messages.iter().any(|m| m.id == message.id) {
-            return Stored::Skipped;
-        }
-        self.messages.push(message);
-        Stored::Pushed
-    }
-
-    /// Put an edited copy in place of a known message. What the copy leaves out (time, quote,
-    /// forward, attachments, cid) is kept from the shown one: our edits change text only.
-    fn edit(&mut self, mut new: MessageRow) {
-        let Some(old) = self.messages.iter_mut().find(|m| m.id == new.id) else {
-            return;
-        };
-        if new.time == 0 {
-            new.time = old.time;
-        }
-        if new.reply.is_none() {
-            new.reply = old.reply.take();
-        }
-        if new.forwarded.is_none() {
-            new.forwarded = old.forwarded.take();
-        }
-        if new.attachments.is_empty() {
-            new.attachments = std::mem::take(&mut old.attachments);
-        }
-        new.cid = new.cid.or(old.cid);
-        // Edited text can bring a new link or animated emoji; ask for it again
-        // when the row is rendered near the viewport.
-        self.prepared.remove(&row_key(&new));
-        *old = new;
-    }
-}
-
-/// Our message whose text can be edited: sent, not forwarded, with text and no attachment that
-/// adds a label to it.
-fn editable(m: &MessageRow) -> bool {
-    m.out
-        && m.id != 0
-        && m.delivery == Delivery::Sent
-        && m.forwarded.is_none()
-        && !m.text.is_empty()
-        && m.attachments
-            .iter()
-            .all(|a| matches!(a, Attachment::Photo { .. } | Attachment::File { .. }))
-}
-
-/// A quote of `m` for a reply; `chat_title` names the sender of dialogs and channel posts.
-fn quote_of(m: &MessageRow, chat_title: &str) -> Quote {
-    let sender = if m.out {
-        "Вы".to_string()
-    } else if m.sender.is_empty() {
-        chat_title.to_string()
-    } else {
-        m.sender.clone()
-    };
-    Quote {
-        id: m.id,
-        sender,
-        text: m.preview(),
-    }
-}
-
-/// Put a changed chat into the list: update it in place, or add it by time.
-fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
-    if let Some(row) = chats.iter_mut().find(|c| c.id == new.id) {
-        let preview = if new.preview.is_empty() {
-            std::mem::take(&mut row.preview)
-        } else {
-            new.preview.clone()
-        };
-        let preview_thumb = if new.preview.is_empty() {
-            row.preview_thumb.take()
-        } else {
-            new.preview_thumb.clone()
-        };
-        let preview_sender = if new.preview.is_empty() {
-            std::mem::take(&mut row.preview_sender)
-        } else {
-            new.preview_sender.clone()
-        };
-        let time = row.time.max(new.time);
-        let peer_mark = row.peer_mark.max(new.peer_mark);
-        // A dialog's photo comes from the contact, which a NOTIF_CHAT may not carry.
-        let avatar = new.avatar.clone().or_else(|| row.avatar.take());
-        // A server chat update does not carry pin and mute; those stay until a settings answer.
-        let pin_index = row.pin_index;
-        let muted = row.muted;
-        *row = ChatRow {
-            preview,
-            preview_thumb,
-            preview_sender,
-            time,
-            peer_mark,
-            avatar,
-            pin_index,
-            muted,
-            ..new
-        };
-    } else {
-        place_row(chats, new);
-    }
-}
-
-/// Put pinned chats on top in the order of the all-chats folder's `favorites`;
-/// every other chat keeps its place newest first.
-fn apply_pinned_order(chats: &mut [ChatRow], pinned: &[i64]) {
-    for row in chats.iter_mut() {
-        row.pin_index = 0;
-    }
-    let total = pinned.len() as i64;
-    for (ix, id) in pinned.iter().enumerate() {
-        if let Some(row) = chats.iter_mut().find(|c| c.id == *id) {
-            row.pin_index = total - ix as i64;
-        }
-    }
-    order_chats(chats);
-}
-
 /// A photo or sticker image for display.
 enum ImageState {
     Loading,
@@ -628,41 +448,6 @@ struct VideoView {
     player: Option<video::Player>,
     /// The last frame was shown.
     ended: bool,
-}
-
-/// The image format of downloaded bytes, by their signature.
-fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
-    let head = &bytes[..bytes.len().min(256)];
-    let text = String::from_utf8_lossy(head);
-    if bytes.starts_with(b"\x89PNG") {
-        Some(ImageFormat::Png)
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        Some(ImageFormat::Jpeg)
-    } else if bytes.starts_with(b"GIF8") {
-        Some(ImageFormat::Gif)
-    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some(ImageFormat::Webp)
-    } else if bytes.starts_with(b"BM") {
-        Some(ImageFormat::Bmp)
-    } else if text.trim_start().starts_with("<svg") || text.trim_start().starts_with("<?xml") {
-        Some(ImageFormat::Svg)
-    } else {
-        None
-    }
-}
-
-/// "245 КБ" style size.
-fn human_size(bytes: i64) -> String {
-    let b = bytes.max(0) as f64;
-    if b >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} ГБ", b / (1024.0 * 1024.0 * 1024.0))
-    } else if b >= 1024.0 * 1024.0 {
-        format!("{:.1} МБ", b / (1024.0 * 1024.0))
-    } else if b >= 1024.0 {
-        format!("{:.0} КБ", b / 1024.0)
-    } else {
-        format!("{} Б", bytes.max(0))
-    }
 }
 
 /// One hit of the in-chat search shown in the results panel.
@@ -815,6 +600,8 @@ pub struct AppView {
     /// What the chat list was last measured for, so a new message does not
     /// rebuild every row's height.
     chats_stamp: Cell<u64>,
+    /// Visible chat indices cached for virtualized rows between renders.
+    visible_chats: RefCell<Vec<usize>>,
     /// Scroll position of the contact list.
     contacts_scroll: UniformListScrollHandle,
     commands: UnboundedSender<UiCommand>,
@@ -1148,6 +935,7 @@ impl AppView {
             glide_on: false,
             chats_list: ListState::new(0, ListAlignment::Top, px(400.)),
             chats_stamp: Cell::new(0),
+            visible_chats: RefCell::new(Vec::new()),
             contacts_scroll: UniformListScrollHandle::new(),
             images: HashMap::new(),
             link_cards: HashMap::new(),
@@ -2809,7 +2597,7 @@ impl AppView {
     /// results for the query once they arrive.
     fn search_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let raw = self.search.read(cx).value().trim().to_string();
-        let query = raw.to_lowercase();
+        let query = folded_query(&raw);
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
         let primary = cx.theme().primary;
@@ -2838,9 +2626,7 @@ impl AppView {
             if chat_rows.len() >= 20 {
                 break;
             }
-            if !chat.title.to_lowercase().contains(&query)
-                && !chat.preview.to_lowercase().contains(&query)
-            {
+            if !contains_folded(&chat.title, &query) && !contains_folded(&chat.preview, &query) {
                 continue;
             }
             let id = chat.id;
@@ -2901,15 +2687,8 @@ impl AppView {
                 if messages.len() >= 30 {
                     break;
                 }
-                let hay = if message.text.trim().is_empty() {
-                    message.preview()
-                } else {
-                    message.text.clone()
-                };
-                if !hay.to_lowercase().contains(&query)
-                    && (message.sender.is_empty()
-                        || !message.sender.to_lowercase().contains(&query))
-                {
+                let hay = message_haystack(message);
+                if !contains_folded(&hay, &query) && !contains_folded(&message.sender, &query) {
                     continue;
                 }
                 messages.push(FoundMessage {
@@ -3433,7 +3212,10 @@ impl AppView {
 
     /// Messages in the loaded history of the chat that match the query, newest first.
     fn chat_search_local(&self, chat_id: i64, query: &str) -> Vec<ChatSearchHit> {
-        let needle = query.to_lowercase();
+        let needle = folded_query(query);
+        if needle.is_empty() {
+            return Vec::new();
+        }
         let Some(history) = self.histories.get(&chat_id) else {
             return Vec::new();
         };
@@ -3442,13 +3224,8 @@ impl AppView {
             .iter()
             .rev()
             .filter(|m| {
-                let hay = if m.text.trim().is_empty() {
-                    m.preview()
-                } else {
-                    m.text.clone()
-                };
-                hay.to_lowercase().contains(&needle)
-                    || (!m.sender.is_empty() && m.sender.to_lowercase().contains(&needle))
+                contains_folded(&message_haystack(m), &needle)
+                    || contains_folded(&m.sender, &needle)
             })
             .take(40)
             .map(|m| ChatSearchHit {
@@ -3604,65 +3381,6 @@ impl AppView {
             return;
         };
         apply_pinned_order(chats, &pinned);
-    }
-
-    /// Chat indices shown for the selected folder. Explicit `include`/`favorites` ids are always
-    /// kept; the folder's `filters` bit codes narrow the result further.
-    fn visible_chat_indices(&self, chats: &[ChatRow]) -> Vec<usize> {
-        let Some(id) = self.folder.as_deref() else {
-            return (0..chats.len()).collect();
-        };
-        let Some(folder) = self.folders.iter().find(|f| f.id == id) else {
-            return (0..chats.len()).collect();
-        };
-        if max_core::folders::is_all_chats(folder) {
-            return (0..chats.len()).collect();
-        }
-        let include = folder.include.as_deref().unwrap_or(&[]);
-        let favorites = folder.favorites.as_deref().unwrap_or(&[]);
-        let filters = folder.filters.as_deref().unwrap_or(&[]);
-        if include.is_empty() && favorites.is_empty() && filters.is_empty() {
-            return (0..chats.len()).collect();
-        }
-        chats
-            .iter()
-            .enumerate()
-            .filter(|(_, chat)| {
-                include.contains(&chat.id)
-                    || favorites.contains(&chat.id)
-                    || (!filters.is_empty() && Self::chat_matches_filters(chat, filters))
-            })
-            .map(|(ix, _)| ix)
-            .collect()
-    }
-
-    /// Folder filter codes from MAX: 0 unread, 1 read, 2 channel, 3 group, 4 dialog,
-    /// 7 muted, 8/9 contact/not contact (both dialogs, not bots), 10 bot, 11 not muted,
-    /// 12 marked unread. Owner/admin/organization codes carry no data here and are ignored.
-    fn chat_matches_filters(chat: &ChatRow, filters: &[i8]) -> bool {
-        let has_type = filters.iter().any(|f| matches!(f, 2 | 3 | 4 | 8 | 9 | 10));
-        if has_type {
-            let type_ok = filters.iter().any(|f| match f {
-                2 => chat.kind == ChatKind::Channel,
-                3 => chat.kind == ChatKind::Group,
-                4 | 8 | 9 => chat.kind == ChatKind::Dialog && !chat.is_bot,
-                10 => chat.is_bot,
-                _ => false,
-            });
-            if !type_ok {
-                return false;
-            }
-        }
-        for f in filters {
-            match f {
-                0 | 12 if chat.unread <= 0 => return false,
-                1 if chat.unread > 0 => return false,
-                7 if !chat.muted => return false,
-                11 if chat.muted => return false,
-                _ => {}
-            }
-        }
-        true
     }
 
     fn folder_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -5397,7 +5115,7 @@ impl AppView {
                                     .line_clamp(2)
                                     .when(show_preview_line, |this| this.child(preview_text)),
                             )
-                            .when(row.unread > 0, |this| {
+                            .when_some(unread_badge_label(row.unread), |this, label| {
                                 this.child(
                                     div()
                                         .flex_shrink_0()
@@ -5412,7 +5130,7 @@ impl AppView {
                                         .text_color(cx.theme().primary_foreground)
                                         .text_xs()
                                         .font_semibold()
-                                        .child(row.unread.to_string()),
+                                        .child(label),
                                 )
                             }),
                     ),
@@ -10747,7 +10465,7 @@ impl AppView {
                 div()
                     .relative()
                     .child(icon.text_color(color).size_5())
-                    .when(badge > 0, |this| {
+                    .when_some(unread_badge_label(badge), |this, label| {
                         this.child(
                             div()
                                 .absolute()
@@ -10767,11 +10485,7 @@ impl AppView {
                                 // The theme's danger foreground is red text for light
                                 // backgrounds; on the red pill it vanishes.
                                 .text_color(gpui_kit::white())
-                                .child(if badge > 99 {
-                                    "99+".to_string()
-                                } else {
-                                    badge.to_string()
-                                }),
+                                .child(label),
                         )
                     }),
             )
@@ -10976,8 +10690,26 @@ impl AppView {
     /// badge change a row's height, so each row is measured on its own.
     fn chat_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Screen::Main { chats, .. } = &self.screen {
-            let visible = self.visible_chat_indices(chats);
-            let stamp = chat_rows_stamp(chats);
+            let visible = visible_indices(chats, &self.folders, self.folder.as_deref());
+            let stamp = chat_rows_stamp(visible.iter().filter_map(|ix| {
+                let row = chats.get(*ix)?;
+                let thumb_loaded = row
+                    .preview_thumb
+                    .as_ref()
+                    .is_some_and(|url| matches!(self.images.get(url), Some(ImageState::Ready(_))));
+                Some(RowLayoutStamp {
+                    id: row.id,
+                    pin_index: row.pin_index,
+                    muted: row.muted,
+                    unread: row.unread,
+                    preview_chars: row.preview.chars().count(),
+                    sender_chars: row.preview_sender.chars().count(),
+                    has_thumb: row.preview_thumb.is_some(),
+                    thumb_loaded,
+                    typing: self.typing_label(row).is_some(),
+                })
+            }));
+            self.visible_chats.borrow_mut().clone_from(&visible);
             if self.chats_list.item_count() != visible.len() {
                 self.chats_list.reset(visible.len());
             } else if self.chats_stamp.get() != stamp {
@@ -11010,11 +10742,8 @@ impl AppView {
         else {
             return div().into_any_element();
         };
-        let Some(row) = self
-            .visible_chat_indices(chats)
-            .get(ix)
-            .and_then(|i| chats.get(*i))
-        else {
+        let row_ix = self.visible_chats.borrow().get(ix).copied();
+        let Some(row) = row_ix.and_then(|i| chats.get(i)) else {
             return div().into_any_element();
         };
         let typing = self.typing_label(row);
@@ -12042,11 +11771,6 @@ impl AppView {
     }
 }
 
-/// Stable key of a message row: its server id, or the client id while pending.
-fn row_key(m: &MessageRow) -> u64 {
-    u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes())
-}
-
 /// Image addresses a message needs.
 fn image_urls(m: &MessageRow) -> Vec<String> {
     m.attachments
@@ -12063,7 +11787,7 @@ fn image_urls(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
-/// `max.ru` links in the message that have no `SHARE` card of their own yet.
+/// Animated emoji file addresses marked in the message.
 fn lottie_urls(m: &MessageRow) -> Vec<String> {
     m.marks
         .iter()
@@ -12074,6 +11798,7 @@ fn lottie_urls(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
+/// `max.ru` links in the message that have no `SHARE` card of their own yet.
 fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
     rich::links(&m.marks)
         .into_iter()
@@ -12087,162 +11812,6 @@ fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
-/// "0:42", "12:05" or "1:02:03" for a length in ms.
-fn media_duration(ms: i64) -> String {
-    let s = ms.max(0) / 1000;
-    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
-
-/// `+79000000000` from what the user typed: digits with a leading `+`; a Russian `8...` or
-/// `9...` gets `+7`. `None` when it cannot be a phone number.
-fn normalize_phone(raw: &str) -> Option<String> {
-    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-    let digits = match (
-        raw.trim_start().starts_with('+'),
-        digits.len(),
-        digits.chars().next(),
-    ) {
-        (false, 11, Some('8')) => format!("7{}", &digits[1..]),
-        (false, 10, Some('9')) => format!("7{digits}"),
-        _ => digits,
-    };
-    (10..=15)
-        .contains(&digits.len())
-        .then(|| format!("+{digits}"))
-}
-
-fn zoned(ms: i64, tz: &jiff::tz::TimeZone) -> Option<jiff::ZonedDateTime> {
-    jiff::Timestamp::from_millisecond(ms)
-        .ok()
-        .map(|t| t.to_zoned_datetime(tz.clone()))
-}
-
-/// "14:05" for today, "19.11" for other days, in the system time zone.
-fn short_time(ms: i64) -> String {
-    short_time_in(ms, jiff::Timestamp::now(), &jiff::tz::TimeZone::system())
-}
-
-fn short_time_in(ms: i64, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
-    if ms <= 0 {
-        return String::new();
-    }
-    let Some(at) = zoned(ms, tz) else {
-        return String::new();
-    };
-    if at.date() == now.to_zoned_datetime(tz.clone()).date() {
-        at.strftime("%H:%M").to_string()
-    } else {
-        at.strftime("%d.%m").to_string()
-    }
-}
-
-/// "14:05" in the system time zone.
-fn clock(ms: i64) -> String {
-    zoned(ms, &jiff::tz::TimeZone::system())
-        .map(|z| z.strftime("%H:%M").to_string())
-        .unwrap_or_default()
-}
-
-/// "14.12 09:30" for messages of this year, with the year for older ones.
-fn hit_time(ms: i64) -> String {
-    let tz = jiff::tz::TimeZone::system();
-    let Some(at) = zoned(ms, &tz) else {
-        return String::new();
-    };
-    let now = jiff::Timestamp::now().to_zoned_datetime(tz);
-    if at.year() == now.year() {
-        at.strftime("%d.%m %H:%M").to_string()
-    } else {
-        at.strftime("%d.%m.%Y %H:%M").to_string()
-    }
-}
-
-/// Byte ranges of `text` where `query` occurs, ignoring case.
-fn query_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let lower = text.to_lowercase();
-    let mut ranges = Vec::new();
-    let mut from = 0;
-    while from < lower.len() {
-        let Some(found) = lower[from..].find(&needle) else {
-            break;
-        };
-        let start = from + found;
-        let end = (start + needle.len()).min(text.len());
-        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-            ranges.push(start..end);
-        }
-        from = start + needle.len();
-    }
-    ranges
-}
-
-/// `text` on one line, cut to at most `max` characters around the first match of `query`.
-fn search_snippet(text: &str, query: &str, max: usize) -> String {
-    let line = one_line(text);
-    let total = line.chars().count();
-    if total <= max || max == 0 {
-        return line;
-    }
-    let needle = query.trim().to_lowercase();
-    let lower = line.to_lowercase();
-    let at = if needle.is_empty() {
-        0
-    } else {
-        lower
-            .find(&needle)
-            .map(|byte| lower[..byte].chars().count())
-            .unwrap_or(0)
-    };
-    let start = at.saturating_sub(max / 3).min(total - max);
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    let room = if start > 0 {
-        max.saturating_sub(1)
-    } else {
-        max
-    };
-    out.extend(line.chars().skip(start).take(room));
-    if start + room < total {
-        out.push('…');
-    }
-    out
-}
-
-/// `text` with every occurrence of `query` highlighted in `bg`.
-fn highlighted_text(text: &str, query: &str, bg: Hsla, color: Hsla) -> StyledText {
-    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = query_ranges(text, query)
-        .into_iter()
-        .map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(color),
-                    font_weight: Some(FontWeight::BOLD),
-                    background_color: Some(bg),
-                    ..HighlightStyle::default()
-                },
-            )
-        })
-        .collect();
-    StyledText::new(text.to_string()).with_highlights(highlights)
-}
-
-/// The part of a wheel notch the list applied beyond one frame.
-///
-/// The list moves by `-delta_y` immediately. The returned distance is what we
-/// scroll back, then play out over the following frames. A small notch is `0`.
-/// Where the database key and the login token are kept, in the language of the settings page.
 fn local_store_note() -> &'static str {
     if cfg!(windows) {
         "Переписка хранится в базе SQLCipher; её ключ и токен входа лежат в Диспетчере учётных данных Windows и без вашей учётной записи не читаются."
@@ -12253,60 +11822,9 @@ fn local_store_note() -> &'static str {
     }
 }
 
-/// How far to move on this frame. A fraction of what is left, capped at
-/// [`WHEEL_MAX_FRAME_PX`] so a big notch starts smoothly, and never less than
-/// [`WHEEL_FRAME_PX`] until the tail, so 120 Hz does not turn into a crawl.
-fn glide_step(remaining: f32) -> f32 {
-    let mag = remaining.abs();
-    if mag < 0.5 {
-        return 0.;
-    }
-    let step = (mag * 0.22)
-        .clamp(WHEEL_FRAME_PX, WHEEL_MAX_FRAME_PX)
-        .min(mag);
-    remaining.signum() * step
-}
-
 /// Positive pixels down the list. The scrollbar helper reports the same distance negated.
 fn list_scroll_px(list: &ListState) -> f32 {
     -f32::from(list.scroll_px_offset_for_scrollbar().y)
-}
-
-/// Order, pin, mute and whether a badge is shown. Preview text is left out:
-/// it does not change the row's height.
-fn chat_rows_stamp(chats: &[ChatRow]) -> u64 {
-    let mut stamp = chats.len() as u64;
-    for chat in chats {
-        stamp = stamp.wrapping_mul(67).wrapping_add(chat.id as u64);
-        stamp = stamp
-            .wrapping_mul(67)
-            .wrapping_add(u64::from(chat.pin_index > 0));
-        stamp = stamp.wrapping_mul(67).wrapping_add(u64::from(chat.muted));
-        stamp = stamp
-            .wrapping_mul(67)
-            .wrapping_add(u64::from(chat.unread > 0));
-        stamp = stamp.wrapping_mul(67).wrapping_add(u64::from(chat.is_bot));
-    }
-    stamp
-}
-
-/// "Сегодня", "Вчера" or "19.11.2026" for the day of `ms`.
-fn day_label(ms: i64) -> String {
-    day_label_in(ms, jiff::Timestamp::now(), &jiff::tz::TimeZone::system())
-}
-
-fn day_label_in(ms: i64, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
-    let Some(at) = zoned(ms, tz) else {
-        return String::new();
-    };
-    let today = now.to_zoned_datetime(tz.clone()).date();
-    if at.date() == today {
-        "Сегодня".into()
-    } else if today.yesterday().ok() == Some(at.date()) {
-        "Вчера".into()
-    } else {
-        at.strftime("%d.%m.%Y").to_string()
-    }
 }
 
 impl Render for AppView {
@@ -12419,428 +11937,6 @@ impl Render for AppView {
             .child(self.title_bar(cx))
             .child(div().flex_1().min_h_0().w_full().opacity(fade).child(body))
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        Delivery, History, MessageRow, day_label_in, glide_step, normalize_phone, short_time_in,
-    };
-
-    #[test]
-    fn a_wheel_notch_is_spread_over_frames() {
-        // A queued notch glides in 16px slices, capped at 32px per frame, and a
-        // short tail is applied whole. clamp would panic on the tail: the floor is
-        // above it.
-        assert_eq!(glide_step(-44.), -16.);
-        assert_eq!(glide_step(-12.), -12.);
-        assert_eq!(glide_step(-300.), -32.);
-        assert_eq!(glide_step(44.), 16.);
-        assert_eq!(glide_step(0.2), 0.);
-    }
-
-    #[test]
-    fn local_time_today_and_date_otherwise() {
-        let tz = jiff::tz::TimeZone::get("Asia/Krasnoyarsk").unwrap();
-        // 2026-11-19 12:00 UTC is 19:00 in Krasnoyarsk (UTC+7).
-        let noon_utc = 1_795_089_600_000;
-        let now = jiff::Timestamp::from_millisecond(noon_utc + 60_000).unwrap();
-        assert_eq!(short_time_in(noon_utc, now, &tz), "19:00");
-        // A day earlier shows the local date.
-        assert_eq!(short_time_in(noon_utc - 86_400_000, now, &tz), "18.11");
-        // 2026-11-19 20:00 UTC is already 2026-11-20 in Krasnoyarsk.
-        assert_eq!(short_time_in(noon_utc + 8 * 3_600_000, now, &tz), "20.11");
-        assert_eq!(short_time_in(0, now, &tz), "");
-    }
-
-    #[test]
-    fn day_labels() {
-        let tz = jiff::tz::TimeZone::get("Asia/Krasnoyarsk").unwrap();
-        let noon_utc = 1_795_089_600_000;
-        let now = jiff::Timestamp::from_millisecond(noon_utc).unwrap();
-        assert_eq!(day_label_in(noon_utc, now, &tz), "Сегодня");
-        assert_eq!(day_label_in(noon_utc - 86_400_000, now, &tz), "Вчера");
-        assert_eq!(
-            day_label_in(noon_utc - 3 * 86_400_000, now, &tz),
-            "16.11.2026"
-        );
-    }
-
-    #[test]
-    fn phone_numbers() {
-        assert_eq!(
-            normalize_phone("+7 900 123-45-67").as_deref(),
-            Some("+79001234567")
-        );
-        assert_eq!(
-            normalize_phone("8 (900) 123-45-67").as_deref(),
-            Some("+79001234567")
-        );
-        assert_eq!(
-            normalize_phone("9001234567").as_deref(),
-            Some("+79001234567")
-        );
-        assert_eq!(
-            normalize_phone("+375 29 123 45 67").as_deref(),
-            Some("+375291234567")
-        );
-        assert_eq!(normalize_phone("123"), None);
-    }
-
-    fn row(id: i64, cid: Option<i64>, out: bool, delivery: Delivery) -> MessageRow {
-        MessageRow {
-            id,
-            cid,
-            out,
-            sender: String::new(),
-            text: format!("m{id}"),
-            time: id,
-            delivery,
-            ..MessageRow::default()
-        }
-    }
-
-    #[test]
-    fn confirmed_message_replaces_the_pending_copy_and_duplicates_are_skipped() {
-        let mut h = History::default();
-        h.add(row(1, None, false, Delivery::Sent));
-        h.add(row(0, Some(77), true, Delivery::Pending));
-        h.add(row(5, Some(77), true, Delivery::Sent));
-        h.add(row(1, None, false, Delivery::Sent));
-        let ids: Vec<(i64, Delivery)> = h.messages.iter().map(|m| (m.id, m.delivery)).collect();
-        assert_eq!(ids, [(1, Delivery::Sent), (5, Delivery::Sent)]);
-    }
-}
-
-#[cfg(test)]
-mod media_tests {
-    use super::{human_size, image_format};
-    use gpui_kit::ImageFormat;
-
-    #[test]
-    fn image_signatures() {
-        assert!(matches!(
-            image_format(b"\x89PNG\r\n\x1a\n...."),
-            Some(ImageFormat::Png)
-        ));
-        assert!(matches!(
-            image_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
-            Some(ImageFormat::Jpeg)
-        ));
-        assert!(matches!(
-            image_format(b"RIFF\0\0\0\0WEBPVP8 "),
-            Some(ImageFormat::Webp)
-        ));
-        assert!(matches!(
-            image_format(b"<svg xmlns=..."),
-            Some(ImageFormat::Svg)
-        ));
-        assert!(image_format(b"not an image").is_none());
-    }
-
-    #[test]
-    fn sizes() {
-        assert_eq!(human_size(512), "512 Б");
-        assert_eq!(human_size(245_760), "240 КБ");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 МБ");
-    }
-}
-
-#[cfg(test)]
-mod chat_list_tests {
-    use super::{ChatRow, upsert_chat};
-
-    fn chat(id: i64, time: i64, preview: &str) -> ChatRow {
-        ChatRow {
-            id,
-            title: format!("чат {id}"),
-            preview: preview.into(),
-            unread: 0,
-            time,
-            peer_mark: 0,
-            ..ChatRow::default()
-        }
-    }
-
-    #[test]
-    fn changed_chat_keeps_its_preview_and_new_chat_goes_by_time() {
-        let mut first = chat(1, 300, "привет");
-        first.avatar = Some("https://i.oneme.ru/a".into());
-        let mut chats = vec![first, chat(2, 100, "пока")];
-        let mut renamed = chat(1, 200, "");
-        renamed.title = "Новое имя".into();
-        upsert_chat(&mut chats, renamed);
-        assert_eq!(chats[0].title, "Новое имя");
-        assert_eq!((chats[0].preview.as_str(), chats[0].time), ("привет", 300));
-        assert_eq!(
-            chats[0].avatar.as_deref(),
-            Some("https://i.oneme.ru/a"),
-            "a change without a photo keeps the old one"
-        );
-        upsert_chat(&mut chats, chat(3, 150, ""));
-        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [1, 3, 2]);
-    }
-}
-
-#[cfg(test)]
-mod paging_tests {
-    use super::{Delivery, History, MessageRow};
-
-    fn row(id: i64, delivery: Delivery) -> MessageRow {
-        MessageRow {
-            id,
-            cid: None,
-            out: false,
-            sender: String::new(),
-            text: String::new(),
-            time: id * 10,
-            delivery,
-            ..MessageRow::default()
-        }
-    }
-
-    #[test]
-    fn older_page_goes_in_front_without_duplicates() {
-        let mut h = History {
-            messages: vec![row(5, Delivery::Sent), row(6, Delivery::Sent)],
-            ..History::default()
-        };
-        h.prepend(vec![
-            row(3, Delivery::Sent),
-            row(4, Delivery::Sent),
-            row(5, Delivery::Sent),
-        ]);
-        let ids: Vec<i64> = h.messages.iter().map(|m| m.id).collect();
-        assert_eq!(ids, [3, 4, 5, 6]);
-    }
-
-    #[test]
-    fn an_edited_message_is_checked_for_media_again() {
-        let mut h = History::default();
-        h.add(row(5, Delivery::Sent));
-        let key = super::row_key(&h.messages[0]);
-        h.prepared.insert(key);
-        assert!(h.prepared.contains(&key));
-        h.edit(MessageRow {
-            text: "новый текст".into(),
-            ..row(5, Delivery::Sent)
-        });
-        assert!(
-            !h.prepared.contains(&key),
-            "an edit can bring a new link or animated emoji"
-        );
-    }
-}
-
-#[cfg(test)]
-mod compose_tests {
-    use max_core::media::Attachment;
-
-    use super::{Delivery, History, MessageRow, Quote, editable, quote_of};
-
-    fn ours(id: i64, text: &str) -> MessageRow {
-        MessageRow {
-            id,
-            out: true,
-            text: text.into(),
-            time: 1_000,
-            ..MessageRow::default()
-        }
-    }
-
-    #[test]
-    fn confirmed_reply_keeps_the_pending_quote() {
-        let quote = Quote {
-            id: 5,
-            sender: "Анна".into(),
-            text: "вопрос".into(),
-        };
-        let mut h = History::default();
-        h.add(MessageRow {
-            cid: Some(9),
-            delivery: Delivery::Pending,
-            reply: Some(quote.clone()),
-            ..ours(0, "ответ")
-        });
-        h.add(MessageRow {
-            cid: Some(9),
-            ..ours(6, "ответ")
-        });
-        assert_eq!(h.messages.len(), 1);
-        assert_eq!(
-            (h.messages[0].id, h.messages[0].reply.clone()),
-            (6, Some(quote))
-        );
-    }
-
-    #[test]
-    fn an_edit_changes_text_and_keeps_what_it_leaves_out() {
-        let mut h = History::default();
-        h.add(MessageRow {
-            attachments: vec![Attachment::File {
-                file_id: 1,
-                name: "a.pdf".into(),
-                size: 1,
-            }],
-            reply: Some(Quote::default()),
-            ..ours(6, "старый")
-        });
-        h.edit(MessageRow {
-            edited: true,
-            time: 0,
-            ..ours(6, "новый")
-        });
-        let m = &h.messages[0];
-        assert_eq!((m.text.as_str(), m.time, m.edited), ("новый", 1_000, true));
-        assert_eq!(m.attachments.len(), 1);
-        assert!(m.reply.is_some());
-        h.edit(ours(99, "чужой id"));
-        assert_eq!(h.messages[0].text, "новый", "unknown ids change nothing");
-    }
-
-    #[test]
-    fn only_our_sent_plain_messages_are_editable() {
-        assert!(editable(&ours(1, "текст")));
-        assert!(!editable(&ours(0, "отправка")), "pending");
-        assert!(!editable(&MessageRow {
-            out: false,
-            ..ours(1, "текст")
-        }));
-        assert!(!editable(&MessageRow {
-            forwarded: Some("Канал".into()),
-            ..ours(1, "текст")
-        }));
-        assert!(!editable(&MessageRow {
-            attachments: vec![Attachment::Other {
-                kind: "VIDEO".into()
-            }],
-            ..ours(1, "[Видео] текст")
-        }));
-    }
-
-    #[test]
-    fn quotes_name_the_sender() {
-        assert_eq!(quote_of(&ours(1, "да"), "Анна").sender, "Вы");
-        let post = MessageRow {
-            out: false,
-            ..ours(2, "новость")
-        };
-        assert_eq!(
-            quote_of(&post, "Канал").sender,
-            "Канал",
-            "channel posts have no sender"
-        );
-    }
-}
-
-#[cfg(test)]
-mod duration_tests {
-    use super::media_duration;
-
-    #[test]
-    fn durations() {
-        assert_eq!(media_duration(0), "0:00");
-        assert_eq!(media_duration(42_000), "0:42");
-        assert_eq!(media_duration(725_400), "12:05");
-        assert_eq!(media_duration(3_723_000), "1:02:03");
-    }
-}
-
-#[cfg(test)]
-mod folder_filter_tests {
-    use super::{AppView, ChatKind, ChatRow, apply_pinned_order};
-
-    fn chat(kind: ChatKind, unread: i32, muted: bool) -> ChatRow {
-        ChatRow {
-            id: 1,
-            kind,
-            unread,
-            muted,
-            ..ChatRow::default()
-        }
-    }
-
-    #[test]
-    fn filter_codes_match_kind_and_state() {
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Group, 0, false),
-            &[3]
-        ));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, false),
-            &[3]
-        ));
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 2, false),
-            &[0]
-        ));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, false),
-            &[0]
-        ));
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, true),
-            &[4, 7]
-        ));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Dialog, 0, true),
-            &[4, 11]
-        ));
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Channel, 0, false),
-            &[1, 2]
-        ));
-        // Owner/admin codes carry no data here and do not exclude the chat.
-        assert!(AppView::chat_matches_filters(
-            &chat(ChatKind::Group, 0, false),
-            &[5, 6]
-        ));
-    }
-
-    #[test]
-    fn bot_folder_shows_only_bots_and_dialog_folder_skips_them() {
-        let mut bot = chat(ChatKind::Dialog, 0, false);
-        bot.is_bot = true;
-        let person = chat(ChatKind::Dialog, 0, false);
-        assert!(AppView::chat_matches_filters(&bot, &[10]));
-        assert!(!AppView::chat_matches_filters(&person, &[10]));
-        assert!(AppView::chat_matches_filters(&person, &[4]));
-        assert!(!AppView::chat_matches_filters(&bot, &[4]));
-        assert!(!AppView::chat_matches_filters(&bot, &[8]));
-        assert!(!AppView::chat_matches_filters(&bot, &[9]));
-        assert!(!AppView::chat_matches_filters(
-            &chat(ChatKind::Group, 0, false),
-            &[10]
-        ));
-    }
-
-    #[test]
-    fn pinned_order_follows_the_server_favorites() {
-        let row = |id: i64, time: i64, pin_index: i64| ChatRow {
-            id,
-            title: format!("Чат {id}"),
-            time,
-            pin_index,
-            ..ChatRow::default()
-        };
-        // 10 was pinned by the older favIndex; the folder favorites say 3 then 1.
-        let mut chats = vec![
-            row(10, 500, 99),
-            row(1, 100, 0),
-            row(2, 400, 0),
-            row(3, 50, 0),
-        ];
-        apply_pinned_order(&mut chats, &[3, 1]);
-        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [3, 1, 10, 2]);
-        assert_eq!((chats[0].pin_index, chats[1].pin_index), (2, 1));
-        assert_eq!((chats[2].pin_index, chats[3].pin_index), (0, 0));
-        // An empty favorites list unpins everything.
-        apply_pinned_order(&mut chats, &[]);
-        let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [10, 2, 1, 3]);
     }
 }
 

@@ -1,0 +1,311 @@
+//! Transcript state for one chat and the pure rules that update its rows.
+
+use std::collections::HashSet;
+
+use max_core::media::Attachment;
+
+use crate::backend::{Delivery, MessageRow, Quote};
+use crate::read_marks::ReadPoint;
+
+/// Stable key of a message row: its server id, or the client id while pending.
+pub(crate) fn row_key(m: &MessageRow) -> u64 {
+    u64::from_ne_bytes(if m.id != 0 { m.id } else { m.cid.unwrap_or(0) }.to_ne_bytes())
+}
+
+/// What [`History::add`] did with a message. The open transcript uses it to
+/// insert or remeasure one virtual row instead of rebuilding the list.
+pub(crate) enum Stored {
+    /// A new row at the end.
+    Pushed,
+    /// An existing row was replaced.
+    Updated(usize),
+    /// The message was already shown.
+    Skipped,
+}
+
+/// The messages of one chat as far as they are loaded.
+#[derive(Default)]
+pub(crate) struct History {
+    pub(crate) messages: Vec<MessageRow>,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
+    /// Older messages exist on the server.
+    pub(crate) has_more: bool,
+    /// An older page is on its way.
+    pub(crate) loading_older: bool,
+    /// The last older-page request failed; retried only by the button.
+    pub(crate) older_error: Option<String>,
+    /// The newest message we already told the server we read: `(time, id)`.
+    pub(crate) read_marked: Option<ReadPoint>,
+    /// Message keys whose media (photos, link cards, animated emoji) was
+    /// already requested, so only rows coming near the viewport ask for more.
+    pub(crate) prepared: HashSet<u64>,
+}
+
+impl History {
+    /// Put an older page in front, skipping messages already shown and duplicates
+    /// inside the page itself. Returns how many rows were inserted.
+    pub(crate) fn prepend(&mut self, older: Vec<MessageRow>) -> usize {
+        let mut known: HashSet<i64> = self
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .filter(|id| *id != 0)
+            .collect();
+        let mut fresh: Vec<MessageRow> = older
+            .into_iter()
+            .filter(|m| m.id == 0 || known.insert(m.id))
+            .collect();
+        let added = fresh.len();
+        fresh.append(&mut self.messages);
+        self.messages = fresh;
+        added
+    }
+
+    /// Add a message, or replace our pending copy with the same `cid`; skip known ids. A
+    /// confirmed reply keeps the pending copy's quote if the server's copy has none.
+    pub(crate) fn add(&mut self, mut message: MessageRow) -> Stored {
+        if let Some(cid) = message.cid
+            && let Some(ix) = self
+                .messages
+                .iter()
+                .position(|m| m.out && m.cid == Some(cid))
+        {
+            // The pending copy's key was its client id; the confirmed one's is
+            // the server id. Keep its media marked as requested.
+            let old_key = row_key(&self.messages[ix]);
+            let new_key = row_key(&message);
+            if old_key != new_key && self.prepared.remove(&old_key) {
+                self.prepared.insert(new_key);
+            }
+            if message.reply.is_none() {
+                message.reply = self.messages[ix].reply.take();
+            }
+            self.messages[ix] = message;
+            return Stored::Updated(ix);
+        }
+        if message.id != 0 && self.messages.iter().any(|m| m.id == message.id) {
+            return Stored::Skipped;
+        }
+        self.messages.push(message);
+        Stored::Pushed
+    }
+
+    /// Put an edited copy in place of a known message. What the copy leaves out (time, quote,
+    /// forward, attachments, cid) is kept from the shown one: our edits change text only.
+    pub(crate) fn edit(&mut self, mut new: MessageRow) {
+        let Some(old) = self.messages.iter_mut().find(|m| m.id == new.id) else {
+            return;
+        };
+        if new.time == 0 {
+            new.time = old.time;
+        }
+        if new.reply.is_none() {
+            new.reply = old.reply.take();
+        }
+        if new.forwarded.is_none() {
+            new.forwarded = old.forwarded.take();
+        }
+        if new.attachments.is_empty() {
+            new.attachments = std::mem::take(&mut old.attachments);
+        }
+        new.cid = new.cid.or(old.cid);
+        // Edited text can bring a new link or animated emoji; ask for it again
+        // when the row is rendered near the viewport.
+        self.prepared.remove(&row_key(&new));
+        *old = new;
+    }
+}
+
+/// Our message whose text can be edited: sent, not forwarded, with text and no attachment that
+/// adds a label to it.
+pub(crate) fn editable(m: &MessageRow) -> bool {
+    m.out
+        && m.id != 0
+        && m.delivery == Delivery::Sent
+        && m.forwarded.is_none()
+        && !m.text.is_empty()
+        && m.attachments
+            .iter()
+            .all(|a| matches!(a, Attachment::Photo { .. } | Attachment::File { .. }))
+}
+
+/// A quote of `m` for a reply; `chat_title` names the sender of dialogs and channel posts.
+pub(crate) fn quote_of(m: &MessageRow, chat_title: &str) -> Quote {
+    let sender = if m.out {
+        "Вы".to_string()
+    } else if m.sender.is_empty() {
+        chat_title.to_string()
+    } else {
+        m.sender.clone()
+    };
+    Quote {
+        id: m.id,
+        sender,
+        text: m.preview(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use max_core::media::Attachment;
+
+    use super::{Delivery, History, MessageRow, Quote, editable, quote_of, row_key};
+
+    fn row(id: i64, cid: Option<i64>, out: bool, delivery: Delivery) -> MessageRow {
+        MessageRow {
+            id,
+            cid,
+            out,
+            sender: String::new(),
+            text: format!("m{id}"),
+            time: id * 10,
+            delivery,
+            ..MessageRow::default()
+        }
+    }
+
+    fn ours(id: i64, text: &str) -> MessageRow {
+        MessageRow {
+            id,
+            out: true,
+            text: text.into(),
+            time: 1_000,
+            ..MessageRow::default()
+        }
+    }
+
+    #[test]
+    fn confirmed_message_replaces_the_pending_copy_and_duplicates_are_skipped() {
+        let mut h = History::default();
+        h.add(row(1, None, false, Delivery::Sent));
+        h.add(row(0, Some(77), true, Delivery::Pending));
+        h.add(row(5, Some(77), true, Delivery::Sent));
+        h.add(row(1, None, false, Delivery::Sent));
+        let ids: Vec<(i64, Delivery)> = h.messages.iter().map(|m| (m.id, m.delivery)).collect();
+        assert_eq!(ids, [(1, Delivery::Sent), (5, Delivery::Sent)]);
+    }
+
+    #[test]
+    fn older_page_goes_in_front_without_duplicates() {
+        let mut h = History {
+            messages: vec![
+                row(5, None, false, Delivery::Sent),
+                row(6, None, false, Delivery::Sent),
+            ],
+            ..History::default()
+        };
+        let added = h.prepend(vec![
+            row(3, None, false, Delivery::Sent),
+            row(4, None, false, Delivery::Sent),
+            row(5, None, false, Delivery::Sent),
+        ]);
+        assert_eq!(added, 2);
+        let ids: Vec<i64> = h.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn older_page_deduplicates_repeated_ids_inside_the_page() {
+        let mut h = History::default();
+        let added = h.prepend(vec![
+            row(3, None, false, Delivery::Sent),
+            row(3, None, false, Delivery::Sent),
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(h.messages.len(), 1);
+    }
+
+    #[test]
+    fn an_edited_message_is_checked_for_media_again() {
+        let mut h = History::default();
+        h.add(row(5, None, false, Delivery::Sent));
+        let key = row_key(&h.messages[0]);
+        h.prepared.insert(key);
+        h.edit(MessageRow {
+            text: "новый текст".into(),
+            ..row(5, None, false, Delivery::Sent)
+        });
+        assert!(!h.prepared.contains(&key));
+    }
+
+    #[test]
+    fn confirmed_reply_keeps_the_pending_quote() {
+        let quote = Quote {
+            id: 5,
+            sender: "Анна".into(),
+            text: "вопрос".into(),
+        };
+        let mut h = History::default();
+        h.add(MessageRow {
+            cid: Some(9),
+            delivery: Delivery::Pending,
+            reply: Some(quote.clone()),
+            ..ours(0, "ответ")
+        });
+        h.add(MessageRow {
+            cid: Some(9),
+            ..ours(6, "ответ")
+        });
+        assert_eq!(h.messages.len(), 1);
+        assert_eq!(
+            (h.messages[0].id, h.messages[0].reply.clone()),
+            (6, Some(quote))
+        );
+    }
+
+    #[test]
+    fn an_edit_changes_text_and_keeps_what_it_leaves_out() {
+        let mut h = History::default();
+        h.add(MessageRow {
+            attachments: vec![Attachment::File {
+                file_id: 1,
+                name: "a.pdf".into(),
+                size: 1,
+            }],
+            reply: Some(Quote::default()),
+            ..ours(6, "старый")
+        });
+        h.edit(MessageRow {
+            edited: true,
+            time: 0,
+            ..ours(6, "новый")
+        });
+        let m = &h.messages[0];
+        assert_eq!((m.text.as_str(), m.time, m.edited), ("новый", 1_000, true));
+        assert_eq!(m.attachments.len(), 1);
+        assert!(m.reply.is_some());
+        h.edit(ours(99, "чужой id"));
+        assert_eq!(h.messages[0].text, "новый");
+    }
+
+    #[test]
+    fn only_our_sent_plain_messages_are_editable() {
+        assert!(editable(&ours(1, "текст")));
+        assert!(!editable(&ours(0, "отправка")));
+        assert!(!editable(&MessageRow {
+            out: false,
+            ..ours(1, "текст")
+        }));
+        assert!(!editable(&MessageRow {
+            forwarded: Some("Канал".into()),
+            ..ours(1, "текст")
+        }));
+        assert!(!editable(&MessageRow {
+            attachments: vec![Attachment::Other {
+                kind: "VIDEO".into()
+            }],
+            ..ours(1, "[Видео] текст")
+        }));
+    }
+
+    #[test]
+    fn quotes_name_the_sender() {
+        assert_eq!(quote_of(&ours(1, "да"), "Анна").sender, "Вы");
+        let post = MessageRow {
+            out: false,
+            ..ours(2, "новость")
+        };
+        assert_eq!(quote_of(&post, "Канал").sender, "Канал");
+    }
+}

@@ -1318,3 +1318,145 @@ async fn channel_views_and_comments_flow() {
     drop(session);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn security_privacy_and_2fa_wire_flow() {
+    use max_core::security::{
+        ACCESS_CONTACTS, PrivacyPatch, change_password, remove_2fa, two_factor_details,
+        write_privacy,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+
+        // Privacy partial write: only changed keys inside settings.user, config hash included.
+        let (seq, body) = s.expect(Opcode::Config).await;
+        let settings = get(&body, "settings");
+        assert_eq!(get(settings, "hash").as_str(), Some("cfg-1"));
+        let user = get(settings, "user");
+        assert_eq!(get(user, "SEARCH_BY_PHONE").as_str(), Some("CONTACTS"));
+        assert_eq!(get(user, "HIDDEN").as_bool(), Some(true));
+        assert!(!has(user, "INCOMING_CALL"));
+        s.reply(
+            Opcode::Config,
+            seq,
+            &map(&[
+                ("hash", "cfg-2".into()),
+                (
+                    "user",
+                    map(&[
+                        ("SEARCH_BY_PHONE", "CONTACTS".into()),
+                        ("HIDDEN", true.into()),
+                        ("INCOMING_CALL", "CONTACTS".into()),
+                    ]),
+                ),
+            ]),
+        )
+        .await;
+
+        // Details2FA on a fresh track.
+        let (seq, body) = s.expect(Opcode::CreateTrack).await;
+        assert_eq!(get(&body, "type").as_i64(), Some(0));
+        s.reply(
+            Opcode::CreateTrack,
+            seq,
+            &map(&[("trackId", "trk-1".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::Details2FA).await;
+        assert_eq!(get(&body, "trackId").as_str(), Some("trk-1"));
+        s.reply(
+            Opcode::Details2FA,
+            seq,
+            &map(&[(
+                "password",
+                map(&[
+                    ("enabled", true.into()),
+                    ("hint", "подсказка".into()),
+                    ("email", "a@b.c".into()),
+                ]),
+            )]),
+        )
+        .await;
+
+        // Change password: track -> CHECK_PASSWORD -> VALIDATE_PASSWORD -> SET_2FA [1].
+        let (seq, _) = s.expect(Opcode::CreateTrack).await;
+        s.reply(
+            Opcode::CreateTrack,
+            seq,
+            &map(&[("trackId", "trk-2".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::CheckPassword).await;
+        assert_eq!(get(&body, "password").as_str(), Some("old-pass"));
+        s.reply(
+            Opcode::CheckPassword,
+            seq,
+            &map(&[("trackId", "trk-2".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::ValidatePassword).await;
+        assert_eq!(get(&body, "password").as_str(), Some("new-pass"));
+        s.reply(Opcode::ValidatePassword, seq, &map(&[])).await;
+        let (seq, body) = s.expect(Opcode::Set2FA).await;
+        assert_eq!(get(&body, "password").as_str(), Some("new-pass"));
+        assert_eq!(
+            get(&body, "expectedCapabilities").as_array().unwrap(),
+            &[Value::from(1)]
+        );
+        assert!(!has(&body, "remove2fa"));
+        s.reply(Opcode::Set2FA, seq, &map(&[])).await;
+
+        // Remove 2FA: track -> CHECK_PASSWORD -> SET_2FA remove2fa=true, capabilities [5].
+        let (seq, _) = s.expect(Opcode::CreateTrack).await;
+        s.reply(
+            Opcode::CreateTrack,
+            seq,
+            &map(&[("trackId", "trk-3".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::CheckPassword).await;
+        assert_eq!(get(&body, "password").as_str(), Some("new-pass"));
+        s.reply(
+            Opcode::CheckPassword,
+            seq,
+            &map(&[("trackId", "trk-3".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::Set2FA).await;
+        assert_eq!(get(&body, "remove2fa").as_bool(), Some(true));
+        assert!(!has(&body, "password"));
+        assert_eq!(
+            get(&body, "expectedCapabilities").as_array().unwrap(),
+            &[Value::from(5)]
+        );
+        s.reply(Opcode::Set2FA, seq, &map(&[])).await;
+    });
+
+    let session = Session::start(client, &config(), &mut p, &env())
+        .await
+        .unwrap();
+    let t = session.transport();
+    let patch = PrivacyPatch {
+        search_by_phone: Some(ACCESS_CONTACTS.to_string()),
+        hidden: Some(true),
+        ..Default::default()
+    };
+    let (user, hash) = write_privacy(t, "cfg-1", &patch).await.unwrap();
+    assert_eq!(hash.as_deref(), Some("cfg-2"));
+    assert_eq!(
+        user.and_then(|u| u.incoming_call).as_deref(),
+        Some("CONTACTS")
+    );
+    let details = two_factor_details(t).await.unwrap();
+    assert!(details.enabled && details.hint.as_deref() == Some("подсказка"));
+    change_password(t, "old-pass", "new-pass").await.unwrap();
+    remove_2fa(t, "new-pass").await.unwrap();
+    drop(session);
+    srv.await.unwrap();
+}

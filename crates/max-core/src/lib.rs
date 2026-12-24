@@ -24,6 +24,7 @@ pub mod folders;
 pub mod media;
 pub mod messages;
 pub mod search;
+pub mod security;
 mod session;
 pub mod stickers;
 mod supervisor;

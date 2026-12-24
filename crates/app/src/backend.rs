@@ -416,6 +416,33 @@ pub enum UiEvent {
         post_id: i64,
         ids: Vec<i64>,
     },
+    /// Account privacy settings (`UserSettings` snapshot).
+    UserSettings(max_proto::schema::types::UserSettings),
+    /// Cloud 2FA password status and its hint/email.
+    TwoFactorStatus {
+        enabled: bool,
+        hint: Option<String>,
+        email: Option<String>,
+    },
+    /// A 2FA enable request asked for the emailed confirmation code.
+    TwoFactorEmailCode {
+        code_length: i32,
+    },
+    /// A 2FA set/change/remove operation succeeded.
+    TwoFactorDone {
+        enabled: bool,
+        hint: Option<String>,
+        email: Option<String>,
+    },
+    /// A 2FA operation failed (dialog stays open with its inputs).
+    TwoFactorFailed {
+        error: String,
+    },
+    /// A privacy change was refused: revert to the server's known settings.
+    PrivacySettingFailed {
+        error: String,
+        settings: max_proto::schema::types::UserSettings,
+    },
     /// Messages were deleted.
     MessagesDeleted {
         chat_id: i64,
@@ -639,6 +666,12 @@ impl UiEvent {
             UiEvent::CommentPushed { .. } => "comment_pushed",
             UiEvent::CommentEditedPushed { .. } => "comment_edited_pushed",
             UiEvent::CommentsRemoved { .. } => "comments_removed",
+            UiEvent::UserSettings(_) => "user_settings",
+            UiEvent::TwoFactorStatus { .. } => "two_factor_status",
+            UiEvent::TwoFactorEmailCode { .. } => "two_factor_email_code",
+            UiEvent::TwoFactorDone { .. } => "two_factor_done",
+            UiEvent::TwoFactorFailed { .. } => "two_factor_failed",
+            UiEvent::PrivacySettingFailed { .. } => "privacy_setting_failed",
             UiEvent::MessagesDeleted { .. } => "messages_deleted",
             UiEvent::MessagesDeletedRange { .. } => "messages_deleted_range",
             UiEvent::Typing { .. } => "typing",
@@ -911,6 +944,29 @@ pub enum UiCommand {
     LoadPostStats { chat_id: i64, message_ids: Vec<i64> },
     /// Fetch fresh comment counters for channel posts.
     LoadCommentsInfo { chat_id: i64, post_ids: Vec<i64> },
+    /// Refresh security page state (2FA details via `DETAILS_2FA` and settings snapshot).
+    LoadSecuritySettings,
+    /// Fetch the account's blocked user ids.
+    LoadBlocked,
+    /// Write one partial privacy change (`CONFIG` with `settings.user`).
+    SetPrivacy {
+        patch: max_core::security::PrivacyPatch,
+    },
+    /// Start setting a new cloud password (optionally with hint and email verification).
+    Set2fa {
+        password: String,
+        hint: Option<String>,
+        email: Option<String>,
+    },
+    /// Confirm the emailed code of the pending 2FA setup and commit it.
+    Confirm2faEmail { code: String },
+    /// Change an existing cloud password.
+    Change2fa {
+        old_password: String,
+        new_password: String,
+    },
+    /// Remove the cloud password after checking it.
+    Remove2fa { password: String },
     /// Who reacted to a message.
     ReactionDetails { chat_id: i64, message_id: i64 },
     /// Load a Lottie emoji.
@@ -1014,6 +1070,13 @@ impl UiCommand {
             UiCommand::SendComment { .. } => "send_comment",
             UiCommand::LoadPostStats { .. } => "load_post_stats",
             UiCommand::LoadCommentsInfo { .. } => "load_comments_info",
+            UiCommand::LoadSecuritySettings => "load_security_settings",
+            UiCommand::LoadBlocked => "load_blocked",
+            UiCommand::SetPrivacy { .. } => "set_privacy",
+            UiCommand::Set2fa { .. } => "set_2fa",
+            UiCommand::Confirm2faEmail { .. } => "confirm_2fa_email",
+            UiCommand::Change2fa { .. } => "change_2fa",
+            UiCommand::Remove2fa { .. } => "remove_2fa",
             UiCommand::ReactionDetails { .. } => "reaction_details",
             UiCommand::FetchLottie(_) => "fetch_lottie",
             UiCommand::LoadAnimoji => "load_animoji",
@@ -1529,6 +1592,13 @@ fn ghost_blocks_command(cmd: &UiCommand, ghost: bool) -> bool {
     ghost && matches!(cmd, UiCommand::MarkRead { .. } | UiCommand::Typing { .. })
 }
 
+struct Pending2faEmail {
+    track_id: String,
+    password: String,
+    hint: Option<String>,
+    email: String,
+}
+
 fn settings_hash_now(slot: &Mutex<String>) -> String {
     slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -1656,7 +1726,14 @@ async fn demo_flow(
             }
             UiCommand::Code(_) | UiCommand::Password(_) => break,
             UiCommand::OpenChat(_) | UiCommand::SendText { .. } => {}
-            UiCommand::OpenComments { .. }
+            UiCommand::LoadSecuritySettings
+            | UiCommand::LoadBlocked
+            | UiCommand::SetPrivacy { .. }
+            | UiCommand::Set2fa { .. }
+            | UiCommand::Confirm2faEmail { .. }
+            | UiCommand::Change2fa { .. }
+            | UiCommand::Remove2fa { .. }
+            | UiCommand::OpenComments { .. }
             | UiCommand::CloseComments { .. }
             | UiCommand::LoadOlderComments { .. }
             | UiCommand::SendComment { .. }
@@ -1858,6 +1935,22 @@ async fn demo_flow(
             })
             .collect(),
     ));
+    let mut demo_user_settings = max_proto::schema::types::UserSettings {
+        search_by_phone: Some(max_core::security::ACCESS_ALL.to_string()),
+        incoming_call: Some(max_core::security::ACCESS_ALL.to_string()),
+        chats_invite: Some(max_core::security::ACCESS_ALL.to_string()),
+        phone_number_privacy: Some(max_core::security::ACCESS_CONTACTS.to_string()),
+        hidden: Some(false),
+        content_level_access: Some(false),
+        safe_mode: Some(false),
+        family_protection: Some("OFF".to_string()),
+        ..Default::default()
+    };
+    let _ = ui.send(UiEvent::UserSettings(demo_user_settings.clone()));
+    let mut demo_2fa = (false, None::<String>, None::<String>);
+    let mut demo_pending_email: Option<(String, Option<String>, String)> = None;
+    let mut demo_blocked: Vec<i64> = vec![101];
+    let _ = ui.send(UiEvent::BlockedContacts(demo_blocked.clone()));
     if walk {
         tokio::time::sleep(Duration::from_millis(800)).await;
         let _ = ui.send(UiEvent::History {
@@ -1910,6 +2003,124 @@ async fn demo_flow(
                     has_more: true,
                 });
             }
+            UiCommand::LoadSecuritySettings => {
+                let _ = ui.send(UiEvent::UserSettings(demo_user_settings.clone()));
+                let _ = ui.send(UiEvent::TwoFactorStatus {
+                    enabled: demo_2fa.0,
+                    hint: demo_2fa.1.clone(),
+                    email: demo_2fa.2.clone(),
+                });
+            }
+            UiCommand::LoadBlocked => {
+                let _ = ui.send(UiEvent::BlockedContacts(demo_blocked.clone()));
+            }
+            UiCommand::SetPrivacy { patch } => {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                patch.apply_to(&mut demo_user_settings);
+                let _ = ui.send(UiEvent::UserSettings(demo_user_settings.clone()));
+            }
+            UiCommand::SetContactBlocked {
+                contact_id,
+                blocked,
+            } => {
+                if blocked {
+                    if !demo_blocked.contains(&contact_id) {
+                        demo_blocked.push(contact_id);
+                    }
+                } else {
+                    demo_blocked.retain(|id| *id != contact_id);
+                }
+                let _ = ui.send(UiEvent::ContactBlocked {
+                    contact_id,
+                    blocked,
+                });
+                let _ = ui.send(UiEvent::BlockedContacts(demo_blocked.clone()));
+            }
+            UiCommand::Set2fa {
+                password,
+                hint,
+                email,
+            } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let clean_hint = hint.filter(|s| !s.trim().is_empty());
+                let clean_email = email
+                    .map(|e| e.trim().to_string())
+                    .filter(|e| !e.is_empty());
+                if password.is_empty() {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Пароль не может быть пустым".into(),
+                    });
+                } else if let Some(mail) = clean_email {
+                    demo_pending_email = Some((password, clean_hint, mail));
+                    let _ = ui.send(UiEvent::TwoFactorEmailCode { code_length: 6 });
+                } else {
+                    demo_2fa = (true, clean_hint, None);
+                    let _ = ui.send(UiEvent::TwoFactorDone {
+                        enabled: true,
+                        hint: demo_2fa.1.clone(),
+                        email: None,
+                    });
+                }
+            }
+            UiCommand::Confirm2faEmail { code } => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if code.trim().len() >= 4 {
+                    if let Some((_, hint, email)) = demo_pending_email.take() {
+                        demo_2fa = (true, hint.clone(), Some(email.clone()));
+                        let _ = ui.send(UiEvent::TwoFactorDone {
+                            enabled: true,
+                            hint,
+                            email: Some(email),
+                        });
+                    } else {
+                        let _ = ui.send(UiEvent::TwoFactorFailed {
+                            error: "Сессия подтверждения истекла — начните заново".into(),
+                        });
+                    }
+                } else {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Неверный код из письма (в демо подойдут 4 знака и больше)".into(),
+                    });
+                }
+            }
+            UiCommand::Change2fa {
+                old_password,
+                new_password,
+            } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if old_password == "0000" {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Неверный текущий пароль".into(),
+                    });
+                } else if new_password.is_empty() {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Новый пароль пустой".into(),
+                    });
+                } else {
+                    demo_2fa.0 = true;
+                    let _ = ui.send(UiEvent::TwoFactorDone {
+                        enabled: true,
+                        hint: demo_2fa.1.clone(),
+                        email: demo_2fa.2.clone(),
+                    });
+                }
+            }
+            UiCommand::Remove2fa { password } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if password == "0000" || password.is_empty() {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Неверный пароль".into(),
+                    });
+                } else {
+                    demo_2fa = (false, None, None);
+                    let _ = ui.send(UiEvent::TwoFactorDone {
+                        enabled: false,
+                        hint: None,
+                        email: None,
+                    });
+                }
+            }
+
             UiCommand::OpenComments { chat_id, post_id } => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let list = demo_comments
@@ -2062,7 +2273,6 @@ async fn demo_flow(
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
             UiCommand::CreateContact { .. } => {}
-            UiCommand::SetContactBlocked { .. } => {}
             UiCommand::RenameChat { .. } => {}
             UiCommand::CreateGroup { .. } => {}
             UiCommand::SearchServer { .. } => {}
@@ -3088,6 +3298,9 @@ async fn run_logged_in(
     // files and must not open a hundred sockets at once.
     let lottie_downloads = Arc::new(tokio::sync::Semaphore::new(4));
     let settings_hash = Arc::new(Mutex::new(String::new()));
+    let user_settings_slot =
+        Arc::new(Mutex::new(max_proto::schema::types::UserSettings::default()));
+    let pending_2fa_email: Arc<Mutex<Option<Pending2faEmail>>> = Arc::new(Mutex::new(None));
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -3100,6 +3313,21 @@ async fn run_logged_in(
                         *settings_hash
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = login.config.hash.clone();
+                        let initial_user_settings = login.config.user.clone().unwrap_or_default();
+                        *user_settings_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = initial_user_settings.clone();
+                        let _ = ui.send(UiEvent::UserSettings(initial_user_settings));
+                        let enabled_2fa = login
+                            .profile
+                            .profile_options
+                            .as_ref()
+                            .is_some_and(|o| o.contains(&max_core::security::PROFILE_OPT_2FA));
+                        let _ = ui.send(UiEvent::TwoFactorStatus {
+                            enabled: enabled_2fa,
+                            hint: None,
+                            email: None,
+                        });
                         *names.write().unwrap_or_else(PoisonError::into_inner) = Names::from_login(&login);
                         let _ = ui.send(UiEvent::OwnProfile(own_profile_from_contact(
                             &login.profile.contact,
@@ -3175,6 +3403,19 @@ async fn run_logged_in(
                         continue;
                     }
                     CoreEvent::Push(push) => {
+                        if push.header.opcode() == Some(max_proto::Opcode::ConfigChange) {
+                            let decoded: Result<max_proto::schema::packets::events::config_change_data::Payload, _> = push.decode();
+                            if let Ok(payload) = decoded {
+                                if !payload.config.hash.is_empty() {
+                                    *settings_hash.lock().unwrap_or_else(PoisonError::into_inner) = payload.config.hash;
+                                }
+                                if let Some(u) = payload.config.user {
+                                    *user_settings_slot.lock().unwrap_or_else(PoisonError::into_inner) = u.clone();
+                                    let _ = ui.send(UiEvent::UserSettings(u));
+                                }
+                            }
+                            continue;
+                        }
                         let Some(event) = max_core::events::decode(&push) else { continue };
                         let names = names.read().unwrap_or_else(PoisonError::into_inner);
                         match names.ui_event(event) {
@@ -4061,6 +4302,217 @@ async fn run_logged_in(
                                 }
                                 Ok(_) => {}
                                 Err(e) => crate::trace::note(&format!("comments info failed: {e}")),
+                            }
+                        });
+                    }
+                    UiCommand::LoadSecuritySettings => {
+                        let current_user = user_settings_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        let _ = ui.send(UiEvent::UserSettings(current_user));
+                        let handle = handle.clone();
+                        let ui = ui.clone();
+                        tokio::spawn(async move {
+                            if let Ok(t) = handle.transport()
+                                && let Ok(details) = max_core::security::two_factor_details(&t).await
+                            {
+                                let _ = ui.send(UiEvent::TwoFactorStatus {
+                                    enabled: details.enabled,
+                                    hint: details.hint,
+                                    email: details.email,
+                                });
+                            }
+                        });
+                    }
+                    UiCommand::LoadBlocked => {
+                        let handle = handle.clone();
+                        let ui = ui.clone();
+                        tokio::spawn(async move {
+                            if let Ok(t) = handle.transport()
+                                && let Ok(ids) = max_core::contacts::blocked(&t).await
+                            {
+                                let _ = ui.send(UiEvent::BlockedContacts(ids));
+                            }
+                        });
+                    }
+                    UiCommand::SetPrivacy { patch } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        let (hash_slot, settings_slot) = (settings_hash.clone(), user_settings_slot.clone());
+                        tokio::spawn(async move {
+                            let hash = settings_hash_now(&hash_slot);
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::write_privacy(&t, &hash, &patch).await
+                            }
+                            .await;
+                            match result {
+                                Ok((stored_user, next_hash)) => {
+                                    remember_hash(&hash_slot, next_hash);
+                                    let mut guard = settings_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                    match stored_user {
+                                        Some(u) => *guard = u,
+                                        None => patch.apply_to(&mut guard),
+                                    }
+                                    let _ = ui.send(UiEvent::UserSettings(guard.clone()));
+                                }
+                                Err(e) => {
+                                    let current = settings_slot
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .clone();
+                                    let _ = ui.send(UiEvent::PrivacySettingFailed {
+                                        error: format!("Не удалось сохранить настройку: {}", message(&e)),
+                                        settings: current,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Set2fa { password, hint, email } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        let pending_slot = pending_2fa_email.clone();
+                        *pending_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        tokio::spawn(async move {
+                            let clean_hint = hint.filter(|s| !s.trim().is_empty());
+                            let clean_email = email.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
+                            let result: Result<Option<i32>, CoreError> = async {
+                                let t = handle.transport()?;
+                                let track_id = max_core::security::create_auth_track(&t).await?;
+                                max_core::security::prepare_new_password(
+                                    &t,
+                                    &track_id,
+                                    &password,
+                                    clean_hint.as_deref(),
+                                )
+                                .await?;
+                                if let Some(mail) = &clean_email {
+                                    let code_length = max_core::security::request_email_code(
+                                        &t, &track_id, mail,
+                                    )
+                                    .await?;
+                                    *pending_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        Some(Pending2faEmail {
+                                            track_id,
+                                            password: password.clone(),
+                                            hint: clean_hint.clone(),
+                                            email: mail.clone(),
+                                        });
+                                    Ok(Some(code_length))
+                                } else {
+                                    max_core::security::commit_set_password(
+                                        &t,
+                                        &track_id,
+                                        &password,
+                                        clean_hint.as_deref(),
+                                        false,
+                                    )
+                                    .await?;
+                                    Ok(None)
+                                }
+                            }
+                            .await;
+                            match result {
+                                Ok(Some(code_length)) => {
+                                    let _ = ui.send(UiEvent::TwoFactorEmailCode { code_length });
+                                }
+                                Ok(None) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: true,
+                                        hint: clean_hint,
+                                        email: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    *pending_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Confirm2faEmail { code } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        let op = pending_2fa_email
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
+                        tokio::spawn(async move {
+                            let Some(op) = op else {
+                                let _ = ui.send(UiEvent::TwoFactorFailed {
+                                    error: "Сессия подтверждения истекла — начните заново".into(),
+                                });
+                                return;
+                            };
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::check_email_code(&t, &op.track_id, &code).await?;
+                                max_core::security::commit_set_password(
+                                    &t,
+                                    &op.track_id,
+                                    &op.password,
+                                    op.hint.as_deref(),
+                                    true,
+                                )
+                                .await?;
+                                Ok::<_, CoreError>(())
+                            }
+                            .await;
+                            match result {
+                                Ok(()) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: true,
+                                        hint: op.hint,
+                                        email: Some(op.email),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Change2fa { old_password, new_password } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::change_password(&t, &old_password, &new_password).await?;
+                                Ok::<_, CoreError>(max_core::security::two_factor_details(&t).await.ok())
+                            }
+                            .await;
+                            match result {
+                                Ok(details) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: true,
+                                        hint: details.as_ref().and_then(|d| d.hint.clone()),
+                                        email: details.as_ref().and_then(|d| d.email.clone()),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Remove2fa { password } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::remove_2fa(&t, &password).await
+                            }
+                            .await;
+                            match result {
+                                Ok(()) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: false,
+                                        hint: None,
+                                        email: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
+                                }
                             }
                         });
                     }

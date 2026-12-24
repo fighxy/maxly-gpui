@@ -628,6 +628,214 @@ struct FoundMessage {
     message: MessageRow,
 }
 
+/// Static parts of one navigation row on the Security page.
+struct SecRowSpec {
+    id: &'static str,
+    icon: Option<Lucide>,
+    label: &'static str,
+    subtitle: Option<String>,
+    value: Option<String>,
+    warn_badge: bool,
+}
+
+/// Dialog open on the Security settings page.
+enum SecurityDialog {
+    TwoFactor,
+    PrivacyChoice(PrivacyField),
+    Blacklist,
+    FamilyProtection,
+}
+
+/// Tab of the 2FA dialog when a cloud password is already enabled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TwoFactorTab {
+    Change,
+    Remove,
+}
+
+/// One clickable privacy row on the Security page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivacyField {
+    SearchByPhone,
+    IncomingCall,
+    ChatsInvite,
+    ContentLevel,
+    OnlineStatus,
+    PhoneNumber,
+}
+
+impl PrivacyField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SearchByPhone => "Найти меня по номеру",
+            Self::IncomingCall => "Позвонить",
+            Self::ChatsInvite => "Пригласить в чат",
+            Self::ContentLevel => "Показывать контент",
+            Self::OnlineStatus => "Видеть статус «в сети»",
+            Self::PhoneNumber => "Видеть мой номер",
+        }
+    }
+
+    fn current_label(self, s: &max_proto::schema::types::UserSettings) -> String {
+        use max_core::security::privacy_access_label;
+        match self {
+            Self::SearchByPhone => match s.search_by_phone.as_deref() {
+                Some(v) => privacy_access_label(Some(v)),
+                None if s.find_by_phone == Some(false) => "могут контакты".to_string(),
+                _ => privacy_access_label(Some(max_core::security::ACCESS_ALL)),
+            },
+            Self::IncomingCall => privacy_access_label(s.incoming_call.as_deref()),
+            Self::ChatsInvite => privacy_access_label(s.chats_invite.as_deref()),
+            Self::PhoneNumber => privacy_access_label(s.phone_number_privacy.as_deref()),
+            Self::ContentLevel => {
+                if s.content_level_access.unwrap_or(false) {
+                    "безопасный".to_string()
+                } else {
+                    "весь".to_string()
+                }
+            }
+            Self::OnlineStatus => {
+                if s.hidden.unwrap_or(false) {
+                    "никто".to_string()
+                } else {
+                    "контакты".to_string()
+                }
+            }
+        }
+    }
+
+    /// Options of the choice sheet: `(label, partial patch)` pairs.
+    fn choices(self) -> Vec<(&'static str, max_core::security::PrivacyPatch)> {
+        use max_core::security::{ACCESS_ALL, ACCESS_CONTACTS, ACCESS_NONE, PrivacyPatch};
+        match self {
+            Self::SearchByPhone => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        search_by_phone: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        search_by_phone: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        search_by_phone: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::IncomingCall => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        incoming_call: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        incoming_call: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        incoming_call: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::ChatsInvite => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        chats_invite: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        chats_invite: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        chats_invite: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::PhoneNumber => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        phone_number_privacy: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        phone_number_privacy: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        phone_number_privacy: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::ContentLevel => vec![
+                (
+                    "весь",
+                    PrivacyPatch {
+                        content_level_access: Some(false),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "безопасный",
+                    PrivacyPatch {
+                        content_level_access: Some(true),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::OnlineStatus => vec![
+                (
+                    "контакты",
+                    PrivacyPatch {
+                        hidden: Some(false),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        }
+    }
+}
+
 /// State of the channel-post comments overlay while it is open.
 struct CommentsView {
     chat_id: i64,
@@ -685,6 +893,33 @@ pub struct AppView {
     comment_input: Entity<InputState>,
     /// Set `comment_input` text on the next render (window access happens there).
     pending_comment_input: Option<String>,
+    /// Account privacy settings snapshot (`UserSettings` from login / CONFIG / pushes).
+    user_settings: max_proto::schema::types::UserSettings,
+    /// Cloud 2FA password status shown on the Security page.
+    two_factor_enabled: bool,
+    two_factor_hint: Option<String>,
+    two_factor_email: Option<String>,
+    /// Ids of blocked users (for the blacklist screen).
+    blocked_ids: std::collections::HashSet<i64>,
+    /// Modal dialog open over the Security settings page.
+    security_dialog: Option<SecurityDialog>,
+    security_focus: FocusHandle,
+    /// Selected tab inside the 2FA dialog when password is on.
+    two_factor_tab: TwoFactorTab,
+    /// A security operation (2FA write or privacy write) is in flight.
+    security_busy: bool,
+    /// Error line inside a security dialog.
+    security_error: Option<String>,
+    /// Whether the 2FA dialog is waiting for the emailed verification code.
+    two_factor_email_step: bool,
+    /// Clear security dialog inputs on the next render.
+    pending_security_input_clear: bool,
+    sec_pass_old: Entity<InputState>,
+    sec_pass_new: Entity<InputState>,
+    sec_pass_repeat: Entity<InputState>,
+    sec_pass_hint: Entity<InputState>,
+    sec_email: Entity<InputState>,
+    sec_email_code: Entity<InputState>,
     /// Last/current floating toast and its visibility (kept for fade-out animation).
     toast: Option<ToastNotice>,
     toast_open: bool,
@@ -967,6 +1202,27 @@ impl AppView {
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Написать комментарий…"));
+        let sec_pass_old = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Текущий пароль")
+                .masked(true)
+        });
+        let sec_pass_new = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Новый пароль")
+                .masked(true)
+        });
+        let sec_pass_repeat = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Повторите новый пароль")
+                .masked(true)
+        });
+        let sec_pass_hint =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Подсказка (необязательно)"));
+        let sec_email = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Почта для восстановления (необязательно)")
+        });
+        let sec_email_code = cx.new(|cx| InputState::new(window, cx).placeholder("Код из письма"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Найти"));
         let chat_search = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск в чате"));
         let profile_first = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
@@ -1165,6 +1421,12 @@ impl AppView {
             password,
             composer,
             comment_input,
+            sec_pass_old,
+            sec_pass_new,
+            sec_pass_repeat,
+            sec_pass_hint,
+            sec_email,
+            sec_email_code,
             search,
             search_open: false,
             server_search: None,
@@ -1210,6 +1472,18 @@ impl AppView {
             comments: None,
             comments_gen: 0,
             pending_comment_input: None,
+            user_settings: Default::default(),
+            two_factor_enabled: false,
+            two_factor_hint: None,
+            two_factor_email: None,
+            blocked_ids: std::collections::HashSet::new(),
+            security_dialog: None,
+            security_focus: cx.focus_handle(),
+            two_factor_tab: TwoFactorTab::Change,
+            security_busy: false,
+            security_error: None,
+            two_factor_email_step: false,
+            pending_security_input_clear: false,
             toast: None,
             toast_open: false,
             toast_gen: 0,
@@ -1506,6 +1780,60 @@ impl AppView {
                     self.invalidate_read_check();
                 }
             }
+            UiEvent::UserSettings(settings) => {
+                self.user_settings = settings;
+                cx.notify();
+            }
+            UiEvent::TwoFactorStatus {
+                enabled,
+                hint,
+                email,
+            } => {
+                self.two_factor_enabled = enabled;
+                self.two_factor_hint = hint;
+                self.two_factor_email = email;
+                cx.notify();
+            }
+            UiEvent::TwoFactorEmailCode { code_length } => {
+                self.security_busy = false;
+                self.two_factor_email_step = true;
+                self.security_error = None;
+                self.show_toast(format!("Код отправлен на почту ({code_length} знаков)"), cx);
+                cx.notify();
+            }
+            UiEvent::TwoFactorDone {
+                enabled,
+                hint,
+                email,
+            } => {
+                self.two_factor_enabled = enabled;
+                self.two_factor_hint = hint;
+                self.two_factor_email = email;
+                self.security_dialog = None;
+                self.security_busy = false;
+                self.two_factor_email_step = false;
+                self.security_error = None;
+                self.pending_security_input_clear = true;
+                self.show_toast(
+                    if enabled {
+                        "Пароль для входа сохранён".into()
+                    } else {
+                        "Пароль для входа отключён".into()
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            UiEvent::TwoFactorFailed { error } => {
+                self.security_busy = false;
+                self.security_error = Some(error);
+                cx.notify();
+            }
+            UiEvent::PrivacySettingFailed { error, settings } => {
+                self.user_settings = settings;
+                self.show_toast(error, cx);
+                cx.notify();
+            }
             UiEvent::CommentsLoaded {
                 chat_id,
                 post_id,
@@ -1784,6 +2112,8 @@ impl AppView {
             UiEvent::LoggedOut => {
                 self.viewer = None;
                 self.comments = None;
+                self.security_dialog = None;
+                self.blocked_ids.clear();
                 self.pending_comment_input = None;
                 self.video = None;
                 self.video_pending = None;
@@ -2158,6 +2488,7 @@ impl AppView {
                 for contact in &mut self.contacts {
                     contact.blocked = ids.contains(&contact.id);
                 }
+                self.blocked_ids = ids.into_iter().collect();
             }
             UiEvent::ContactBlocked {
                 contact_id,
@@ -2165,6 +2496,11 @@ impl AppView {
             } => {
                 if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == contact_id) {
                     contact.blocked = blocked;
+                }
+                if blocked {
+                    self.blocked_ids.insert(contact_id);
+                } else {
+                    self.blocked_ids.remove(&contact_id);
                 }
             }
             UiEvent::PhoneFound {
@@ -4992,6 +5328,9 @@ impl AppView {
             SettingsPage::Data => {
                 let _ = self.commands.send(UiCommand::CacheStats);
             }
+            SettingsPage::Security => {
+                let _ = self.commands.send(UiCommand::LoadSecuritySettings);
+            }
             _ => {}
         }
         cx.notify();
@@ -5765,67 +6104,876 @@ impl AppView {
         )
     }
 
-    /// Security notes; the actual password/2FA settings live in the official client.
-    fn render_security(&self, cx: &mut Context<Self>) -> Div {
-        let ui = self.ui;
+    fn sec_card(rows: Vec<AnyElement>, cx: &App) -> AnyElement {
+        let border = cx.theme().border;
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(14.))
+            .bg(cx.theme().background)
+            .overflow_hidden();
+        for (i, row) in rows.into_iter().enumerate() {
+            if i > 0 {
+                card = card.child(div().h(px(1.)).mx_4().bg(border.opacity(0.6)));
+            }
+            card = card.child(row);
+        }
+        card.into_any_element()
+    }
+
+    fn sec_nav_row(
+        spec: SecRowSpec,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let SecRowSpec {
+            id,
+            icon,
+            label,
+            subtitle,
+            value,
+            warn_badge,
+        } = spec;
         let muted = cx.theme().muted_foreground;
-        let line = |text: &str| {
+        let fg = cx.theme().foreground;
+        let hover = fg.opacity(0.05);
+        div()
+            .id(id)
+            .w_full()
+            .px(px(16.))
+            .py(px(12.))
+            .cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .when_some(icon, |this, icon| {
+                        this.child(Icon::new(icon).size(px(20.)).text_color(muted))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().text_color(fg).child(label))
+                            .when_some(subtitle, |this, st| {
+                                this.child(div().text_xs().text_color(muted).child(st))
+                            }),
+                    )
+                    .when_some(value, |this, val| {
+                        this.child(div().text_sm().text_color(muted).child(val))
+                    })
+                    .when(warn_badge, |this| {
+                        this.child(
+                            div()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(cx.theme().danger)
+                                .text_color(gpui_kit::white())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .child("!"),
+                        )
+                    })
+                    .child(
+                        Icon::new(Lucide::ChevronRight)
+                            .size(px(18.))
+                            .text_color(muted),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn clear_security_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.sec_pass_old,
+            &self.sec_pass_new,
+            &self.sec_pass_repeat,
+            &self.sec_pass_hint,
+            &self.sec_email,
+            &self.sec_email_code,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn open_two_factor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.security_focus.focus(window, cx);
+        self.clear_security_inputs(window, cx);
+        self.security_dialog = Some(SecurityDialog::TwoFactor);
+        self.two_factor_tab = TwoFactorTab::Change;
+        self.security_busy = false;
+        self.security_error = None;
+        self.two_factor_email_step = false;
+        let _ = self.commands.send(UiCommand::LoadSecuritySettings);
+        cx.notify();
+    }
+
+    fn close_security_dialog(&mut self, cx: &mut Context<Self>) {
+        self.security_dialog = None;
+        self.security_busy = false;
+        self.security_error = None;
+        self.two_factor_email_step = false;
+        self.pending_security_input_clear = true;
+        cx.notify();
+    }
+
+    fn submit_two_factor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.security_busy {
+            return;
+        }
+        self.security_error = None;
+        if self.two_factor_email_step {
+            let code = self.sec_email_code.read(cx).value().trim().to_string();
+            if code.is_empty() {
+                self.security_error = Some("Введите код из письма".into());
+            } else {
+                self.security_busy = true;
+                let _ = self.commands.send(UiCommand::Confirm2faEmail { code });
+            }
+            cx.notify();
+            return;
+        }
+        if !self.two_factor_enabled {
+            let password = self.sec_pass_new.read(cx).value().trim().to_string();
+            let repeat = self.sec_pass_repeat.read(cx).value().trim().to_string();
+            let hint = self.sec_pass_hint.read(cx).value().trim().to_string();
+            let email = self.sec_email.read(cx).value().trim().to_string();
+            if password.is_empty() {
+                self.security_error = Some("Введите новый пароль".into());
+            } else if password != repeat {
+                self.security_error = Some("Пароли не совпадают".into());
+            } else if !email.is_empty() && !email.contains('@') {
+                self.security_error = Some("Проверьте адрес почты".into());
+            } else {
+                self.security_busy = true;
+                let _ = self.commands.send(UiCommand::Set2fa {
+                    password,
+                    hint: (!hint.is_empty()).then_some(hint),
+                    email: (!email.is_empty()).then_some(email),
+                });
+            }
+            cx.notify();
+            return;
+        }
+        match self.two_factor_tab {
+            TwoFactorTab::Change => {
+                let old_password = self.sec_pass_old.read(cx).value().to_string();
+                let new_password = self.sec_pass_new.read(cx).value().trim().to_string();
+                let repeat = self.sec_pass_repeat.read(cx).value().trim().to_string();
+                if old_password.is_empty() {
+                    self.security_error = Some("Введите текущий пароль".into());
+                } else if new_password.is_empty() {
+                    self.security_error = Some("Введите новый пароль".into());
+                } else if new_password != repeat {
+                    self.security_error = Some("Новые пароли не совпадают".into());
+                } else {
+                    self.security_busy = true;
+                    let _ = self.commands.send(UiCommand::Change2fa {
+                        old_password,
+                        new_password,
+                    });
+                }
+            }
+            TwoFactorTab::Remove => {
+                let password = self.sec_pass_old.read(cx).value().to_string();
+                if password.is_empty() {
+                    self.security_error = Some("Введите текущий пароль для подтверждения".into());
+                } else {
+                    self.security_busy = true;
+                    let _ = self.commands.send(UiCommand::Remove2fa { password });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn security_input(input: &Entity<InputState>) -> Div {
+        div().w_full().child(Input::new(input))
+    }
+
+    fn security_error_view(&self, cx: &App) -> Option<AnyElement> {
+        self.security_error.as_ref().map(|err| {
+            div()
+                .w_full()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(err.clone())
+                .into_any_element()
+        })
+    }
+
+    fn security_two_factor_body(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let muted = cx.theme().muted_foreground;
+        let busy = self.security_busy;
+        let mut out: Vec<AnyElement> = Vec::new();
+
+        if self.two_factor_email_step {
+            out.push(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Письмо с кодом отправлено. Введите код ниже, чтобы завершить включение пароля.")
+                    .into_any_element(),
+            );
+            out.push(Self::security_input(&self.sec_email_code).into_any_element());
+            if let Some(err) = self.security_error_view(cx) {
+                out.push(err);
+            }
+            out.push(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("sec-2fa-cancel-code")
+                            .ghost()
+                            .label("Назад")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.two_factor_email_step = false;
+                                this.security_error = None;
+                                this.clear_security_inputs(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sec-2fa-confirm-code")
+                            .primary()
+                            .label(if busy {
+                                "Проверка…"
+                            } else {
+                                "Подтвердить и включить"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_two_factor(window, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+            return out;
+        }
+
+        if !self.two_factor_enabled {
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Облачный пароль защищает вход на новых устройствах в дополнение к коду из SMS или QR.")
+                    .into_any_element(),
+            );
+            out.push(Self::security_input(&self.sec_pass_new).into_any_element());
+            out.push(Self::security_input(&self.sec_pass_repeat).into_any_element());
+            out.push(Self::security_input(&self.sec_pass_hint).into_any_element());
+            out.push(Self::security_input(&self.sec_email).into_any_element());
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Если указать почту, сервер отправит на неё код подтверждения перед включением.")
+                    .into_any_element(),
+            );
+            if let Some(err) = self.security_error_view(cx) {
+                out.push(err);
+            }
+            out.push(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("sec-2fa-close")
+                            .ghost()
+                            .label("Отмена")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_security_dialog(cx))),
+                    )
+                    .child(
+                        Button::new("sec-2fa-enable")
+                            .primary()
+                            .label(if busy {
+                                "Сохранение…"
+                            } else {
+                                "Включить"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_two_factor(window, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+            return out;
+        }
+
+        let mut status = "Пароль включён.".to_string();
+        if let Some(h) = &self.two_factor_hint {
+            status.push_str(&format!("\nПодсказка: {h}"));
+        }
+        if let Some(e) = &self.two_factor_email {
+            status.push_str(&format!("\nПочта для восстановления: {e}"));
+        }
+        out.push(
             div()
                 .text_sm()
                 .text_color(muted)
-                .child(text.to_string())
-                .into_any_element()
+                .child(status)
+                .into_any_element(),
+        );
+        let tab = self.two_factor_tab;
+        out.push(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("sec-tab-change")
+                        .outline()
+                        .when(tab == TwoFactorTab::Change, |b| b.primary())
+                        .small()
+                        .label("Сменить пароль")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.two_factor_tab = TwoFactorTab::Change;
+                            this.security_error = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("sec-tab-remove")
+                        .outline()
+                        .when(tab == TwoFactorTab::Remove, |b| b.danger())
+                        .small()
+                        .label("Отключить")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.two_factor_tab = TwoFactorTab::Remove;
+                            this.security_error = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+
+        match tab {
+            TwoFactorTab::Change => {
+                out.push(Self::security_input(&self.sec_pass_old).into_any_element());
+                out.push(Self::security_input(&self.sec_pass_new).into_any_element());
+                out.push(Self::security_input(&self.sec_pass_repeat).into_any_element());
+                if let Some(err) = self.security_error_view(cx) {
+                    out.push(err);
+                }
+                out.push(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            Button::new("sec-2fa-change")
+                                .primary()
+                                .label(if busy {
+                                    "Сохранение…"
+                                } else {
+                                    "Сохранить пароль"
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_two_factor(window, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            TwoFactorTab::Remove => {
+                out.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Введите текущий пароль, чтобы отключить двухфакторную защиту аккаунта.")
+                        .into_any_element(),
+                );
+                out.push(Self::security_input(&self.sec_pass_old).into_any_element());
+                if let Some(err) = self.security_error_view(cx) {
+                    out.push(err);
+                }
+                out.push(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            Button::new("sec-2fa-remove")
+                                .danger()
+                                .label(if busy {
+                                    "Отключение…"
+                                } else {
+                                    "Отключить пароль"
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_two_factor(window, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    fn render_security_overlay(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.security_dialog.as_ref()?;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+
+        let card: AnyElement = match dialog {
+            SecurityDialog::PrivacyChoice(field) => {
+                let field = *field;
+                let current = field.current_label(&self.user_settings);
+                let mut list = v_flex().w_full().gap_1();
+                for (i, (label, patch)) in field.choices().into_iter().enumerate() {
+                    let selected = current == label;
+                    let patch_for_click = patch.clone();
+                    list = list.child(
+                        div()
+                            .id(("sec-privacy-opt", i as u64))
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(gpui_kit::black().opacity(0.05)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                patch_for_click.apply_to(&mut this.user_settings);
+                                let patch_to_send = patch_for_click.clone();
+                                let _ = this.commands.send(UiCommand::SetPrivacy {
+                                    patch: patch_to_send,
+                                });
+                                this.close_security_dialog(cx);
+                            }))
+                            .child(div().text_sm().child(label.to_string()))
+                            .child(if selected {
+                                Icon::new(Lucide::Check)
+                                    .size(px(18.))
+                                    .text_color(cx.theme().primary)
+                                    .into_any_element()
+                            } else {
+                                div().w(px(18.)).into_any_element()
+                            }),
+                    );
+                }
+                v_flex()
+                    .id("security-privacy-dialog")
+                    .w(px(400.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_lg().font_semibold().child(field.label()))
+                    .child(list)
+                    .into_any_element()
+            }
+            SecurityDialog::FamilyProtection => {
+                let status = crate::format::family_protection_label(
+                    self.user_settings.family_protection.as_deref(),
+                );
+                v_flex()
+                    .id("security-family-dialog")
+                    .w(px(440.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_lg().font_semibold().child("Семейная защита"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("Текущий статус на аккаунте: {status}.")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Семейная защита подключает родительский контроль и управление доступом для близких. Включение, приглашение участников и расписание настраиваются через официальное мобильное приложение или бота семейной защиты — сервер не принимает их переключение с десктопного профиля. Статус здесь обновляется синхронно с сервером."),
+                    )
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            Button::new("security-family-ok")
+                                .primary()
+                                .label("Понятно")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_security_dialog(cx)
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            SecurityDialog::Blacklist => {
+                let mut ids: Vec<i64> = self.blocked_ids.iter().copied().collect();
+                ids.sort_unstable();
+                let mut list = v_flex().w_full().gap_2();
+                if ids.is_empty() {
+                    list = list.child(
+                        div()
+                            .py_6()
+                            .text_center()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Чёрный список пуст"),
+                    );
+                } else {
+                    for id in ids {
+                        let name = self
+                            .contacts
+                            .iter()
+                            .find(|c| c.id == id)
+                            .map(|c| c.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| format!("Пользователь {id}"));
+                        let first = name.chars().next().unwrap_or('?').to_string();
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(34.))
+                                                .h(px(34.))
+                                                .rounded_full()
+                                                .bg(cx.theme().primary.opacity(0.15))
+                                                .text_color(cx.theme().primary)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .child(first),
+                                        )
+                                        .child(div().text_sm().truncate().child(name)),
+                                )
+                                .child(
+                                    Button::new(("unblock-user", id as u64))
+                                        .outline()
+                                        .small()
+                                        .label("Разблокировать")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.security_focus.focus(window, cx);
+                                            let _ =
+                                                this.commands.send(UiCommand::SetContactBlocked {
+                                                    contact_id: id,
+                                                    blocked: false,
+                                                });
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                v_flex()
+                    .id("security-blacklist-dialog")
+                    .w(px(480.))
+                    .max_h(px(540.))
+                    .p_5()
+                    .gap_4()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_lg().font_semibold().child("Чёрный список"))
+                            .child(
+                                Button::new("blacklist-close")
+                                    .ghost()
+                                    .small()
+                                    .label("Закрыть")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_security_dialog(cx)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("blacklist-scroll")
+                            .w_full()
+                            .max_h(px(420.))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .into_any_element()
+            }
+            SecurityDialog::TwoFactor => {
+                let rows = self.security_two_factor_body(cx);
+                v_flex()
+                    .id("security-2fa-dialog")
+                    .w(px(460.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_lg().font_semibold().child("Пароль для входа"))
+                            .child(
+                                Button::new("two-factor-close")
+                                    .ghost()
+                                    .small()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .tooltip("Закрыть")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_security_dialog(cx)
+                                        }),
+                                    )
+                                    .child(Icon::new(Lucide::X).size(px(18.))),
+                            ),
+                    )
+                    .children(rows)
+                    .into_any_element()
+            }
         };
+
+        Some(
+            div()
+                .id("security-dialog-backdrop")
+                .track_focus(&self.security_focus)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::black().opacity(0.38))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        this.close_security_dialog(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_security_dialog(cx);
+                }))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Cloud password (2FA) status row, privacy options, information visibility and blacklist.
+    fn render_security(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let us = &self.user_settings;
+        let two_factor_sub = if self.two_factor_enabled {
+            "Включён".to_string()
+        } else {
+            "Отключён".to_string()
+        };
+        let safe_mode = us.safe_mode.unwrap_or(false);
+        let family_sub = crate::format::family_protection_label(us.family_protection.as_deref());
+
+        let card_pass = Self::sec_card(
+            vec![Self::sec_nav_row(
+                SecRowSpec {
+                    id: "sec-2fa",
+                    icon: Some(Lucide::KeyRound),
+                    label: "Пароль для входа",
+                    subtitle: Some(two_factor_sub),
+                    value: None,
+                    warn_badge: !self.two_factor_enabled,
+                },
+                cx,
+                |this, window, cx| this.open_two_factor_dialog(window, cx),
+            )],
+            cx,
+        );
+        let card_family = Self::sec_card(
+            vec![Self::sec_nav_row(
+                SecRowSpec {
+                    id: "sec-family",
+                    icon: Some(Lucide::ShieldCheck),
+                    label: "Семейная защита",
+                    subtitle: Some(family_sub),
+                    value: None,
+                    warn_badge: false,
+                },
+                cx,
+                |this, window, cx| {
+                    this.security_focus.focus(window, cx);
+                    this.security_dialog = Some(SecurityDialog::FamilyProtection);
+                    cx.notify();
+                },
+            )],
+            cx,
+        );
+
+        // Grouped main privacy card: safe mode switch + 4 access settings with dividers.
+        let safe_mode_row = h_flex()
+            .w_full()
+            .px(px(16.))
+            .py(px(10.))
+            .items_center()
+            .gap_3()
+            .child(Icon::new(Lucide::Lock).size(px(20.)).text_color(muted))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().font_medium().child("Безопасный режим"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Доступно только в мобильном приложении"),
+                    ),
+            )
+            .child(
+                Switch::new("security-safe-mode")
+                    .checked(safe_mode)
+                    .disabled(true)
+                    .on_click(|_, _, _| {}),
+            )
+            .into_any_element();
+        let privacy_row = |field: PrivacyField, id: &'static str, cx: &mut Context<Self>| {
+            let value = field.current_label(&self.user_settings);
+            Self::sec_nav_row(
+                SecRowSpec {
+                    id,
+                    icon: None,
+                    label: field.label(),
+                    subtitle: None,
+                    value: Some(value),
+                    warn_badge: false,
+                },
+                cx,
+                move |this, window, cx| {
+                    this.security_focus.focus(window, cx);
+                    this.security_dialog = Some(SecurityDialog::PrivacyChoice(field));
+                    cx.notify();
+                },
+            )
+        };
+        let card_privacy = Self::sec_card(
+            vec![
+                safe_mode_row,
+                privacy_row(PrivacyField::SearchByPhone, "sec-p-phone-search", cx),
+                privacy_row(PrivacyField::IncomingCall, "sec-p-call", cx),
+                privacy_row(PrivacyField::ChatsInvite, "sec-p-invite", cx),
+                privacy_row(PrivacyField::ContentLevel, "sec-p-content", cx),
+            ],
+            cx,
+        );
+
+        let info_card = v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(muted)
+                    .child("Информация"),
+            )
+            .child(Self::sec_card(
+                vec![
+                    privacy_row(PrivacyField::OnlineStatus, "sec-p-online", cx),
+                    privacy_row(PrivacyField::PhoneNumber, "sec-p-number", cx),
+                ],
+                cx,
+            ));
+
+        let card_blacklist = Self::sec_card(
+            vec![Self::sec_nav_row(
+                SecRowSpec {
+                    id: "sec-blacklist",
+                    icon: None,
+                    label: "Чёрный список",
+                    subtitle: Some(
+                        "Список тех, кто не может вам писать, звонить и добавлять в чаты".into(),
+                    ),
+                    value: None,
+                    warn_badge: false,
+                },
+                cx,
+                |this, window, cx| {
+                    this.security_focus.focus(window, cx);
+                    this.security_dialog = Some(SecurityDialog::Blacklist);
+                    let _ = this.commands.send(UiCommand::LoadBlocked);
+                    cx.notify();
+                },
+            )],
+            cx,
+        );
+
         Self::page(
             "security",
             SettingsPage::Security.title(),
             vec![
+                card_pass.into_any_element(),
+                card_family,
+                card_privacy,
+                info_card.into_any_element(),
+                card_blacklist,
                 Self::group(
-                    "Приватность и присутствие",
+                    "На этом устройстве",
                     vec![
                         Self::setting_switch(
                             "ghost-mode",
                             "Режим призрака",
                             "Не передавать статус «онлайн», не ставить отметки о прочтении и не слать «печатает…»",
-                            ui.ghost,
+                            self.ui.ghost,
                             true,
                             |ui, on| ui.ghost = on,
                             cx,
                         ),
-                        line(
-                            "Блокировка идёт на клиенте: фоновые сетевые сигналы не уходят даже при просмотре открытого чата. Сообщения и реакции, которые вы отправляете сами, видны собеседнику как обычно.",
-                        ),
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Блокировка идёт на клиенте: фоновые сетевые сигналы не уходят даже при просмотре открытого чата. Настройки приватности выше синхронизируются с сервером MAX.").into_any_element(),
+                        h_flex().child(
+                            Button::new("security-devices")
+                                .outline()
+                                .small()
+                                .label("Активные устройства")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings_page(SettingsPage::Devices, window, cx)
+                                })),
+                        )
+                        .into_any_element(),
                     ],
-                    cx,
-                ),
-                Self::group(
-                    "Защита аккаунта",
-                    vec![
-                        line(
-                            "Пароль и двухфакторная защита настраиваются в официальном клиенте MAX.",
-                        ),
-                        line(
-                            "Выход из всех сеансов и завершение других устройств — в разделе «Устройства».",
-                        ),
-                        h_flex()
-                            .child(
-                                Button::new("security-devices")
-                                    .outline()
-                                    .small()
-                                    .label("Открыть устройства")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings_page(SettingsPage::Devices, window, cx)
-                                    })),
-                            )
-                            .into_any_element(),
-                    ],
-                    cx,
-                ),
-                Self::group(
-                    "Данные",
-                    vec![line(
-                        "Ключ базы и токен входа хранятся в системном хранилище (Диспетчер учётных данных Windows или Secret Service на Linux).",
-                    )],
                     cx,
                 ),
             ],
@@ -14969,6 +16117,18 @@ impl Render for AppView {
             self.comment_input
                 .update(cx, |input, cx| input.set_value(value, window, cx));
         }
+        if std::mem::take(&mut self.pending_security_input_clear) {
+            for input in [
+                &self.sec_pass_old,
+                &self.sec_pass_new,
+                &self.sec_pass_repeat,
+                &self.sec_pass_hint,
+                &self.sec_email,
+                &self.sec_email_code,
+            ] {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
         self.ensure_lottie_clock(cx);
         let body: AnyElement = match &self.screen {
             Screen::Status(s) => Self::centered(
@@ -15017,6 +16177,7 @@ impl Render for AppView {
                 let viewer = self.render_viewer(window, cx);
                 let people = self.reaction_people_overlay(window, cx);
                 let comments_overlay = self.render_comments_overlay(window, cx);
+                let security_overlay = self.render_security_overlay(window, cx);
                 let video = self.render_video(window, cx);
                 let drop_reveal =
                     motion::presence("file-drop-overlay", self.file_drag_active, window, cx);
@@ -15064,6 +16225,7 @@ impl Render for AppView {
                     .children(viewer)
                     .children(people)
                     .children(comments_overlay)
+                    .children(security_overlay)
                     .children(video)
                     .children(conn_banner.map(|pill| {
                         div()

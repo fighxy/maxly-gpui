@@ -362,6 +362,15 @@ mod tests {
     }
 }
 
+/// Subtitle of «Семейная защита» from `UserSettings.FAMILY_PROTECTION`.
+pub(crate) fn family_protection_label(value: Option<&str>) -> String {
+    match value {
+        None | Some("") | Some("OFF") | Some("DISABLED") | Some("NONE") => "Отключена".to_string(),
+        Some("ON") | Some("ENABLED") => "Включена".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod post_stats_format_tests {
     #[test]
@@ -386,5 +395,13 @@ mod post_stats_format_tests {
         assert_eq!(super::comments_label(Some(21)), "21 комментарий");
         assert_eq!(super::comments_label(Some(23)), "23 комментария");
         assert_eq!(super::comments_label(Some(25)), "25 комментариев");
+    }
+
+    #[test]
+    fn family_protection_labels() {
+        assert_eq!(super::family_protection_label(None), "Отключена");
+        assert_eq!(super::family_protection_label(Some("OFF")), "Отключена");
+        assert_eq!(super::family_protection_label(Some("ENABLED")), "Включена");
+        assert_eq!(super::family_protection_label(Some("ACTIVE")), "ACTIVE");
     }
 }

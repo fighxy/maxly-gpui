@@ -746,6 +746,42 @@ pub fn attach_ready(push: &Response) -> Option<(i64, Option<String>)> {
     r.file_id.map(|id| (id, r.error))
 }
 
+/// Outgoing `attachments` list for `MSG_EDIT` that keeps the message's existing
+/// media attachments. Returns `None` when an attachment cannot be referenced by a
+/// server id, so the caller never offers an edit that would silently drop it.
+/// Server-generated `SHARE` link cards are omitted: the server rebuilds link
+/// previews from the edited text.
+pub fn edit_attachment_values(attachments: &[Attachment]) -> Option<Vec<Any>> {
+    let mut out = Vec::new();
+    for a in attachments {
+        let map = match a {
+            Attachment::Photo {
+                photo_id: Some(id), ..
+            } if *id != 0 => vec![
+                ("_type".into(), "PHOTO".into()),
+                ("photoId".into(), Value::from(*id)),
+            ],
+            Attachment::File { file_id, .. } if *file_id != 0 => vec![
+                ("_type".into(), "FILE".into()),
+                ("fileId".into(), Value::from(*file_id)),
+            ],
+            Attachment::Video {
+                video_id,
+                token: Some(token),
+                ..
+            } if *video_id != 0 && !token.is_empty() => vec![
+                ("_type".into(), "VIDEO".into()),
+                ("videoId".into(), Value::from(*video_id)),
+                ("token".into(), token.as_str().into()),
+            ],
+            Attachment::Share { .. } => continue,
+            _ => return None,
+        };
+        out.push(Any(Value::Map(map)));
+    }
+    Some(out)
+}
+
 /// An attachment to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutgoingAttachment {
@@ -1110,5 +1146,85 @@ mod tests {
             urlencoding("отчёт 1.pdf"),
             "%D0%BE%D1%82%D1%87%D1%91%D1%82%201.pdf"
         );
+    }
+}
+
+#[cfg(test)]
+mod edit_attachment_tests {
+    use super::{Attachment, edit_attachment_values};
+    use rmpv::Value;
+
+    fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        v.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, val)| val)
+    }
+
+    #[test]
+    fn media_attachments_are_referenced_by_server_ids() {
+        let items = vec![
+            Attachment::Photo {
+                photo_id: Some(55),
+                url: "https://i/x".into(),
+                width: 10,
+                height: 10,
+            },
+            Attachment::File {
+                file_id: 88,
+                name: "a.pdf".into(),
+                size: 10,
+            },
+            Attachment::Video {
+                video_id: 99,
+                token: Some("vt".into()),
+                thumbnail: None,
+                width: 0,
+                height: 0,
+                duration: 1000,
+            },
+            Attachment::Share {
+                url: "https://example.com".into(),
+                title: "T".into(),
+                description: String::new(),
+                host: "example.com".into(),
+                image: None,
+                sensitive: false,
+            },
+        ];
+        let out = edit_attachment_values(&items).expect("all media representable");
+        assert_eq!(
+            out.len(),
+            3,
+            "SHARE cards are regenerated from text, not sent"
+        );
+        assert_eq!(
+            field(&out[0].0, "_type").and_then(Value::as_str),
+            Some("PHOTO")
+        );
+        assert_eq!(
+            field(&out[0].0, "photoId").and_then(Value::as_i64),
+            Some(55)
+        );
+        assert_eq!(field(&out[1].0, "fileId").and_then(Value::as_i64), Some(88));
+        assert_eq!(
+            field(&out[2].0, "token").and_then(Value::as_str),
+            Some("vt")
+        );
+    }
+
+    #[test]
+    fn unreferenced_attachments_forbid_caption_edit_instead_of_dropping() {
+        assert!(
+            edit_attachment_values(&[Attachment::Photo {
+                photo_id: None,
+                url: "https://i/x".into(),
+                width: 10,
+                height: 10,
+            }])
+            .is_none()
+        );
+        assert!(edit_attachment_values(&[Attachment::Sticker { url: "s".into() }]).is_none());
+        assert!(edit_attachment_values(&[]).unwrap().is_empty());
     }
 }

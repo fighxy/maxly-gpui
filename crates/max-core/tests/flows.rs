@@ -834,7 +834,7 @@ async fn photo_and_file_upload_then_send() {
 
 #[tokio::test]
 async fn reply_edit_and_delete() {
-    use max_core::messages::{delete, edit_text, send_text};
+    use max_core::messages::{delete, edit_message, send_text};
 
     let root = tempfile::tempdir().unwrap();
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
@@ -872,12 +872,17 @@ async fn reply_edit_and_delete() {
             &map(&[("chatId", 42i64.into()), ("message", stored)]),
         )
         .await;
-        // Edit: chat, message and the new text only.
+        // MSG_EDIT requires `elements` and `attachments` arrays on the wire.
         let (seq, body) = s.expect(Opcode::MessagingEdit).await;
         assert_eq!(get(&body, "chatId").as_i64(), Some(42));
         assert_eq!(get(&body, "messageId").as_i64(), Some(6));
         assert_eq!(get(&body, "text").as_str(), Some("ответ!"));
-        assert!(!has(&body, "attachments") && !has(&body, "elements"));
+        assert_eq!(get(&body, "elements").as_array().map(Vec::len), Some(0));
+        let attachments = get(&body, "attachments")
+            .as_array()
+            .expect("attachments array");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(get(&attachments[0], "photoId").as_i64(), Some(555));
         let edited = map(&[
             ("id", 6i64.into()),
             ("time", 600i64.into()),
@@ -925,7 +930,17 @@ async fn reply_edit_and_delete() {
     let sent = send_text(t, 42, "ответ", 9, Some(5)).await.unwrap();
     let link = sent.message.link.expect("the stored reply has its link");
     assert_eq!((link.type_.as_str(), link.message.id), ("REPLY", 5));
-    let edited = edit_text(t, 42, 6, "ответ!").await.unwrap();
+    let photo_attach = map(&[("_type", "PHOTO".into()), ("photoId", 555i64.into())]);
+    let edited = edit_message(
+        t,
+        42,
+        6,
+        "ответ!",
+        &[],
+        &[max_proto::schema::Any(photo_attach)],
+    )
+    .await
+    .unwrap();
     assert_eq!(edited.text.as_deref(), Some("ответ!"));
     assert_eq!(delete(t, 42, &[6, 7], false).await.unwrap(), [6]);
     assert_eq!(delete(t, 42, &[8], true).await.unwrap(), [8]);

@@ -108,8 +108,10 @@ impl History {
     }
 
     /// Put an edited copy in place of a known message. What the copy leaves out (time, quote,
-    /// forward, attachments, cid) is kept from the shown one: our edits change text only.
-    pub(crate) fn edit(&mut self, mut new: MessageRow) {
+    /// forward, cid) is kept from the shown one. Attachments are replaced by the server's list,
+    /// including an explicit empty list (a removed `SHARE` link preview disappears); only when
+    /// the server omitted `attaches` (`attachments_omitted`) do old attachments stay.
+    pub(crate) fn edit(&mut self, mut new: MessageRow, attachments_omitted: bool) {
         let Some(old) = self.messages.iter_mut().find(|m| m.id == new.id) else {
             return;
         };
@@ -122,7 +124,7 @@ impl History {
         if new.forwarded.is_none() {
             new.forwarded = old.forwarded.take();
         }
-        if new.attachments.is_empty() {
+        if attachments_omitted {
             new.attachments = std::mem::take(&mut old.attachments);
         }
         new.cid = new.cid.or(old.cid);
@@ -133,17 +135,28 @@ impl History {
     }
 }
 
-/// Our message whose text can be edited: sent, not forwarded, with text and no attachment that
-/// adds a label to it.
+/// Whether a cleared text box is still valid on save: a message keeps at least one
+/// photo, video or file attachment (so it does not become an empty bubble).
+pub(crate) fn allows_empty_caption(m: &MessageRow) -> bool {
+    m.attachments.iter().any(|a| {
+        matches!(
+            a,
+            Attachment::Photo { .. } | Attachment::Video { .. } | Attachment::File { .. }
+        )
+    })
+}
+
+/// Our message whose text or caption can be edited. Server `SHARE` link previews and
+/// media (`Photo`/`Video`/`File`) do not block editing the text; stickers, voice notes
+/// and attachments without a server id are left out so an edit cannot drop them.
+/// Captionless photos/files can also be edited to add their first caption.
 pub(crate) fn editable(m: &MessageRow) -> bool {
     m.out
         && m.id != 0
         && m.delivery == Delivery::Sent
         && m.forwarded.is_none()
-        && !m.text.is_empty()
-        && m.attachments
-            .iter()
-            .all(|a| matches!(a, Attachment::Photo { .. } | Attachment::File { .. }))
+        && max_core::media::edit_attachment_values(&m.attachments).is_some()
+        && (!m.text.is_empty() || allows_empty_caption(m))
 }
 
 /// A quote of `m` for a reply; `chat_title` names the sender of dialogs and channel posts.
@@ -240,10 +253,13 @@ mod tests {
         h.add(row(5, None, false, Delivery::Sent));
         let key = row_key(&h.messages[0]);
         h.prepared.insert(key);
-        h.edit(MessageRow {
-            text: "новый текст".into(),
-            ..row(5, None, false, Delivery::Sent)
-        });
+        h.edit(
+            MessageRow {
+                text: "новый текст".into(),
+                ..row(5, None, false, Delivery::Sent)
+            },
+            true,
+        );
         assert!(!h.prepared.contains(&key));
     }
 
@@ -284,16 +300,19 @@ mod tests {
             reply: Some(Quote::default()),
             ..ours(6, "старый")
         });
-        h.edit(MessageRow {
-            edited: true,
-            time: 0,
-            ..ours(6, "новый")
-        });
+        h.edit(
+            MessageRow {
+                edited: true,
+                time: 0,
+                ..ours(6, "новый")
+            },
+            true,
+        );
         let m = &h.messages[0];
         assert_eq!((m.text.as_str(), m.time, m.edited), ("новый", 1_000, true));
         assert_eq!(m.attachments.len(), 1);
         assert!(m.reply.is_some());
-        h.edit(ours(99, "чужой id"));
+        h.edit(ours(99, "чужой id"), false);
         assert_eq!(h.messages[0].text, "новый");
     }
 
@@ -331,5 +350,104 @@ mod tests {
             ..ours(2, "новость")
         };
         assert_eq!(quote_of(&post, "Канал").sender, "Канал");
+    }
+}
+
+#[cfg(test)]
+mod edit_rules_tests {
+    use super::{Delivery, History, MessageRow, allows_empty_caption, editable};
+    use max_core::media::Attachment;
+
+    fn own_with(text: &str, attachments: Vec<Attachment>) -> MessageRow {
+        MessageRow {
+            id: 10,
+            out: true,
+            text: text.to_string(),
+            time: 1000,
+            delivery: Delivery::Sent,
+            attachments,
+            ..MessageRow::default()
+        }
+    }
+
+    #[test]
+    fn share_and_captionless_photo_are_editable_but_stickers_and_audio_are_not() {
+        let share = Attachment::Share {
+            url: "https://example.com".into(),
+            title: "Статья".into(),
+            description: String::new(),
+            host: "example.com".into(),
+            image: None,
+            sensitive: false,
+        };
+        assert!(editable(&own_with("https://example.com", vec![share])));
+        assert!(editable(&own_with(
+            "",
+            vec![Attachment::Photo {
+                photo_id: Some(3),
+                url: "u".into(),
+                width: 100,
+                height: 100,
+            }]
+        )));
+        assert!(!editable(&own_with(
+            "подпись",
+            vec![Attachment::Sticker { url: "s".into() }]
+        )));
+        assert!(!editable(&own_with(
+            "",
+            vec![Attachment::Photo {
+                photo_id: None,
+                url: "u".into(),
+                width: 10,
+                height: 10,
+            }]
+        )));
+        assert!(allows_empty_caption(&own_with(
+            "",
+            vec![Attachment::File {
+                file_id: 5,
+                name: "doc.pdf".into(),
+                size: 10,
+            }]
+        )));
+        assert!(!allows_empty_caption(&own_with("x", vec![])));
+    }
+
+    #[test]
+    fn edit_replaces_explicit_empty_attachments_but_keeps_omitted_ones() {
+        let photo = Attachment::Photo {
+            photo_id: Some(3),
+            url: "u".into(),
+            width: 100,
+            height: 100,
+        };
+        let mut h = History {
+            messages: vec![own_with("подпись", vec![photo])],
+            ..History::default()
+        };
+        let mut edited = own_with("без карточки", Vec::new());
+        edited.attachments = Vec::new();
+        // Server explicitly returned no attachments (e.g. SHARE card removed).
+        h.edit(edited.clone(), false);
+        assert!(h.messages[0].attachments.is_empty());
+        // Server omitted `attaches` in its answer: keep current attachments.
+        h.edit(edited, true);
+        assert!(
+            h.messages[0].attachments.is_empty(),
+            "nothing to keep after explicit removal"
+        );
+
+        h.messages[0].attachments = vec![Attachment::File {
+            file_id: 9,
+            name: "f".into(),
+            size: 1,
+        }];
+        h.edit(own_with("ещё правка", Vec::new()), true);
+        assert_eq!(
+            h.messages[0].attachments.len(),
+            1,
+            "omitted attaches keeps files"
+        );
     }
 }

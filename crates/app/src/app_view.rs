@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::{MotionReveal, MotionStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Escape, Input, InputEvent, InputState, Paste, Textarea, TextareaState,
+};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -42,7 +44,9 @@ use crate::format::{
     clock, clock_seconds, day_label, glide_step, hit_time, human_size, image_format,
     media_duration, normalize_phone, presence_seen_text, short_time, zoned,
 };
-use crate::history::{History, Stored, editable, quote_of, row_key, tail_clearance_px};
+use crate::history::{
+    History, Stored, allows_empty_caption, editable, quote_of, row_key, tail_clearance_px,
+};
 use crate::instance::Instance;
 use crate::read_marks::{self, ReadPoint};
 use crate::search::{
@@ -330,7 +334,12 @@ enum Compose {
     /// The next message answers `quote`.
     Reply { quote: Quote },
     /// The composer holds the text of our message `message_id`.
-    Edit { message_id: i64, original: String },
+    Edit {
+        message_id: i64,
+        original: String,
+        allow_empty: bool,
+        attachments: Vec<max_proto::schema::Any>,
+    },
 }
 
 /// A photo or sticker image for display.
@@ -628,6 +637,10 @@ pub struct AppView {
     shown_sensitive: HashSet<String>,
     /// Lottie emoji, keyed by the file address.
     lotties: HashMap<String, LottieState>,
+    /// Message id currently awaiting server confirmation of MSG_EDIT.
+    edit_in_flight: Option<i64>,
+    /// Clear composer on the next render after an edit was confirmed.
+    pending_composer_clear: bool,
     /// Last/current floating toast and its visibility (kept for fade-out animation).
     toast: Option<ToastNotice>,
     toast_open: bool,
@@ -1136,6 +1149,8 @@ impl AppView {
             link_cards: HashMap::new(),
             shown_sensitive: HashSet::new(),
             lotties: HashMap::new(),
+            edit_in_flight: None,
+            pending_composer_clear: false,
             toast: None,
             toast_open: false,
             toast_gen: 0,
@@ -1574,6 +1589,8 @@ impl AppView {
                 self.link_cards.clear();
                 self.shown_sensitive.clear();
                 self.lotties.clear();
+                self.edit_in_flight = None;
+                self.pending_composer_clear = false;
                 self.toast = None;
                 self.toast_open = false;
                 self.toast_gen = self.toast_gen.wrapping_add(1);
@@ -1603,14 +1620,35 @@ impl AppView {
                 self.animoji_picks.clear();
                 self.screen = Screen::Status("Вы вышли из аккаунта".into());
             }
-            UiEvent::MessageEdited { chat_id, message } => {
+            UiEvent::MessageEdited {
+                chat_id,
+                message,
+                attachments_omitted,
+            } => {
                 let message_id = message.id;
                 if let Some(h) = self.histories.get_mut(&chat_id) {
-                    h.edit(message);
+                    h.edit(message, attachments_omitted);
+                }
+                if self.edit_in_flight == Some(message_id) {
+                    self.edit_in_flight = None;
+                    if matches!(
+                        self.compose,
+                        Some(Compose::Edit { message_id: id, .. }) if id == message_id
+                    ) {
+                        self.compose = None;
+                        self.animoji_picks.clear();
+                        self.pending_composer_clear = true;
+                    }
                 }
                 self.remeasure_id(chat_id, message_id);
                 self.invalidate_read_check();
                 self.refresh_preview(chat_id);
+            }
+            UiEvent::EditFailed { message_id, error } => {
+                if self.edit_in_flight == Some(message_id) {
+                    self.edit_in_flight = None;
+                }
+                self.show_toast(format!("Не удалось изменить сообщение: {error}"), cx);
             }
             UiEvent::MessagesDeleted { chat_id, ids } => {
                 self.drop_messages(chat_id, |m| m.id == 0 || !ids.contains(&m.id));
@@ -2829,7 +2867,14 @@ impl AppView {
         };
         if !self.chat_writable(chat_id) || matches!(self.compose, Some(Compose::Edit { .. })) {
             cleanup_temps(temp_paths);
-            self.show_toast("Сначала завершите редактирование сообщения".into(), cx);
+            self.show_toast(
+                if matches!(self.compose, Some(Compose::Edit { .. })) {
+                    "Сначала завершите редактирование сообщения".into()
+                } else {
+                    "В этот чат нельзя прикреплять файлы".into()
+                },
+                cx,
+            );
             return;
         }
         let temp_set: HashSet<&std::path::Path> = temp_paths.iter().map(PathBuf::as_path).collect();
@@ -5925,40 +5970,55 @@ impl AppView {
         if !self.chat_writable(chat_id) {
             return;
         }
-        let staged = self.staged.get(&chat_id).cloned().unwrap_or_default();
-        let editing = matches!(self.compose, Some(Compose::Edit { .. }));
         let text = self.composer.read(cx).value().trim().to_string();
-        if text.is_empty() && (staged.is_empty() || editing) {
+        if let Some(Compose::Edit {
+            message_id,
+            original,
+            allow_empty,
+            attachments,
+        }) = self.compose.clone()
+        {
+            // Stay in edit mode until MSG_EDIT is confirmed: a failed edit keeps
+            // the typed text in the composer for retry. Attachments are sent back
+            // as the full replacement list so photos/files are never dropped.
+            if self.edit_in_flight.is_some() || (text.is_empty() && !allow_empty) {
+                return;
+            }
+            if original == text {
+                self.cancel_compose(window, cx);
+                return;
+            }
+            let elements = max_core::assets::animoji_elements(&text, &self.animoji_picks);
+            if self
+                .commands
+                .send(UiCommand::EditText {
+                    chat_id,
+                    message_id,
+                    text,
+                    elements,
+                    attachments,
+                })
+                .is_ok()
+            {
+                self.edit_in_flight = Some(message_id);
+                cx.notify();
+            } else {
+                self.show_toast("Соединение недоступно: изменения не отправлены".into(), cx);
+            }
+            return;
+        }
+        let staged = self.staged.get(&chat_id).cloned().unwrap_or_default();
+        if text.is_empty() && staged.is_empty() {
             return;
         }
         tracing::info!(
             target: "ui",
             chat = chat_id,
             chars = text.chars().count(),
-            editing = matches!(&self.compose, Some(Compose::Edit { .. })),
+            editing = false,
             "send message"
         );
         let elements = max_core::assets::animoji_elements(&text, &self.animoji_picks);
-        if let Some(Compose::Edit {
-            message_id,
-            original,
-        }) = &self.compose
-        {
-            let (message_id, unchanged) = (*message_id, *original == text);
-            if unchanged
-                || self
-                    .commands
-                    .send(UiCommand::EditText {
-                        chat_id,
-                        message_id,
-                        text,
-                    })
-                    .is_ok()
-            {
-                self.cancel_compose(window, cx);
-            }
-            return;
-        }
         let quote = match &self.compose {
             Some(Compose::Reply { quote }) => Some(quote.clone()),
             _ => None,
@@ -6085,9 +6145,14 @@ impl AppView {
             .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
         self.menu_row = None;
         self.compose_gen = self.compose_gen.wrapping_add(1);
+        self.edit_in_flight = None;
+        self.animoji_picks.clear();
         self.compose = Some(Compose::Edit {
             message_id: m.id,
             original: text,
+            allow_empty: allows_empty_caption(m),
+            attachments: max_core::media::edit_attachment_values(&m.attachments)
+                .unwrap_or_default(),
         });
         self.focus_composer(window, cx);
         cx.notify();
@@ -6096,6 +6161,8 @@ impl AppView {
     /// Drop the reply or edit; an edit also takes its text out of the composer.
     fn cancel_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.compose.take(), Some(Compose::Edit { .. })) {
+            self.edit_in_flight = None;
+            self.animoji_picks.clear();
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -9687,6 +9754,7 @@ impl AppView {
             cx,
         );
         let composer_view = cx.entity().downgrade();
+        let composer_escape_view = composer_view.clone();
         // None: no older page; Some(loading) otherwise.
         let older_state = history
             .filter(|h| h.has_more && !h.messages.is_empty())
@@ -9938,6 +10006,21 @@ impl AppView {
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
+                                                                .capture_action(move |_: &Escape, window, cx| {
+                                                                    let handled = composer_escape_view
+                                                                        .update(cx, |this, cx| {
+                                                                            if matches!(this.compose, Some(Compose::Edit { .. } | Compose::Reply { .. })) && this.edit_in_flight.is_none() {
+                                                                                this.cancel_compose(window, cx);
+                                                                                true
+                                                                            } else {
+                                                                                false
+                                                                            }
+                                                                        })
+                                                                        .unwrap_or(false);
+                                                                    if handled {
+                                                                        cx.stop_propagation();
+                                                                    }
+                                                                })
                                                                 .capture_action(move |_: &Paste, window, cx| {
                                                                     let clipboard = cx.read_from_clipboard();
                                                                     let handled = composer_view
@@ -11591,6 +11674,13 @@ impl AppView {
 
     /// Send one sticker; the message arrives from the server reply.
     fn send_sticker(&mut self, chat_id: i64, sticker_id: i64, cx: &mut Context<Self>) {
+        if matches!(self.compose, Some(Compose::Edit { .. })) {
+            self.show_toast(
+                "Во время правки можно менять текст, а не прикреплять стикеры".into(),
+                cx,
+            );
+            return;
+        }
         if self
             .commands
             .send(UiCommand::SendSticker {
@@ -11743,8 +11833,23 @@ impl AppView {
                 },
                 quote.text.clone(),
             ),
-            Compose::Edit { original, .. } => {
-                ("Изменение сообщения".to_string(), one_line(original))
+            Compose::Edit {
+                message_id,
+                original,
+                ..
+            } => {
+                let saving = self.edit_in_flight == Some(*message_id);
+                let title = if saving {
+                    "Сохранение изменений…".to_string()
+                } else {
+                    "Изменение сообщения".to_string()
+                };
+                let body = if original.trim().is_empty() {
+                    "Добавить подпись к вложению".to_string()
+                } else {
+                    one_line(original)
+                };
+                (title, body)
             }
         };
         Some(
@@ -13953,6 +14058,10 @@ impl Render for AppView {
             let _ = window.drop_image(image);
         }
         self.sync_unread(window);
+        if std::mem::take(&mut self.pending_composer_clear) {
+            self.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.ensure_lottie_clock(cx);
         let body: AnyElement = match &self.screen {
             Screen::Status(s) => Self::centered(

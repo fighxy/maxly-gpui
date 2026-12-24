@@ -58,6 +58,48 @@ pub async fn history(
     Ok(messages)
 }
 
+/// Up to `forward` messages of `chat_id` after `from` (Unix ms), oldest first.
+pub async fn history_forward(
+    transport: &Transport,
+    chat_id: i64,
+    from: i64,
+    forward: i32,
+) -> Result<Vec<Message>> {
+    let params = chat_history::Parameters {
+        chat_id,
+        post_id: None,
+        from,
+        backward: 0,
+        backward_time: 0,
+        forward,
+        forward_time: 0,
+        item_type: None,
+    };
+    let r: chat_history::Response = transport.call(Opcode::ChatHistory, &params).await?;
+    let mut messages = r.messages;
+    messages.sort_by_key(|m| (m.time, m.id));
+    Ok(messages)
+}
+
+/// A window around a message at `time`: `backward` older messages plus `forward`
+/// newer ones, deduplicated and sorted oldest first so jumps land in context.
+pub async fn history_around(
+    transport: &Transport,
+    chat_id: i64,
+    time: i64,
+    backward: i32,
+    forward: i32,
+) -> Result<Vec<Message>> {
+    let mut messages = history(transport, chat_id, time.saturating_add(1), backward).await?;
+    let mut after = history_forward(transport, chat_id, time.saturating_add(1), forward)
+        .await
+        .unwrap_or_default();
+    messages.append(&mut after);
+    messages.sort_by_key(|m| (m.time, m.id));
+    messages.dedup_by_key(|m| m.id);
+    Ok(messages)
+}
+
 /// `MessageLink` type of a reply (a `core.dll` string; PyMax sends it with `messageId` only).
 pub const LINK_REPLY: &str = "REPLY";
 /// `MessageLink` type of a forwarded message (a `core.dll` string).

@@ -1956,6 +1956,8 @@ async fn demo_flow(
     let mut demo_2fa = (false, None::<String>, None::<String>);
     let mut demo_pending_email: Option<(String, Option<String>, String)> = None;
     let mut demo_blocked: Vec<i64> = vec![101];
+    let mut demo_pin_overrides: std::collections::HashMap<i64, Option<MessageRow>> =
+        std::collections::HashMap::new();
     let _ = ui.send(UiEvent::BlockedContacts(demo_blocked.clone()));
     if walk {
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2003,10 +2005,45 @@ async fn demo_flow(
                     .entry(chat_id)
                     .or_insert_with(|| demo_history(chat_id, t))
                     .clone();
+                let default_pin = match chat_id {
+                    4 => messages.iter().find(|m| m.id == 420).cloned(),
+                    1 => Some(demo_pinned_archive_row(t)),
+                    _ => None,
+                };
+                let pinned = demo_pin_overrides
+                    .get(&chat_id)
+                    .cloned()
+                    .unwrap_or(default_pin);
                 let _ = ui.send(UiEvent::History {
                     chat_id,
                     messages,
                     has_more: true,
+                });
+                let _ = ui.send(UiEvent::Pinned {
+                    chat_id,
+                    message: pinned,
+                });
+            }
+            UiCommand::PinMessage { chat_id, message } => {
+                demo_pin_overrides.insert(chat_id, message.clone());
+                let _ = ui.send(UiEvent::Pinned { chat_id, message });
+            }
+            UiCommand::JumpToMessage { chat_id, time } => {
+                let list = demo_histories
+                    .entry(chat_id)
+                    .or_insert_with(|| demo_history(chat_id, t));
+                // Archive pinned post is part of server history, only absent from page 1.
+                if chat_id == 1 && !list.iter().any(|m| m.id == 77_000) {
+                    list.push(demo_pinned_archive_row(t));
+                    list.sort_by_key(|m| (m.time, m.id));
+                }
+                let at = list.partition_point(|m| m.time < time);
+                let start = at.saturating_sub(15);
+                let end = (at + 10).min(list.len());
+                let window: Vec<MessageRow> = list[start..end].to_vec();
+                let _ = ui.send(UiEvent::Jumped {
+                    chat_id,
+                    messages: window,
                 });
             }
             UiCommand::LoadSecuritySettings => {
@@ -2305,7 +2342,6 @@ async fn demo_flow(
             UiCommand::JoinChat { .. } => {}
             UiCommand::AddContact { .. } => {}
             UiCommand::FindPhone { .. } => {}
-            UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::SetAdmin { .. } => {}
             UiCommand::RemoveMember { .. } => {}
@@ -3160,6 +3196,21 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
         rows.push(weather);
     }
     rows
+}
+
+/// Demo pinned post stored deeper in history than the first loaded page.
+fn demo_pinned_archive_row(now: i64) -> MessageRow {
+    let mut row = demo_row(
+        77_000,
+        false,
+        "Важный архивный закреп: встреча по району перенесена на субботу, 12:00",
+        now - 900_000,
+        Delivery::Sent,
+    );
+    row.cid = None;
+    row.sender.clear();
+    row.views = Some(4_320);
+    row
 }
 
 /// Demo comments under a channel post.
@@ -5398,11 +5449,12 @@ async fn run_logged_in(
                         tokio::spawn(async move {
                             let result = match handle.transport() {
                                 Ok(t) => {
-                                    max_core::messages::history(
+                                    max_core::messages::history_around(
                                         &t,
                                         chat_id,
-                                        time.saturating_add(1),
-                                        40,
+                                        time,
+                                        30,
+                                        20,
                                     )
                                     .await
                                 }

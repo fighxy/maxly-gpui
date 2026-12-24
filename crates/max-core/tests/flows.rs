@@ -948,6 +948,62 @@ async fn reply_edit_and_delete() {
 }
 
 #[tokio::test]
+async fn jump_window_around_message_flow() {
+    use max_core::messages::history_around;
+
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+        let mk = |id: i64, time: i64, text: &str| {
+            map(&[
+                ("id", id.into()),
+                ("time", time.into()),
+                ("type", "USER".into()),
+                ("text", text.into()),
+            ])
+        };
+        let (seq, body) = s.expect(Opcode::ChatHistory).await;
+        assert_eq!(get(&body, "backward").as_i64(), Some(30));
+        assert_eq!(get(&body, "forward").as_i64(), Some(0));
+        s.reply(
+            Opcode::ChatHistory,
+            seq,
+            &map(&[(
+                "messages",
+                Value::Array(vec![mk(2, 990, "до"), mk(1, 1000, "цель")]),
+            )]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::ChatHistory).await;
+        assert_eq!(get(&body, "forward").as_i64(), Some(20));
+        assert_eq!(get(&body, "backward").as_i64(), Some(0));
+        s.reply(
+            Opcode::ChatHistory,
+            seq,
+            &map(&[(
+                "messages",
+                Value::Array(vec![mk(1, 1000, "цель"), mk(3, 1010, "после")]),
+            )]),
+        )
+        .await;
+        s
+    });
+    let session = Session::start(client, &config(), &mut p, &env())
+        .await
+        .unwrap();
+    let rows = history_around(session.transport(), 42, 1000, 30, 20)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = rows.iter().map(|m| m.id).collect();
+    assert_eq!(ids, vec![2, 1, 3]);
+    let _keep = srv.await.unwrap();
+}
+
+#[tokio::test]
 async fn older_page_and_mark_read() {
     use max_core::messages::{history, mark_read};
 

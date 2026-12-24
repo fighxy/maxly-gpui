@@ -1069,6 +1069,10 @@ pub struct AppView {
     read_check_pending: bool,
     /// Initial scroll position not yet applied for a newly opened chat.
     initial_chat_position: Option<InitialChatPosition>,
+    /// Pinned bars the reader closed locally: chat id -> pinned message id.
+    dismissed_pins: HashMap<i64, i64>,
+    /// Message a jump window must land on once `UiEvent::Jumped` delivers it.
+    pending_jump_message: Option<(i64, i64)>,
     /// Last `logical_scroll_top` seen in `render`, to catch every kind of scrolling.
     last_read_scroll: Option<ListOffset>,
     /// Bounded frame retries when viewport rows were not measured yet.
@@ -1474,6 +1478,8 @@ impl AppView {
             read_paused_for: None,
             read_check_pending: false,
             initial_chat_position: None,
+            dismissed_pins: HashMap::new(),
+            pending_jump_message: None,
             last_read_scroll: None,
             read_bounds_retry: 0,
             read_pending: None,
@@ -2199,6 +2205,8 @@ impl AppView {
                 self.shown_transcript = None;
                 self.read_paused_for = None;
                 self.read_check_pending = false;
+                self.dismissed_pins.clear();
+                self.pending_jump_message = None;
                 self.cancel_pending_read();
                 self.history_list.reset(0);
                 self.images.clear();
@@ -2622,6 +2630,13 @@ impl AppView {
                 }
             }
             UiEvent::Jumped { chat_id, messages } => {
+                let jump_target = match self.pending_jump_message {
+                    Some((cid, mid)) if cid == chat_id => {
+                        self.pending_jump_message = None;
+                        Some(mid)
+                    }
+                    _ => None,
+                };
                 let prev_selected = match &self.screen {
                     Screen::Main { selected, .. } => *selected,
                     _ => None,
@@ -2630,26 +2645,46 @@ impl AppView {
                     self.queue_draft_switch(chat_id, cx);
                     self.compose = None;
                 }
-                if let Screen::Main {
-                    selected, chats, ..
-                } = &mut self.screen
-                {
+                if let Screen::Main { selected, .. } = &mut self.screen {
                     *selected = Some(chat_id);
-                    if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
-                        row.unread = 0;
-                    }
                 }
+                self.section = Section::Chats;
                 self.page = ChatPage::Chat;
                 self.server_search = None;
                 self.server_search_loading = false;
                 self.initial_chat_position = None;
-                let h = self.histories.entry(chat_id).or_default();
-                h.messages = messages;
-                h.loading = false;
-                h.error = None;
-                h.has_more = true;
-                h.prepared.clear();
-                self.stick_history(chat_id);
+                let (count, target_ix, target_id) = {
+                    let h = self.histories.entry(chat_id).or_default();
+                    h.messages = messages;
+                    h.loading = false;
+                    h.error = None;
+                    h.has_more = true;
+                    h.prepared.clear();
+                    let target_ix =
+                        jump_target.and_then(|mid| h.messages.iter().position(|m| m.id == mid));
+                    (
+                        h.messages.len(),
+                        target_ix,
+                        target_ix.map(|ix| h.messages[ix].id),
+                    )
+                };
+                if jump_target.is_some() {
+                    self.retry_failed_images(chat_id);
+                    self.history_list.reset(count);
+                    self.history_for = Some(chat_id);
+                    self.history_list.set_follow_mode(FollowMode::Normal);
+                    if let (Some(ix), Some(mid)) = (target_ix, target_id) {
+                        self.history_list.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(0.),
+                        });
+                        self.flash_message(chat_id, mid, cx);
+                    }
+                    self.cancel_pending_read();
+                    self.invalidate_read_check();
+                } else {
+                    self.stick_history(chat_id);
+                }
             }
             UiEvent::Members { chat_id, members } => {
                 self.members = members;
@@ -4732,8 +4767,17 @@ impl AppView {
         cx.notify();
     }
 
-    /// Open a server hit: reload a history page ending at its message time.
-    fn open_search_hit(
+    /// Hide the pinned bar for this client only: no unpin request is sent, so
+    /// closing a pin in someone else's channel never fails or notifies anyone.
+    fn dismiss_pinned(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        tracing::debug!(target: "ui", chat = chat_id, message = message_id, "dismiss pinned bar locally");
+        self.dismissed_pins.insert(chat_id, message_id);
+        cx.notify();
+    }
+
+    /// Jump to the pinned message: scroll straight to it when already loaded,
+    /// otherwise fetch a window around its time without extra toast noise.
+    fn open_pinned_message(
         &mut self,
         chat_id: i64,
         time: i64,
@@ -4741,16 +4785,32 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.search_open = false;
-        self.flash_message(chat_id, message_id, cx);
-        if time > 0 {
-            if self
+        let loaded = self
+            .histories
+            .get(&chat_id)
+            .is_some_and(|h| h.messages.iter().any(|m| m.id == message_id));
+        tracing::debug!(target: "ui", chat = chat_id, message = message_id, loaded, "open pinned message");
+        let loaded_ix = self
+            .histories
+            .get(&chat_id)
+            .and_then(|h| h.messages.iter().position(|m| m.id == message_id));
+        if let Some(ix) = loaded_ix {
+            self.open_chat(chat_id, cx);
+            self.initial_chat_position = None;
+            self.history_list.set_follow_mode(FollowMode::Normal);
+            self.history_list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            self.cancel_pending_read();
+            self.invalidate_read_check();
+            self.flash_message(chat_id, message_id, cx);
+        } else if time > 0 {
+            self.pending_jump_message = Some((chat_id, message_id));
+            self.flash_message(chat_id, message_id, cx);
+            let _ = self
                 .commands
-                .send(UiCommand::JumpToMessage { chat_id, time })
-                .is_ok()
-                && matches!(self.screen, Screen::Main { .. })
-            {
-                self.show_toast("Открывается…".into(), cx);
-            }
+                .send(UiCommand::JumpToMessage { chat_id, time });
         } else {
             self.open_search_message(chat_id, message_id, cx);
         }
@@ -5047,13 +5107,15 @@ impl AppView {
         if let Some(row) = loaded {
             self.history_list.scroll_to_reveal_item(row);
         } else if hit.message.time > 0
-            && self
-                .commands
-                .send(UiCommand::JumpToMessage {
-                    chat_id,
-                    time: hit.message.time,
-                })
-                .is_ok()
+            && {
+                self.pending_jump_message = Some((chat_id, message_id));
+                self.commands
+                    .send(UiCommand::JumpToMessage {
+                        chat_id,
+                        time: hit.message.time,
+                    })
+                    .is_ok()
+            }
             && matches!(self.screen, Screen::Main { .. })
         {
             self.show_toast("Открывается…".into(), cx);
@@ -11944,7 +12006,7 @@ impl AppView {
             .border_b_1()
             .border_color(cx.theme().border)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_search_hit(chat_id, time, message_id, cx)
+                this.open_pinned_message(chat_id, time, message_id, cx)
             }))
             .child(Icon::new(Lucide::Pin))
             .child(
@@ -11960,14 +12022,15 @@ impl AppView {
                     .child(div().text_sm().truncate().child(format!("{sender}{label}"))),
             )
             .child(
-                Button::new(("unpin", chat_id as u64))
+                Button::new(("dismiss-pin", chat_id as u64))
                     .ghost()
                     .small()
                     .icon(Lucide::X)
-                    .tooltip("Открепить сообщение")
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.pin_message(chat_id, None, cx)),
-                    ),
+                    .tooltip("Скрыть закреплённое")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_pinned(chat_id, message_id, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -12061,7 +12124,10 @@ impl AppView {
                             .when_some(
                                 self.pinned
                                     .as_ref()
-                                    .filter(|(id, _)| *id == chat_id)
+                                    .filter(|(id, m)| {
+                                        *id == chat_id
+                                            && self.dismissed_pins.get(id) != Some(&m.id)
+                                    })
                                     .map(|(_, message)| message),
                                 |this, message| {
                                     // The bar drops in from nothing when the pin arrives; taking

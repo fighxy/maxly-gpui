@@ -47,6 +47,8 @@ pub enum ServerEvent {
     Edited {
         /// Chat id.
         chat_id: i64,
+        /// Post id when the edited message is a comment on a channel post.
+        post_id: Option<i64>,
         /// The message as it is now.
         message: Box<Message>,
     },
@@ -54,6 +56,8 @@ pub enum ServerEvent {
     Deleted {
         /// Chat id.
         chat_id: i64,
+        /// Post id when the deleted messages are comments on a channel post.
+        post_id: Option<i64>,
         /// Their ids.
         message_ids: Vec<i64>,
     },
@@ -61,6 +65,8 @@ pub enum ServerEvent {
     DeletedRange {
         /// Chat id.
         chat_id: i64,
+        /// Post id when the range belongs to comments on a channel post.
+        post_id: Option<i64>,
         /// First message time.
         from: i64,
         /// Last message time.
@@ -123,10 +129,12 @@ pub fn decode(push: &Response) -> Option<ServerEvent> {
             match new.message.status.as_deref() {
                 Some(EDITED) => ServerEvent::Edited {
                     chat_id: new.chat_id,
+                    post_id: new.post_id,
                     message: Box::new(new.message),
                 },
                 Some(REMOVED) => ServerEvent::Deleted {
                     chat_id: new.chat_id,
+                    post_id: new.post_id,
                     message_ids: vec![new.message.id],
                 },
                 _ => ServerEvent::Message(Box::new(new)),
@@ -157,6 +165,7 @@ pub fn decode(push: &Response) -> Option<ServerEvent> {
             let d: messages_delete_data::Response = push.decode().ok()?;
             ServerEvent::Deleted {
                 chat_id: d.chat.id,
+                post_id: d.post_id,
                 message_ids: d.message_ids,
             }
         }
@@ -164,6 +173,7 @@ pub fn decode(push: &Response) -> Option<ServerEvent> {
             let d: messages_delete_range_data::Response = push.decode().ok()?;
             ServerEvent::DeletedRange {
                 chat_id: d.chat.id,
+                post_id: d.post_id,
                 from: d.start_time,
                 to: d.end_time,
             }
@@ -276,7 +286,7 @@ mod tests {
             &[("chatId", 7.into()), ("message", message(1, Some(EDITED)))],
         );
         assert!(
-            matches!(decode(&edited), Some(ServerEvent::Edited { chat_id: 7, message }) if message.id == 1)
+            matches!(decode(&edited), Some(ServerEvent::Edited { chat_id: 7, post_id: None, message }) if message.id == 1)
         );
         let removed = push(
             Opcode::NotificationMessage,
@@ -284,7 +294,20 @@ mod tests {
         );
         assert!(matches!(
             decode(&removed),
-            Some(ServerEvent::Deleted { chat_id: 7, message_ids }) if message_ids == [1]
+            Some(ServerEvent::Deleted { chat_id: 7, post_id: None, message_ids }) if message_ids == [1]
+        ));
+        // A comment push carries `postId` on the notification envelope, not on Message.
+        let comment = push(
+            Opcode::NotificationMessage,
+            &[
+                ("chatId", 7.into()),
+                ("postId", 900i64.into()),
+                ("message", message(50, None)),
+            ],
+        );
+        assert!(matches!(
+            decode(&comment),
+            Some(ServerEvent::Message(new)) if new.post_id == Some(900) && new.message.id == 50
         ));
     }
 
@@ -329,7 +352,7 @@ mod tests {
         );
         assert!(matches!(
             decode(&d),
-            Some(ServerEvent::Deleted { chat_id: 7, message_ids }) if message_ids == [1, 2]
+            Some(ServerEvent::Deleted { chat_id: 7, post_id: None, message_ids }) if message_ids == [1, 2]
         ));
         let r = push(
             Opcode::MessagesDeleteRange,
@@ -343,6 +366,7 @@ mod tests {
             decode(&r),
             Some(ServerEvent::DeletedRange {
                 chat_id: 7,
+                post_id: None,
                 from: 10,
                 to: 20
             })

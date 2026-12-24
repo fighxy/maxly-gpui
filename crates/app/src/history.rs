@@ -56,6 +56,8 @@ pub(crate) struct History {
     /// Message keys whose media (photos, link cards, animated emoji) was
     /// already requested, so only rows coming near the viewport ask for more.
     pub(crate) prepared: HashSet<u64>,
+    /// Post keys whose channel view/comment counters were already requested this session.
+    pub(crate) post_meta_prepared: HashSet<u64>,
 }
 
 impl History {

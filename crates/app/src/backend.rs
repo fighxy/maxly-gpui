@@ -355,6 +355,67 @@ pub enum UiEvent {
         message_id: i64,
         error: String,
     },
+    /// Initial page of a post's comments.
+    CommentsLoaded {
+        chat_id: i64,
+        post_id: i64,
+        messages: Vec<MessageRow>,
+        has_more: bool,
+    },
+    /// Loading comments failed.
+    CommentsFailed {
+        chat_id: i64,
+        post_id: i64,
+        error: String,
+    },
+    /// An older page of comments arrived.
+    OlderComments {
+        chat_id: i64,
+        post_id: i64,
+        messages: Vec<MessageRow>,
+        has_more: bool,
+    },
+    /// A comment we sent was stored by the server.
+    CommentSent {
+        chat_id: i64,
+        post_id: i64,
+        cid: i64,
+        message: MessageRow,
+    },
+    /// Sending a comment failed.
+    CommentSendFailed {
+        post_id: i64,
+        text: String,
+        error: String,
+    },
+    /// Fresh view counters for channel posts of `chat_id`.
+    PostStats {
+        chat_id: i64,
+        views: Vec<(i64, i32)>,
+    },
+    /// Fresh comment counters for posts of `chat_id`.
+    CommentsInfo {
+        chat_id: i64,
+        updates: Vec<(i64, i32)>,
+    },
+    /// A new comment arrived via `NOTIF_MESSAGE` with envelope `postId`.
+    CommentPushed {
+        chat_id: i64,
+        post_id: i64,
+        message: MessageRow,
+    },
+    /// A comment was edited (`NOTIF_MESSAGE` with `status: EDITED` and `postId`).
+    CommentEditedPushed {
+        chat_id: i64,
+        post_id: i64,
+        message: MessageRow,
+    },
+    /// Comments of a post were deleted.
+    CommentsRemoved {
+        chat_id: i64,
+        post_id: i64,
+        ids: Vec<i64>,
+    },
     /// Messages were deleted.
     MessagesDeleted {
         chat_id: i64,
@@ -568,6 +629,16 @@ impl UiEvent {
             UiEvent::LoggedOut => "logged_out",
             UiEvent::MessageEdited { .. } => "message_edited",
             UiEvent::EditFailed { .. } => "edit_failed",
+            UiEvent::CommentsLoaded { .. } => "comments_loaded",
+            UiEvent::CommentsFailed { .. } => "comments_failed",
+            UiEvent::OlderComments { .. } => "older_comments",
+            UiEvent::CommentSent { .. } => "comment_sent",
+            UiEvent::CommentSendFailed { .. } => "comment_send_failed",
+            UiEvent::PostStats { .. } => "post_stats",
+            UiEvent::CommentsInfo { .. } => "comments_info",
+            UiEvent::CommentPushed { .. } => "comment_pushed",
+            UiEvent::CommentEditedPushed { .. } => "comment_edited_pushed",
+            UiEvent::CommentsRemoved { .. } => "comments_removed",
             UiEvent::MessagesDeleted { .. } => "messages_deleted",
             UiEvent::MessagesDeletedRange { .. } => "messages_deleted_range",
             UiEvent::Typing { .. } => "typing",
@@ -809,9 +880,37 @@ pub enum UiCommand {
         chat_id: i64,
         message_id: i64,
         emoji: String,
+        /// Set when reacting to a comment on a channel post.
+        post_id: Option<i64>,
     },
     /// Take our reaction off a message.
-    CancelReaction { chat_id: i64, message_id: i64 },
+    CancelReaction {
+        chat_id: i64,
+        message_id: i64,
+        post_id: Option<i64>,
+    },
+    /// Open the comments of a channel post and subscribe to their pushes.
+    OpenComments { chat_id: i64, post_id: i64 },
+    /// Unsubscribe from a post's comment pushes.
+    CloseComments { chat_id: i64, post_id: i64 },
+    /// Load an older page of comments before `before` (Unix ms cursor).
+    LoadOlderComments {
+        chat_id: i64,
+        post_id: i64,
+        before: i64,
+    },
+    /// Post a text comment.
+    SendComment {
+        chat_id: i64,
+        post_id: i64,
+        text: String,
+        elements: Vec<max_proto::schema::types::MessageElement>,
+        cid: i64,
+    },
+    /// Fetch fresh view counters for channel posts.
+    LoadPostStats { chat_id: i64, message_ids: Vec<i64> },
+    /// Fetch fresh comment counters for channel posts.
+    LoadCommentsInfo { chat_id: i64, post_ids: Vec<i64> },
     /// Who reacted to a message.
     ReactionDetails { chat_id: i64, message_id: i64 },
     /// Load a Lottie emoji.
@@ -909,6 +1008,12 @@ impl UiCommand {
             UiCommand::LinkInfo(_) => "link_info",
             UiCommand::React { .. } => "react",
             UiCommand::CancelReaction { .. } => "cancel_reaction",
+            UiCommand::OpenComments { .. } => "open_comments",
+            UiCommand::CloseComments { .. } => "close_comments",
+            UiCommand::LoadOlderComments { .. } => "load_older_comments",
+            UiCommand::SendComment { .. } => "send_comment",
+            UiCommand::LoadPostStats { .. } => "load_post_stats",
+            UiCommand::LoadCommentsInfo { .. } => "load_comments_info",
             UiCommand::ReactionDetails { .. } => "reaction_details",
             UiCommand::FetchLottie(_) => "fetch_lottie",
             UiCommand::LoadAnimoji => "load_animoji",
@@ -1037,6 +1142,12 @@ pub struct MessageRow {
     pub marks: Vec<rich::Mark>,
     /// Emoji reactions under the message, ours marked.
     pub reactions: Vec<ReactionCount>,
+    /// Channel post view count (`stats.views` or `MSG_GET_STAT`), when known.
+    #[serde(default)]
+    pub views: Option<i32>,
+    /// Channel post comment count (`commentsInfo.totalCount` or opcode 91), when known.
+    #[serde(default)]
+    pub comments_count: Option<i32>,
 }
 
 /// One emoji on a message: how many people, and whether it is ours.
@@ -1342,6 +1453,9 @@ pub struct ChatRow {
     pub muted: bool,
     /// Whether the composer is offered: channel subscribers cannot post.
     pub can_write: bool,
+    /// Channel comments are enabled (`options` has no `COMMENTS_DISABLED`).
+    #[serde(default)]
+    pub comments_enabled: bool,
 }
 
 /// Put `row` where the list keeps pinned chats above the rest, each group newest-pin or
@@ -1542,6 +1656,12 @@ async fn demo_flow(
             }
             UiCommand::Code(_) | UiCommand::Password(_) => break,
             UiCommand::OpenChat(_) | UiCommand::SendText { .. } => {}
+            UiCommand::OpenComments { .. }
+            | UiCommand::CloseComments { .. }
+            | UiCommand::LoadOlderComments { .. }
+            | UiCommand::SendComment { .. }
+            | UiCommand::LoadPostStats { .. }
+            | UiCommand::LoadCommentsInfo { .. } => {}
             UiCommand::EditText { .. } | UiCommand::Delete { .. } => {}
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
@@ -1710,6 +1830,7 @@ async fn demo_flow(
             muted: i == 3,
             // The demo account owns its channel, so the composer stays available.
             can_write: true,
+            comments_enabled: i == 3,
         })
         .collect();
     order_chats(&mut chats);
@@ -1760,6 +1881,8 @@ async fn demo_flow(
     // Serve the chat screen: history, sending, images and files.
     let mut demo_histories: std::collections::HashMap<i64, Vec<MessageRow>> =
         [(1, demo_history(1, t))].into_iter().collect();
+    let mut demo_comments: std::collections::HashMap<(i64, i64), Vec<MessageRow>> =
+        std::collections::HashMap::new();
     while let Some(cmd) = commands.recv().await {
         match cmd {
             UiCommand::CheckSelfPresence { .. } => {
@@ -1786,6 +1909,104 @@ async fn demo_flow(
                     messages,
                     has_more: true,
                 });
+            }
+            UiCommand::OpenComments { chat_id, post_id } => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let list = demo_comments
+                    .entry((chat_id, post_id))
+                    .or_insert_with(|| demo_comments_seed(chat_id, post_id, now_ms()))
+                    .clone();
+                let _ = ui.send(UiEvent::CommentsLoaded {
+                    chat_id,
+                    post_id,
+                    messages: list,
+                    has_more: false,
+                });
+            }
+            UiCommand::LoadOlderComments {
+                chat_id, post_id, ..
+            } => {
+                let _ = ui.send(UiEvent::OlderComments {
+                    chat_id,
+                    post_id,
+                    messages: Vec::new(),
+                    has_more: false,
+                });
+            }
+            UiCommand::SendComment {
+                chat_id,
+                post_id,
+                text,
+                cid,
+                ..
+            } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let mut row = demo_row(
+                    cid.wrapping_add(5_000_000_000),
+                    true,
+                    &text,
+                    now_ms(),
+                    Delivery::Sent,
+                );
+                row.cid = Some(cid);
+                row.sender = "Вы".into();
+                demo_comments
+                    .entry((chat_id, post_id))
+                    .or_default()
+                    .push(row.clone());
+                let count = if let Some(post) = demo_histories
+                    .get_mut(&chat_id)
+                    .and_then(|h| h.iter_mut().find(|m| m.id == post_id))
+                {
+                    let next = post.comments_count.unwrap_or(0).saturating_add(1);
+                    post.comments_count = Some(next);
+                    next
+                } else {
+                    1
+                };
+                let _ = ui.send(UiEvent::CommentSent {
+                    chat_id,
+                    post_id,
+                    cid,
+                    message: row,
+                });
+                let _ = ui.send(UiEvent::CommentsInfo {
+                    chat_id,
+                    updates: vec![(post_id, count)],
+                });
+            }
+            UiCommand::LoadPostStats {
+                chat_id,
+                message_ids,
+            } => {
+                let views: Vec<(i64, i32)> = message_ids
+                    .into_iter()
+                    .map(|id| {
+                        let v = demo_histories
+                            .get(&chat_id)
+                            .and_then(|h| h.iter().find(|m| m.id == id))
+                            .and_then(|m| m.views)
+                            .unwrap_or(12_200);
+                        (id, v)
+                    })
+                    .collect();
+                let _ = ui.send(UiEvent::PostStats { chat_id, views });
+            }
+            UiCommand::LoadCommentsInfo { chat_id, post_ids } => {
+                let updates: Vec<(i64, i32)> = post_ids
+                    .into_iter()
+                    .map(|id| {
+                        let c = demo_histories
+                            .get(&chat_id)
+                            .and_then(|h| h.iter().find(|m| m.id == id))
+                            .and_then(|m| m.comments_count)
+                            .unwrap_or(0);
+                        (id, c)
+                    })
+                    .collect();
+                if !updates.is_empty() {
+                    let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates });
+                }
             }
             UiCommand::LoadOlder { chat_id, before } => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2658,10 +2879,97 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
             image: Some("demo://photo/640x360".into()),
             sensitive: false,
         });
+        multi.views = Some(22_600);
+        multi.comments_count = Some(23);
+        multi.sender.clear();
+        with_share.views = Some(12_800);
+        with_share.comments_count = Some(12);
+        with_share.sender.clear();
         rows.push(multi);
         rows.push(with_share);
+
+        // A photo post in the reference layout: media, caption, reaction pills,
+        // views + time on one line and the comments footer below.
+        let mut weather = demo_row(
+            chat_id * 100 + 40,
+            false,
+            "Снегопады придут на смену морозам. Потепление сохранится в регионе на все выходные.",
+            now - 15_000,
+            Delivery::Sent,
+        );
+        weather.cid = None;
+        weather.sender.clear();
+        weather.attachments = vec![Attachment::Photo {
+            photo_id: Some(4244),
+            url: "demo://photo/640x420".into(),
+            width: 640,
+            height: 360,
+        }];
+        weather.reactions = [
+            ("👍", 86),
+            ("🎄", 36),
+            ("😭", 17),
+            ("🎅", 4),
+            ("❤️", 3),
+            ("🤣", 1),
+        ]
+        .into_iter()
+        .map(|(emoji, count)| ReactionCount {
+            emoji: emoji.to_string(),
+            count,
+            mine: false,
+        })
+        .collect();
+        weather.views = Some(12_200);
+        weather.comments_count = Some(5);
+        rows.push(weather);
     }
     rows
+}
+
+/// Demo comments under a channel post.
+fn demo_comments_seed(chat_id: i64, post_id: i64, now: i64) -> Vec<MessageRow> {
+    let samples: [(&str, &str); 5] = [
+        (
+            "Мария",
+            "Ура, наконец-то отпустит! А то неделю не могли отогреться.",
+        ),
+        (
+            "Игорь",
+            "Вчера машину из сугроба полчаса откапывал, а сегодня уже слякоть.",
+        ),
+        (
+            "Светлана",
+            "Снежно — это лучше, чем этот страшный ледяной ветер.",
+        ),
+        (
+            "Пётр",
+            "В Новосибирске от метели пару дорог не чистили до обеда, интересно, как сейчас.",
+        ),
+        ("Анна", "Спасибо за новость! Будем ждать снег."),
+    ];
+    samples
+        .into_iter()
+        .enumerate()
+        .map(|(i, (who, text))| {
+            let mut row = demo_row(
+                post_id * 1_000 + i as i64 + 1,
+                false,
+                text,
+                now - (40 - i as i64 * 6) * 60_000,
+                Delivery::Sent,
+            );
+            row.cid = None;
+            row.sender = who.to_string();
+            row.reactions = vec![ReactionCount {
+                emoji: "👍".into(),
+                count: (i % 3 + 1) as i32,
+                mine: false,
+            }];
+            let _ = chat_id;
+            row
+        })
+        .collect()
 }
 
 // ---- real ----------------------------------------------------------------------------------
@@ -3592,15 +3900,180 @@ async fn run_logged_in(
                             }
                         });
                     }
+                    UiCommand::OpenComments { chat_id, post_id } => {
+                        let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                let _ = max_core::comments::subscribe_comments(&t, chat_id, post_id, true).await;
+                                let list = max_core::comments::comments_history(
+                                    &t,
+                                    chat_id,
+                                    post_id,
+                                    -1,
+                                    max_core::comments::COMMENTS_PAGE,
+                                )
+                                .await?;
+                                resolve_names(&t, &names, list.iter().flat_map(sender_ids)).await;
+                                let info = max_core::comments::comments_info(&t, chat_id, &[post_id])
+                                    .await
+                                    .unwrap_or_default();
+                                Ok::<_, CoreError>((list, info))
+                            }
+                            .await;
+                            match result {
+                                Ok((list, info)) => {
+                                    let has_more = list.len()
+                                        >= usize::try_from(max_core::comments::COMMENTS_PAGE).unwrap_or(30);
+                                    let messages = {
+                                        let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                        list.iter().map(|m| names.row(m)).collect()
+                                    };
+                                    let _ = ui.send(UiEvent::CommentsLoaded {
+                                        chat_id,
+                                        post_id,
+                                        messages,
+                                        has_more,
+                                    });
+                                    if !info.is_empty() {
+                                        let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates: info });
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::CommentsFailed {
+                                        chat_id,
+                                        post_id,
+                                        error: message(&e),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::CloseComments { chat_id, post_id } => {
+                        let handle = handle.clone();
+                        tokio::spawn(async move {
+                            if let Ok(t) = handle.transport() {
+                                let _ = max_core::comments::subscribe_comments(&t, chat_id, post_id, false).await;
+                            }
+                        });
+                    }
+                    UiCommand::LoadOlderComments { chat_id, post_id, before } => {
+                        let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                let list = max_core::comments::comments_history(
+                                    &t,
+                                    chat_id,
+                                    post_id,
+                                    before,
+                                    max_core::comments::COMMENTS_PAGE,
+                                )
+                                .await?;
+                                resolve_names(&t, &names, list.iter().flat_map(sender_ids)).await;
+                                Ok::<_, CoreError>(list)
+                            }
+                            .await;
+                            match result {
+                                Ok(list) => {
+                                    let has_more = list.len()
+                                        >= usize::try_from(max_core::comments::COMMENTS_PAGE).unwrap_or(30);
+                                    let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                    let _ = ui.send(UiEvent::OlderComments {
+                                        chat_id,
+                                        post_id,
+                                        messages: list.iter().map(|m| names.row(m)).collect(),
+                                        has_more,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::CommentsFailed {
+                                        chat_id,
+                                        post_id,
+                                        error: message(&e),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::SendComment { chat_id, post_id, text, elements, cid } => {
+                        let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                let sent = max_core::comments::send_comment(
+                                    &t, chat_id, post_id, &text, cid, None, &elements,
+                                )
+                                .await?;
+                                resolve_names(&t, &names, sender_ids(&sent.message)).await;
+                                let info = max_core::comments::comments_info(&t, chat_id, &[post_id])
+                                    .await
+                                    .unwrap_or_default();
+                                Ok::<_, CoreError>((sent, info))
+                            }
+                            .await;
+                            match result {
+                                Ok((sent, info)) => {
+                                    let row = {
+                                        let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                        names.row(&sent.message)
+                                    };
+                                    let _ = ui.send(UiEvent::CommentSent {
+                                        chat_id,
+                                        post_id,
+                                        cid,
+                                        message: row,
+                                    });
+                                    if !info.is_empty() {
+                                        let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates: info });
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::CommentSendFailed {
+                                        post_id,
+                                        text,
+                                        error: message(&e),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoadPostStats { chat_id, message_ids } => {
+                        let handle = handle.clone();
+                        tokio::spawn(async move {
+                            let Ok(t) = handle.transport() else { return };
+                            match max_core::comments::message_stats(&t, chat_id, &message_ids).await {
+                                Ok(views) if !views.is_empty() => {
+                                    let _ = ui.send(UiEvent::PostStats { chat_id, views });
+                                }
+                                Ok(_) => {}
+                                Err(e) => crate::trace::note(&format!("post stats failed: {e}")),
+                            }
+                        });
+                    }
+                    UiCommand::LoadCommentsInfo { chat_id, post_ids } => {
+                        let handle = handle.clone();
+                        tokio::spawn(async move {
+                            let Ok(t) = handle.transport() else { return };
+                            match max_core::comments::comments_info(&t, chat_id, &post_ids).await {
+                                Ok(updates) if !updates.is_empty() => {
+                                    let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates });
+                                }
+                                Ok(_) => {}
+                                Err(e) => crate::trace::note(&format!("comments info failed: {e}")),
+                            }
+                        });
+                    }
                     UiCommand::React {
                         chat_id,
                         message_id,
                         emoji,
+                        post_id,
                     } => {
                         tokio::spawn(async move {
                             let sent = async {
                                 let t = handle.transport()?;
-                                messages::react(&t, chat_id, message_id, &emoji).await
+                                messages::react(&t, chat_id, message_id, &emoji, post_id).await
                             }
                             .await;
                             let _ = ui.send(match sent {
@@ -3623,11 +4096,12 @@ async fn run_logged_in(
                     UiCommand::CancelReaction {
                         chat_id,
                         message_id,
+                        post_id,
                     } => {
                         tokio::spawn(async move {
                             let sent = async {
                                 let t = handle.transport()?;
-                                messages::cancel_reaction(&t, chat_id, message_id).await
+                                messages::cancel_reaction(&t, chat_id, message_id, post_id).await
                             }
                             .await;
                             let _ = ui.send(match sent {
@@ -5035,25 +5509,59 @@ impl Names {
     pub fn ui_event(&self, event: max_core::events::ServerEvent) -> Option<UiEvent> {
         use max_core::events::ServerEvent as E;
         Some(match event {
-            E::Message(new) => UiEvent::MessageAdded {
-                chat_id: new.chat_id,
-                message: self.row(&new.message),
+            E::Message(new) => match new.post_id {
+                // A comment on a channel post is not a post of the channel itself.
+                Some(post_id) => UiEvent::CommentPushed {
+                    chat_id: new.chat_id,
+                    post_id,
+                    message: self.row(&new.message),
+                },
+                None => UiEvent::MessageAdded {
+                    chat_id: new.chat_id,
+                    message: self.row(&new.message),
+                },
             },
-            E::Edited { chat_id, message } => UiEvent::MessageEdited {
+            E::Edited {
                 chat_id,
-                attachments_omitted: message.attaches.is_none(),
-                message: self.row(&message),
+                post_id,
+                message,
+            } => match post_id {
+                Some(post_id) => UiEvent::CommentEditedPushed {
+                    chat_id,
+                    post_id,
+                    message: self.row(&message),
+                },
+                None => UiEvent::MessageEdited {
+                    chat_id,
+                    attachments_omitted: message.attaches.is_none(),
+                    message: self.row(&message),
+                },
             },
             E::Deleted {
                 chat_id,
+                post_id,
                 message_ids,
-            } => UiEvent::MessagesDeleted {
-                chat_id,
-                ids: message_ids,
+            } => match post_id {
+                Some(post_id) => UiEvent::CommentsRemoved {
+                    chat_id,
+                    post_id,
+                    ids: message_ids,
+                },
+                None => UiEvent::MessagesDeleted {
+                    chat_id,
+                    ids: message_ids,
+                },
             },
-            E::DeletedRange { chat_id, from, to } => {
-                UiEvent::MessagesDeletedRange { chat_id, from, to }
-            }
+            E::DeletedRange {
+                chat_id,
+                post_id: None,
+                from,
+                to,
+            } => UiEvent::MessagesDeletedRange { chat_id, from, to },
+            // A range deletion of comments must never clear posts of the channel.
+            E::DeletedRange {
+                post_id: Some(_), ..
+            } => return None,
             E::Typing {
                 chat_id, user_id, ..
             } if user_id != self.me => UiEvent::Typing {
@@ -5168,6 +5676,8 @@ impl Names {
                     .unwrap_or_else(|| self.name(l.message.sender))
             }),
             marks,
+            views: m.stats.as_ref().and_then(|s| s.views),
+            comments_count: m.comments_info.as_ref().map(|c| c.total_count),
         }
     }
 
@@ -5866,6 +6376,11 @@ fn chat_row_with(
         ChatKind::Dialog | ChatKind::Saved | ChatKind::Group => true,
     };
     let is_bot = kind == ChatKind::Dialog && peer_is_bot;
+    let comments_enabled = kind == ChatKind::Channel
+        && chat
+            .options
+            .as_ref()
+            .is_none_or(|o| o.get("COMMENTS_DISABLED") != Some(&true));
     ChatRow {
         id: chat.id,
         title,
@@ -5884,6 +6399,7 @@ fn chat_row_with(
         pin_index: 0,
         muted: false,
         can_write,
+        comments_enabled,
     }
 }
 
@@ -5954,6 +6470,7 @@ mod tests {
                 chat_id: 1,
                 message_id: 2,
                 emoji: "👍".into(),
+                post_id: None,
             },
             UiCommand::SetGhost { on: true },
         ] {
@@ -6725,6 +7242,97 @@ mod tests {
                 mark: 50
             })
         ));
+    }
+
+    #[test]
+    fn comment_pushes_never_touch_channel_posts() {
+        use max_core::events::ServerEvent as E;
+        use max_proto::schema::types::{CommentsInfo, Message, MessageStats};
+        let names = Names::from_login(&login_with(vec![]));
+        let msg = || Message {
+            id: 11,
+            time: 100,
+            type_: "USER".to_string(),
+            text: Some("комментарий".into()),
+            stats: Some(MessageStats {
+                views: Some(12200),
+                ..Default::default()
+            }),
+            comments_info: Some(CommentsInfo { total_count: 5 }),
+            ..Default::default()
+        };
+        let push = max_core::messages::NewMessage {
+            chat_id: 4,
+            post_id: Some(440),
+            message: msg(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            names.ui_event(E::Message(Box::new(push))),
+            Some(UiEvent::CommentPushed {
+                chat_id: 4,
+                post_id: 440,
+                ..
+            })
+        ));
+        assert!(matches!(
+            names.ui_event(E::Edited {
+                chat_id: 4,
+                post_id: Some(440),
+                message: Box::new(msg()),
+            }),
+            Some(UiEvent::CommentEditedPushed { post_id: 440, .. })
+        ));
+        assert!(matches!(
+            names.ui_event(E::Deleted {
+                chat_id: 4,
+                post_id: Some(440),
+                message_ids: vec![11],
+            }),
+            Some(UiEvent::CommentsRemoved { post_id: 440, .. })
+        ));
+        assert!(
+            names
+                .ui_event(E::DeletedRange {
+                    chat_id: 4,
+                    post_id: Some(440),
+                    from: 1,
+                    to: 200,
+                })
+                .is_none()
+        );
+
+        // Without postId it is an ordinary channel post, and stats/comments land on the row.
+        let post_push = max_core::messages::NewMessage {
+            chat_id: 4,
+            message: msg(),
+            ..Default::default()
+        };
+        match names.ui_event(E::Message(Box::new(post_push))) {
+            Some(UiEvent::MessageAdded { message, .. }) => {
+                assert_eq!(message.views, Some(12200));
+                assert_eq!(message.comments_count, Some(5));
+            }
+            other => panic!("expected MessageAdded, got {other:?}"),
+        }
+
+        // Channel options control whether comment footers are offered.
+        let channel = |opts: Vec<(&str, bool)>| Chat {
+            id: 4,
+            type_: "CHANNEL".to_string(),
+            options: Some(opts.into_iter().map(|(k, v)| (k.to_string(), v)).collect()),
+            ..Default::default()
+        };
+        assert!(
+            names
+                .chat_row(&channel(vec![("COMMENTS_DISABLED", false)]))
+                .comments_enabled
+        );
+        assert!(
+            !names
+                .chat_row(&channel(vec![("COMMENTS_DISABLED", true)]))
+                .comments_enabled
+        );
     }
 
     #[test]

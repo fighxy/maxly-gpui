@@ -232,10 +232,11 @@ pub async fn react(
     chat_id: i64,
     message_id: i64,
     emoji: &str,
+    post_id: Option<i64>,
 ) -> Result<ReactionInfo> {
     let params = max_proto::schema::packets::reactions::msg_react::Parameters {
         chat_id,
-        post_id: None,
+        post_id,
         message_id,
         reaction: max_proto::schema::types::MessageReaction {
             reaction_type: REACTION_EMOJI.to_string(),
@@ -252,10 +253,11 @@ pub async fn cancel_reaction(
     transport: &Transport,
     chat_id: i64,
     message_id: i64,
+    post_id: Option<i64>,
 ) -> Result<ReactionInfo> {
     let params = max_proto::schema::packets::reactions::cancel_reaction::Parameters {
         chat_id,
-        post_id: None,
+        post_id,
         message_id,
     };
     let response: max_proto::schema::packets::reactions::cancel_reaction::Response =

@@ -206,6 +206,37 @@ pub(crate) fn glide_step(remaining: f32) -> f32 {
     remaining.signum() * step
 }
 
+/// Compact channel view counter in the Russian UI style: `999`, `12,2K`, `22,6K`, `1,5M`.
+pub(crate) fn compact_views(views: i32) -> String {
+    fn scaled(v: f64, suffix: &str) -> String {
+        let s = format!("{v:.1}").replace('.', ",");
+        let s = s
+            .strip_suffix(",0")
+            .map_or_else(|| s.clone(), str::to_string);
+        format!("{s}{suffix}")
+    }
+    let n = f64::from(views.max(0));
+    if n < 1_000. {
+        format!("{}", views.max(0))
+    } else if n < 1_000_000. {
+        scaled(n / 1_000., "K")
+    } else {
+        scaled(n / 1_000_000., "M")
+    }
+}
+
+/// Label of the comments footer on a channel post: a count with Russian plural, or an
+/// invitation to comment when there are no comments yet.
+pub(crate) fn comments_label(count: Option<i32>) -> String {
+    match count {
+        Some(n) if n > 0 => format!(
+            "{n} {}",
+            crate::backend::plural(i64::from(n), "комментарий", "комментария", "комментариев")
+        ),
+        _ => "Комментировать".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -328,5 +359,32 @@ mod tests {
         assert_eq!(human_size(512), "512 Б");
         assert_eq!(human_size(245_760), "240 КБ");
         assert_eq!(human_size(5 * 1024 * 1024), "5.0 МБ");
+    }
+}
+
+#[cfg(test)]
+mod post_stats_format_tests {
+    #[test]
+    fn compact_views_ru() {
+        assert_eq!(super::compact_views(86), "86");
+        assert_eq!(super::compact_views(999), "999");
+        assert_eq!(super::compact_views(1000), "1K");
+        assert_eq!(super::compact_views(12200), "12,2K");
+        assert_eq!(super::compact_views(22600), "22,6K");
+        assert_eq!(super::compact_views(12500), "12,5K");
+        assert_eq!(super::compact_views(1_200_000), "1,2M");
+        assert_eq!(super::compact_views(2_000_000), "2M");
+        assert_eq!(super::compact_views(-5), "0");
+    }
+
+    #[test]
+    fn comments_label_ru() {
+        assert_eq!(super::comments_label(None), "Комментировать");
+        assert_eq!(super::comments_label(Some(0)), "Комментировать");
+        assert_eq!(super::comments_label(Some(1)), "1 комментарий");
+        assert_eq!(super::comments_label(Some(5)), "5 комментариев");
+        assert_eq!(super::comments_label(Some(21)), "21 комментарий");
+        assert_eq!(super::comments_label(Some(23)), "23 комментария");
+        assert_eq!(super::comments_label(Some(25)), "25 комментариев");
     }
 }

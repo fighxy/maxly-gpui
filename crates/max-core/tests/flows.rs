@@ -1191,3 +1191,130 @@ async fn pin_mute_unread_leave_and_delete() {
     delete_for_me(t, 9).await.unwrap();
     let _keep = srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn channel_views_and_comments_flow() {
+    use max_core::comments::{
+        comments_history, comments_info, message_stats, send_comment, subscribe_comments,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+
+        // Newest page of comments: CHAT_HISTORY carries postId and from = -1.
+        let (seq, body) = s.expect(Opcode::ChatHistory).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(get(&body, "postId").as_i64(), Some(900));
+        assert_eq!(get(&body, "from").as_i64(), Some(-1));
+        assert_eq!(get(&body, "backward").as_i64(), Some(30));
+        let c1 = map(&[
+            ("id", 11i64.into()),
+            ("time", 100i64.into()),
+            ("type", "USER".into()),
+            ("sender", 7i64.into()),
+            ("text", "первый".into()),
+        ]);
+        let c2 = map(&[
+            ("id", 12i64.into()),
+            ("time", 200i64.into()),
+            ("type", "USER".into()),
+            ("sender", 8i64.into()),
+            ("text", "второй".into()),
+        ]);
+        s.reply(
+            Opcode::ChatHistory,
+            seq,
+            &map(&[("messages", Value::Array(vec![c2, c1]))]),
+        )
+        .await;
+
+        // Sending a comment: MSG_SEND has top-level postId.
+        let (seq, body) = s.expect(Opcode::MessagingSend).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(get(&body, "postId").as_i64(), Some(900));
+        assert_eq!(
+            get(get(&body, "message"), "text").as_str(),
+            Some("комментарий")
+        );
+        assert_eq!(get(get(&body, "message"), "cid").as_i64(), Some(555));
+        let sent_msg = map(&[
+            ("id", 13i64.into()),
+            ("time", 300i64.into()),
+            ("type", "USER".into()),
+            ("sender", 1i64.into()),
+            ("cid", 555i64.into()),
+            ("text", "комментарий".into()),
+        ]);
+        s.reply(
+            Opcode::MessagingSend,
+            seq,
+            &map(&[("chatId", Value::from(-100i64)), ("message", sent_msg)]),
+        )
+        .await;
+
+        // Subscribing to a post's comment pushes.
+        let (seq, body) = s.expect(Opcode::ChatSubscribe).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(get(&body, "postId").as_i64(), Some(900));
+        assert_eq!(get(&body, "subscribe").as_bool(), Some(true));
+        s.reply(Opcode::ChatSubscribe, seq, &map(&[])).await;
+
+        // Comment counters via opcode 91.
+        let (seq, body) = s.expect(Opcode::GetCommentsUpdates).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(
+            get(&body, "postIds").as_array().unwrap()[0].as_i64(),
+            Some(900)
+        );
+        s.reply(
+            Opcode::GetCommentsUpdates,
+            seq,
+            &map(&[(
+                "commentsInfoUpdates",
+                Value::Array(vec![map(&[
+                    ("postId", 900i64.into()),
+                    ("commentsInfo", map(&[("totalCount", 23.into())])),
+                ])]),
+            )]),
+        )
+        .await;
+
+        // View counters via opcode 74: keys of `stats` are message ids.
+        let (seq, body) = s.expect(Opcode::MsgGetStat).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(
+            get(&body, "messageIds").as_array().unwrap()[0].as_i64(),
+            Some(900)
+        );
+        let stats = Value::Map(vec![(
+            Value::from(900i64),
+            map(&[("views", 12200i64.into()), ("forwards", 4i64.into())]),
+        )]);
+        s.reply(Opcode::MsgGetStat, seq, &map(&[("stats", stats)]))
+            .await;
+    });
+
+    let session = Session::start(client, &config(), &mut p, &env())
+        .await
+        .unwrap();
+    let t = session.transport();
+    let page = comments_history(t, -100, 900, -1, 30).await.unwrap();
+    assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), [11, 12]);
+    let sent = send_comment(t, -100, 900, "комментарий", 555, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(sent.message.id, 13);
+    subscribe_comments(t, -100, 900, true).await.unwrap();
+    assert_eq!(comments_info(t, -100, &[900]).await.unwrap(), [(900, 23)]);
+    assert_eq!(
+        message_stats(t, -100, &[900]).await.unwrap(),
+        [(900, 12200)]
+    );
+    drop(session);
+    srv.await.unwrap();
+}

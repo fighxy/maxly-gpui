@@ -628,6 +628,42 @@ struct FoundMessage {
     message: MessageRow,
 }
 
+/// State of the channel-post comments overlay while it is open.
+struct CommentsView {
+    chat_id: i64,
+    post_id: i64,
+    title: String,
+    post_preview: String,
+    loading: bool,
+    error: Option<String>,
+    rows: Vec<MessageRow>,
+    has_more: bool,
+    loading_more: bool,
+}
+
+/// Toggle `emoji` on a row's local reaction chips; returns `true` when it removed ours.
+fn toggle_reaction_chips(row: &mut MessageRow, emoji: &str) -> bool {
+    let removing = row.reactions.iter().any(|r| r.mine && r.emoji == emoji);
+    if let Some(prev) = row.reactions.iter_mut().find(|r| r.mine) {
+        prev.mine = false;
+        prev.count -= 1;
+    }
+    row.reactions.retain(|r| r.count > 0);
+    if !removing {
+        if let Some(chip) = row.reactions.iter_mut().find(|r| r.emoji == emoji) {
+            chip.count += 1;
+            chip.mine = true;
+        } else {
+            row.reactions.push(ReactionCount {
+                emoji: emoji.to_string(),
+                count: 1,
+                mine: true,
+            });
+        }
+    }
+    removing
+}
+
 /// Root view of the main window.
 pub struct AppView {
     images: HashMap<String, ImageState>,
@@ -641,6 +677,14 @@ pub struct AppView {
     edit_in_flight: Option<i64>,
     /// Clear composer on the next render after an edit was confirmed.
     pending_composer_clear: bool,
+    /// Open channel-post comments overlay.
+    comments: Option<CommentsView>,
+    /// Bumped on each opening of the comments overlay (keys its enter fade).
+    comments_gen: u64,
+    /// Text input of a new comment in the comments overlay.
+    comment_input: Entity<InputState>,
+    /// Set `comment_input` text on the next render (window access happens there).
+    pending_comment_input: Option<String>,
     /// Last/current floating toast and its visibility (kept for fade-out animation).
     toast: Option<ToastNotice>,
     toast_open: bool,
@@ -921,6 +965,8 @@ impl AppView {
         });
         attachments::cleanup_old_paste_dirs();
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
+        let comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Написать комментарий…"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Найти"));
         let chat_search = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск в чате"));
         let profile_first = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
@@ -951,6 +997,15 @@ impl AppView {
             });
         });
         let subscriptions = vec![
+            cx.subscribe_in(
+                &comment_input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        this.send_comment(window, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -1109,6 +1164,7 @@ impl AppView {
             code,
             password,
             composer,
+            comment_input,
             search,
             search_open: false,
             server_search: None,
@@ -1151,6 +1207,9 @@ impl AppView {
             lotties: HashMap::new(),
             edit_in_flight: None,
             pending_composer_clear: false,
+            comments: None,
+            comments_gen: 0,
+            pending_comment_input: None,
             toast: None,
             toast_open: false,
             toast_gen: 0,
@@ -1293,6 +1352,7 @@ impl AppView {
                 // The full page replaces the rows; media is requested again for
                 // the bubbles that come near the viewport.
                 h.prepared.clear();
+                h.post_meta_prepared.clear();
                 for m in pending {
                     h.add(m);
                 }
@@ -1446,6 +1506,187 @@ impl AppView {
                     self.invalidate_read_check();
                 }
             }
+            UiEvent::CommentsLoaded {
+                chat_id,
+                post_id,
+                messages,
+                has_more,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.rows = messages;
+                    p.loading = false;
+                    p.loading_more = false;
+                    p.has_more = has_more;
+                    p.error = None;
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentsFailed {
+                chat_id,
+                post_id,
+                error,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.loading = false;
+                    p.loading_more = false;
+                    p.error = Some(error);
+                    cx.notify();
+                }
+            }
+            UiEvent::OlderComments {
+                chat_id,
+                post_id,
+                messages,
+                has_more,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    let known: std::collections::HashSet<i64> =
+                        p.rows.iter().map(|m| m.id).collect();
+                    let mut fresh: Vec<MessageRow> = messages
+                        .into_iter()
+                        .filter(|m| m.id == 0 || !known.contains(&m.id))
+                        .collect();
+                    fresh.append(&mut p.rows);
+                    p.rows = fresh;
+                    p.has_more = has_more;
+                    p.loading_more = false;
+                    p.error = None;
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentSent {
+                chat_id,
+                post_id,
+                cid,
+                message,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.rows.retain(|r| !(r.id == 0 && r.cid == Some(cid)));
+                    if !p.rows.iter().any(|r| r.id == message.id) {
+                        p.rows.push(message);
+                        p.rows.sort_by_key(|r| (r.time, r.id));
+                    }
+                    self.pending_comment_input = Some(String::new());
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentSendFailed {
+                post_id,
+                text,
+                error,
+                ..
+            } => {
+                if self.comments.as_ref().is_some_and(|p| p.post_id == post_id) {
+                    if self.comment_input.read(cx).value().trim().is_empty() {
+                        self.pending_comment_input = Some(text);
+                    }
+                    self.show_toast(format!("Не удалось отправить комментарий: {error}"), cx);
+                }
+            }
+            UiEvent::PostStats { chat_id, views } => {
+                let mut changed = Vec::new();
+                if let Some(h) = self.histories.get_mut(&chat_id) {
+                    for (id, v) in views {
+                        if let Some(m) = h.messages.iter_mut().find(|m| m.id == id)
+                            && m.views != Some(v)
+                        {
+                            m.views = Some(v);
+                            changed.push(id);
+                        }
+                    }
+                }
+                for id in changed {
+                    self.remeasure_id(chat_id, id);
+                }
+                cx.notify();
+            }
+            UiEvent::CommentsInfo { chat_id, updates } => {
+                let mut changed = Vec::new();
+                if let Some(h) = self.histories.get_mut(&chat_id) {
+                    for (id, count) in updates {
+                        if let Some(m) = h.messages.iter_mut().find(|m| m.id == id)
+                            && m.comments_count != Some(count)
+                        {
+                            m.comments_count = Some(count);
+                            changed.push(id);
+                        }
+                    }
+                }
+                for id in changed {
+                    self.remeasure_id(chat_id, id);
+                }
+                cx.notify();
+            }
+            UiEvent::CommentPushed {
+                chat_id,
+                post_id,
+                message,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    if !p.rows.iter().any(|r| r.id == message.id) {
+                        p.rows.push(message);
+                        p.rows.sort_by_key(|r| (r.time, r.id));
+                    }
+                    cx.notify();
+                }
+                let _ = self.commands.send(UiCommand::LoadCommentsInfo {
+                    chat_id,
+                    post_ids: vec![post_id],
+                });
+            }
+            UiEvent::CommentEditedPushed {
+                chat_id,
+                post_id,
+                message,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                    && let Some(row) = p.rows.iter_mut().find(|r| r.id == message.id)
+                {
+                    *row = message;
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentsRemoved {
+                chat_id,
+                post_id,
+                ids,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.rows.retain(|r| !ids.contains(&r.id));
+                    cx.notify();
+                }
+                let _ = self.commands.send(UiCommand::LoadCommentsInfo {
+                    chat_id,
+                    post_ids: vec![post_id],
+                });
+            }
             UiEvent::Reactions {
                 chat_id,
                 message_id,
@@ -1542,6 +1783,8 @@ impl AppView {
             }
             UiEvent::LoggedOut => {
                 self.viewer = None;
+                self.comments = None;
+                self.pending_comment_input = None;
                 self.video = None;
                 self.video_pending = None;
                 self.account = None;
@@ -2746,14 +2989,7 @@ impl AppView {
         info: &messages::ReactionInfo,
         known_yours: bool,
     ) {
-        let found = {
-            let Some(row) = self
-                .histories
-                .get_mut(&chat_id)
-                .and_then(|h| h.messages.iter_mut().find(|m| m.id == message_id))
-            else {
-                return;
-            };
+        let update_row = |row: &mut MessageRow| {
             let kept = row
                 .reactions
                 .iter()
@@ -2765,11 +3001,30 @@ impl AppView {
                 kept.as_deref()
             };
             row.reactions = reaction_counts(info, yours);
-            true
         };
-        if found {
+        let mut in_history = false;
+        if let Some(row) = self
+            .histories
+            .get_mut(&chat_id)
+            .and_then(|h| h.messages.iter_mut().find(|m| m.id == message_id))
+        {
+            update_row(row);
+            in_history = true;
+        }
+        let mut in_comments = false;
+        if let Some(row) = self
+            .comments
+            .as_mut()
+            .filter(|p| p.chat_id == chat_id)
+            .and_then(|p| p.rows.iter_mut().find(|r| r.id == message_id))
+        {
+            update_row(row);
+            in_comments = true;
+        }
+        if in_history {
             self.remeasure_id(chat_id, message_id);
         }
+        let _ = in_comments || in_history;
     }
 
     /// The plate we show for a chat: the server's list, or the usual emoji.
@@ -2786,6 +3041,40 @@ impl AppView {
     }
 
     fn toggle_reaction(&mut self, chat_id: i64, message_id: i64, emoji: &str) {
+        let comment_post = self
+            .comments
+            .as_ref()
+            .filter(|p| p.chat_id == chat_id)
+            .and_then(|p| {
+                p.rows
+                    .iter()
+                    .position(|r| r.id == message_id)
+                    .map(|pos| (p.post_id, pos))
+            });
+        if let Some((post_id, pos)) = comment_post {
+            let removing = if let Some(p) = self.comments.as_mut() {
+                toggle_reaction_chips(&mut p.rows[pos], emoji)
+            } else {
+                false
+            };
+            let command = if removing {
+                UiCommand::CancelReaction {
+                    chat_id,
+                    message_id,
+                    post_id: Some(post_id),
+                }
+            } else {
+                UiCommand::React {
+                    chat_id,
+                    message_id,
+                    emoji: emoji.to_string(),
+                    post_id: Some(post_id),
+                }
+            };
+            let _ = self.commands.send(command);
+            self.reaction_picker = None;
+            return;
+        }
         let Some(row) = self
             .histories
             .get_mut(&chat_id)
@@ -2793,34 +3082,19 @@ impl AppView {
         else {
             return;
         };
-        let removing = row.reactions.iter().any(|r| r.mine && r.emoji == emoji);
-        if let Some(prev) = row.reactions.iter_mut().find(|r| r.mine) {
-            prev.mine = false;
-            prev.count -= 1;
-        }
-        row.reactions.retain(|r| r.count > 0);
-        if !removing {
-            if let Some(chip) = row.reactions.iter_mut().find(|r| r.emoji == emoji) {
-                chip.count += 1;
-                chip.mine = true;
-            } else {
-                row.reactions.push(ReactionCount {
-                    emoji: emoji.to_string(),
-                    count: 1,
-                    mine: true,
-                });
-            }
-        }
+        let removing = toggle_reaction_chips(row, emoji);
         let command = if removing {
             UiCommand::CancelReaction {
                 chat_id,
                 message_id,
+                post_id: None,
             }
         } else {
             UiCommand::React {
                 chat_id,
                 message_id,
                 emoji: emoji.to_string(),
+                post_id: None,
             }
         };
         let _ = self.commands.send(command);
@@ -6982,6 +7256,20 @@ impl AppView {
             .h(px(16.))
             .items_center()
             .gap_1()
+            .when_some(m.views, |this, views| {
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(Icon::new(Lucide::Eye).size(px(14.)).text_color(muted))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(crate::format::compact_views(views)),
+                        ),
+                )
+            })
             .child(div().text_xs().text_color(muted).child(format!(
                 "{}{}",
                 if m.edited { "изменено · " } else { "" },
@@ -8940,6 +9228,505 @@ impl AppView {
     /// Fill, text and the dimmer time colour of a message bubble.
     ///
     /// Own messages keep MAX's blue in both themes; see [`palette`].
+    /// Batch-request channel view counters and comment counts for visible post rows once.
+    fn prefetch_post_meta(&mut self, chat_id: i64, ix: usize) {
+        let comments_enabled = match &self.screen {
+            Screen::Main { chats, .. } => chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .is_some_and(|c| c.kind == ChatKind::Channel && c.comments_enabled),
+            _ => false,
+        };
+        let (stats_ids, comments_ids) = {
+            let Some(history) = self.histories.get_mut(&chat_id) else {
+                return;
+            };
+            let len = history.messages.len();
+            if len == 0 {
+                return;
+            }
+            let start = ix.saturating_sub(MEDIA_PREFETCH_ROWS);
+            let end = (ix + MEDIA_PREFETCH_ROWS + 1).min(len);
+            let mut stats_ids = Vec::new();
+            let mut comments_ids = Vec::new();
+            for m in &history.messages[start..end] {
+                if m.id == 0 || m.delivery != Delivery::Sent {
+                    continue;
+                }
+                let key = row_key(m);
+                if history.post_meta_prepared.contains(&key) {
+                    continue;
+                }
+                history.post_meta_prepared.insert(key);
+                stats_ids.push(m.id);
+                if comments_enabled || m.comments_count.is_some() {
+                    comments_ids.push(m.id);
+                }
+            }
+            (stats_ids, comments_ids)
+        };
+        if !stats_ids.is_empty() {
+            let _ = self.commands.send(UiCommand::LoadPostStats {
+                chat_id,
+                message_ids: stats_ids,
+            });
+        }
+        if !comments_ids.is_empty() {
+            let _ = self.commands.send(UiCommand::LoadCommentsInfo {
+                chat_id,
+                post_ids: comments_ids,
+            });
+        }
+    }
+
+    /// Open the comments overlay for a channel post and ask for its first page.
+    fn open_comments(
+        &mut self,
+        chat_id: i64,
+        post_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = match &self.screen {
+            Screen::Main { chats, .. } => chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .map(|c| c.title.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let post_preview = self
+            .histories
+            .get(&chat_id)
+            .and_then(|h| h.messages.iter().find(|m| m.id == post_id))
+            .map(|m| {
+                if m.text.is_empty() {
+                    m.preview()
+                } else {
+                    m.text.chars().take(140).collect()
+                }
+            })
+            .unwrap_or_default();
+        if !self
+            .commands
+            .send(UiCommand::OpenComments { chat_id, post_id })
+            .is_ok()
+        {
+            self.show_toast("Не удалось открыть комментарии: нет соединения".into(), cx);
+            return;
+        }
+        self.comments_gen = self.comments_gen.wrapping_add(1);
+        self.pending_comment_input = Some(String::new());
+        self.comment_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.comments = Some(CommentsView {
+            chat_id,
+            post_id,
+            title,
+            post_preview,
+            loading: true,
+            error: None,
+            rows: Vec::new(),
+            has_more: false,
+            loading_more: false,
+        });
+        let handle = self.comment_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.comments.take() {
+            let _ = self.commands.send(UiCommand::CloseComments {
+                chat_id: panel.chat_id,
+                post_id: panel.post_id,
+            });
+            cx.notify();
+        }
+    }
+
+    fn reload_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.comments.as_mut() {
+            panel.loading = true;
+            panel.error = None;
+            let _ = self.commands.send(UiCommand::OpenComments {
+                chat_id: panel.chat_id,
+                post_id: panel.post_id,
+            });
+            cx.notify();
+        }
+    }
+
+    fn load_more_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.comments.as_mut()
+            && panel.has_more
+            && !panel.loading_more
+            && let Some(first) = panel.rows.first()
+        {
+            panel.loading_more = true;
+            let _ = self.commands.send(UiCommand::LoadOlderComments {
+                chat_id: panel.chat_id,
+                post_id: panel.post_id,
+                before: first.time,
+            });
+            cx.notify();
+        }
+    }
+
+    fn send_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &self.comments else {
+            return;
+        };
+        let (chat_id, post_id) = (panel.chat_id, panel.post_id);
+        let text = self.comment_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let elements = max_core::assets::animoji_elements(&text, &[]);
+        let cid = jiff::Timestamp::now().as_millisecond();
+        if self
+            .commands
+            .send(UiCommand::SendComment {
+                chat_id,
+                post_id,
+                text,
+                elements,
+                cid,
+            })
+            .is_ok()
+        {
+            self.comment_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        } else {
+            self.show_toast(
+                "Не удалось отправить комментарий: нет соединения".into(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn comment_item(
+        &self,
+        chat_id: i64,
+        m: &MessageRow,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bpal = palette::bubble(false, dark);
+        let key = row_key(m);
+        let sender = if m.sender.is_empty() {
+            "Подписчик".to_string()
+        } else {
+            m.sender.clone()
+        };
+        let mut photos: Vec<AnyElement> = Vec::new();
+        for a in &m.attachments {
+            if let Attachment::Photo { url, .. } = a
+                && let Some(ImageState::Ready(image)) = self.images.get(url)
+            {
+                photos.push(
+                    img(image.clone())
+                        .w(px(280.))
+                        .h(px(170.))
+                        .rounded(px(8.))
+                        .into_any_element(),
+                );
+            }
+        }
+        v_flex()
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(4.))
+            .rounded(px(10.))
+            .bg(bpal.bg)
+            .text_color(bpal.fg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(bpal.accent)
+                            .child(sender),
+                    )
+                    .child(div().text_xs().text_color(bpal.muted).child(format!(
+                        "{}{}",
+                        if m.edited { "изменено · " } else { "" },
+                        clock(m.time)
+                    ))),
+            )
+            .when(!m.text.is_empty(), |this| {
+                this.child(self.rich_text(m, key, cx))
+            })
+            .children(photos)
+            .when(!m.reactions.is_empty(), |this| {
+                this.child(self.reaction_row(chat_id, m, key, window, cx))
+            })
+            .into_any_element()
+    }
+
+    /// Centered comments dialog of a channel post: context post, pages of comments,
+    /// live reactions and a comment input at the bottom.
+    fn render_comments_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(panel) = &self.comments else {
+            return None;
+        };
+        let chat_id = panel.chat_id;
+        let comment_photo_urls: Vec<String> = panel
+            .rows
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .filter_map(|a| match a {
+                Attachment::Photo { url, .. } if !self.images.contains_key(url) => {
+                    Some(url.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !comment_photo_urls.is_empty() {
+            self.request_images(comment_photo_urls);
+        }
+
+        let panel = self.comments.as_ref()?;
+        let title = panel.title.clone();
+        let preview = panel.post_preview.clone();
+        let loading = panel.loading;
+        let error = panel.error.clone();
+        let empty = panel.rows.is_empty();
+        let has_more = panel.has_more;
+        let loading_more = panel.loading_more;
+        let dark = cx.theme().is_dark();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let view = cx.entity().downgrade();
+
+        let mut body = v_flex().w_full().gap_2();
+        if loading {
+            body = body.child(
+                div()
+                    .w_full()
+                    .py(px(40.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Загрузка комментариев…"),
+            );
+        } else if let Some(err) = error.filter(|_| empty) {
+            body = body
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(format!("Не удалось загрузить комментарии: {err}")),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("comments-retry")
+                            .primary()
+                            .label("Повторить")
+                            .on_click(cx.listener(|this, _, _, cx| this.reload_comments(cx))),
+                    ),
+                );
+        } else {
+            if has_more {
+                let label = if loading_more {
+                    "Загрузка…"
+                } else {
+                    "Показать более ранние"
+                };
+                body = body.child(
+                    h_flex().w_full().justify_center().child(
+                        Button::new("comments-more")
+                            .ghost()
+                            .small()
+                            .label(label)
+                            .disabled(loading_more)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_more_comments(cx))),
+                    ),
+                );
+            }
+            if empty {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .py(px(36.))
+                        .text_center()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Пока нет комментариев — станьте первым"),
+                );
+            } else {
+                for m in &panel.rows {
+                    body = body.child(self.comment_item(chat_id, m, dark, window, cx));
+                }
+            }
+        }
+
+        let esc_view = view.clone();
+        Some(
+            div()
+                .id("comments-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::black().opacity(0.38))
+                .opacity(motion::enter(
+                    (self.comments_gen, "comments-fade"),
+                    window,
+                    cx,
+                ))
+                .capture_action(move |_: &Escape, _window, cx| {
+                    let closed = esc_view
+                        .update(cx, |this, cx| {
+                            this.close_comments(cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if closed {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_comments(cx);
+                }))
+                .child(
+                    v_flex()
+                        .id("comments-card")
+                        .w(px(620.))
+                        .h(px(580.))
+                        .max_w(px(900.))
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().foreground)
+                        .overflow_hidden()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(border)
+                                .child(
+                                    v_flex()
+                                        .gap(px(1.))
+                                        .child(
+                                            div().text_base().font_semibold().child("Комментарии"),
+                                        )
+                                        .when(!title.is_empty(), |this| {
+                                            this.child(
+                                                div().text_xs().text_color(muted).child(title),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new("comments-close")
+                                        .ghost()
+                                        .small()
+                                        .w(px(34.))
+                                        .h(px(34.))
+                                        .tooltip("Закрыть")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_comments(cx);
+                                        }))
+                                        .child(Icon::new(Lucide::X).size(px(18.))),
+                                ),
+                        )
+                        .when(!preview.is_empty(), |this| {
+                            this.child(
+                                div().w_full().px_4().pt_3().child(
+                                    div()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(8.))
+                                        .bg(cx.theme().foreground.opacity(0.05))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("Пост: {preview}")),
+                                ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("comments-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px_4()
+                                .py_3()
+                                .child(body),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .rounded(px(12.))
+                                                .border_1()
+                                                .border_color(border)
+                                                .px_3()
+                                                .child(
+                                                    Input::new(&self.comment_input)
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .h(px(44.)),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("comment-send")
+                                                .primary()
+                                                .rounded_full()
+                                                .w(px(40.))
+                                                .h(px(40.))
+                                                .tooltip("Отправить комментарий")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_comment(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(Lucide::ArrowUp)
+                                                        .size(px(20.))
+                                                        .text_color(gpui_kit::white()),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn bubble(
         &self,
         chat: &ChatRow,
@@ -8978,11 +9765,17 @@ impl AppView {
             && m.attachments.len() == 1
             && matches!(m.attachments.first(), Some(Attachment::Audio { .. }));
         // A short one-line text puts time and checks beside the text, not on a second row.
+        let comments_bar = chat.kind == ChatKind::Channel
+            && chat.comments_enabled
+            && m.id != 0
+            && m.delivery == Delivery::Sent;
         let plain_short = cards.is_empty()
             && m.attachments.is_empty()
             && !m.text.is_empty()
             && !m.text.trim().contains('\n')
-            && m.text.trim().chars().count() <= 32;
+            && m.text.trim().chars().count() <= 32
+            && m.views.is_none()
+            && !comments_bar;
         let mut attachments: Vec<AnyElement> = album.map(|(_, e)| e).into_iter().collect();
         attachments.extend(
             m.attachments
@@ -9005,20 +9798,14 @@ impl AppView {
         );
         // With an album the caption wraps at the album's width, as in other messengers.
         let max_w = album_width.map_or(540., |w| w + 24.);
-        let bubble = v_flex()
-            .max_w(px(max_w))
+        let on_server = m.id != 0 && m.delivery == Delivery::Sent;
+        let show_bottom_meta = !plain_short && !voice_only;
+        let content = v_flex()
+            .w_full()
             .px(px(12.))
             .pt(px(8.))
             .pb(px(5.))
             .gap(px(3.))
-            .rounded(px(14.))
-            .bg(bpal.bg)
-            .text_color(bpal.fg)
-            .border_1()
-            .border_color(bpal.border)
-            .when(m.delivery == Delivery::Failed, |this| {
-                this.border_1().border_color(cx.theme().danger)
-            })
             .when(show_sender, |this| {
                 this.child(
                     div()
@@ -9079,18 +9866,108 @@ impl AppView {
                     .enumerate()
                     .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
             )
-            .when(!plain_short && !voice_only, |this| {
-                this.child(
-                    h_flex()
+            .when(show_bottom_meta || on_server, |this| {
+                let meta = show_bottom_meta
+                    .then(|| Self::bubble_meta(m, read, status, dark, bpal.muted, cx));
+                if on_server && !m.reactions.is_empty() {
+                    // Reactions on the left, views + time on the right, aligned with the
+                    // last chip row when chips wrap (reference channel post layout).
+                    let row = h_flex()
                         .w_full()
-                        .mt(px(-1.))
-                        .justify_end()
-                        .items_center()
-                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
-                )
+                        .items_end()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(self.reaction_row(
+                            chat_id,
+                            m,
+                            message_key,
+                            window,
+                            cx,
+                        )));
+                    match meta {
+                        Some(meta) => this.child(row.child(meta)),
+                        None => this.child(row),
+                    }
+                } else {
+                    let this = match meta {
+                        Some(meta) => this.child(
+                            h_flex()
+                                .w_full()
+                                .mt(px(-1.))
+                                .justify_end()
+                                .items_center()
+                                .child(meta),
+                        ),
+                        None => this,
+                    };
+                    if on_server {
+                        this.child(self.reaction_row(chat_id, m, message_key, window, cx))
+                    } else {
+                        this
+                    }
+                }
+            });
+        let footer_hover = bpal.fg.opacity(0.06);
+        let footer_accent = bpal.accent;
+        let footer_muted = bpal.muted;
+        let footer_border = bpal.border;
+        let bubble = v_flex()
+            .max_w(px(max_w))
+            .rounded(px(14.))
+            .bg(bpal.bg)
+            .text_color(bpal.fg)
+            .border_1()
+            .border_color(bpal.border)
+            .overflow_hidden()
+            .when(m.delivery == Delivery::Failed, |this| {
+                this.border_1().border_color(cx.theme().danger)
             })
-            .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
-                this.child(self.reaction_row(chat_id, m, message_key, window, cx))
+            .child(content)
+            .when(comments_bar, |this| {
+                let m_id = m.id;
+                let label = crate::format::comments_label(m.comments_count);
+                this.child(
+                    div()
+                        .id(("comments-bar", message_key))
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(footer_border)
+                        .cursor_pointer()
+                        .hover(move |this| this.bg(footer_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_comments(chat_id, m_id, window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(Lucide::MessageCircle)
+                                                .size(px(18.))
+                                                .text_color(footer_accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(footer_accent)
+                                                .child(label),
+                                        ),
+                                )
+                                .child(
+                                    Icon::new(Lucide::ChevronRight)
+                                        .size(px(18.))
+                                        .text_color(footer_muted),
+                                ),
+                        ),
+                )
             });
         let key = message_key;
         // The row under the mouse, and the row whose menu is open, are tinted across the width.
@@ -9635,6 +10512,7 @@ impl AppView {
         // The list calls this only for rows on screen plus its overdraw; media
         // for the rows around them starts loading here, as the reader scrolls.
         self.prefetch_media(chat_id, ix);
+        self.prefetch_post_meta(chat_id, ix);
         let Screen::Main { chats, .. } = &self.screen else {
             return div().into_any_element();
         };
@@ -14087,6 +14965,10 @@ impl Render for AppView {
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        if let Some(value) = self.pending_comment_input.take() {
+            self.comment_input
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
         self.ensure_lottie_clock(cx);
         let body: AnyElement = match &self.screen {
             Screen::Status(s) => Self::centered(
@@ -14134,6 +15016,7 @@ impl Render for AppView {
                     (me.clone(), chats.clone(), *selected, status.clone());
                 let viewer = self.render_viewer(window, cx);
                 let people = self.reaction_people_overlay(window, cx);
+                let comments_overlay = self.render_comments_overlay(window, cx);
                 let video = self.render_video(window, cx);
                 let drop_reveal =
                     motion::presence("file-drop-overlay", self.file_drag_active, window, cx);
@@ -14180,6 +15063,7 @@ impl Render for AppView {
                     .child(self.render_main(&me, &chats, selected, window, cx))
                     .children(viewer)
                     .children(people)
+                    .children(comments_overlay)
                     .children(video)
                     .children(conn_banner.map(|pill| {
                         div()

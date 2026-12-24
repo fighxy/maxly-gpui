@@ -15,6 +15,7 @@ pub mod account;
 pub mod assets;
 mod auth;
 pub mod chats;
+pub mod comments;
 mod config;
 pub mod contacts;
 mod error;

@@ -41,13 +41,24 @@ jobs:
       - name: Bundle FFmpeg (LGPL)
         shell: pwsh
         run: |
-          $archive = 'ffmpeg-n9.1-34-g0cad0744d7-win64-lgpl-9.1.zip'
-          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/$archive"
-          Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 600
+          # Dated autobuilds are pruned after a while; the rolling `latest` release keeps
+          # these asset names and publishes checksums.sha256 next to them.
+          $base = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest'
+          $archive = 'ffmpeg-n9.1-latest-win64-lgpl-9.1.zip'
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile $archive -TimeoutSec 600
+          Invoke-WebRequest -Uri "$base/checksums.sha256" -OutFile checksums.sha256 -TimeoutSec 120
+          $expected = $null
+          foreach ($line in Get-Content checksums.sha256) {
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Count -ge 2 -and $parts[1] -eq $archive) {
+              $expected = $parts[0].ToLowerInvariant()
+              break
+            }
+          }
+          if (-not $expected) { throw "No checksum for $archive in checksums.sha256" }
           $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          $expected = 'aedf9ff363f2b12269b91a97e7c8efacda95504ab822f157ae9888ca27c74ef7'
           if ($hash -ne $expected) {
-            throw "FFmpeg checksum mismatch: $hash"
+            throw "FFmpeg checksum mismatch: $hash (expected $expected)"
           }
           Expand-Archive -Path $archive -DestinationPath ffmpeg-bundle -Force
           $exe = Get-ChildItem ffmpeg-bundle -Recurse -Filter ffmpeg.exe |
@@ -135,10 +146,13 @@ jobs:
 
       - name: Bundle FFmpeg (LGPL)
         run: |
-          archive='ffmpeg-n9.1-34-g0cad0744d7-linux64-lgpl-9.1.tar.xz'
-          curl -fL --retry 3 -o "$archive" \
-            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/$archive"
-          echo "97b7c9a959ce10b41367a89b1d79e7d7941e2b6d924738ecfb13e74ce7643001  $archive" | sha256sum -c -
+          base='https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest'
+          archive='ffmpeg-n9.1-latest-linux64-lgpl-9.1.tar.xz'
+          curl -fL --retry 3 -o "$archive" "$base/$archive"
+          curl -fL --retry 3 -o checksums.sha256 "$base/checksums.sha256"
+          awk -v f="$archive" '$2 == f' checksums.sha256 > "$archive.sha256"
+          test -s "$archive.sha256"
+          sha256sum -c "$archive.sha256"
           mkdir -p ffmpeg-bundle dist
           tar -xJf "$archive" -C ffmpeg-bundle --strip-components=1
           cp ffmpeg-bundle/bin/ffmpeg dist/ffmpeg

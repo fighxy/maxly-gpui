@@ -1090,6 +1090,12 @@ pub struct AppView {
     typing_sent: Option<(i64, std::time::Instant)>,
     /// Reply or edit in the open chat's composer.
     compose: Option<Compose>,
+    /// Unsent composer drafts keyed by chat id: switching chats never leaks text.
+    composer_drafts: HashMap<i64, String>,
+    /// Value to put into the composer on the next render (window access happens there).
+    pending_composer_set: Option<String>,
+    /// Suppress one typing notification triggered by programmatic draft restore.
+    suppress_next_typing: bool,
     /// The message row whose right-click menu is open (its element key), kept tinted.
     menu_row: Option<u64>,
     /// The full-screen photo viewer, while open.
@@ -1520,6 +1526,9 @@ impl AppView {
             typing: HashMap::new(),
             typing_sent: None,
             compose: None,
+            composer_drafts: HashMap::new(),
+            pending_composer_set: None,
+            suppress_next_typing: false,
             menu_row: None,
             viewer: None,
             viewer_image: None,
@@ -2306,6 +2315,7 @@ impl AppView {
                         *selected = None;
                         self.page = ChatPage::Chat;
                     }
+                    self.composer_drafts.remove(&chat_id);
                 }
                 self.histories.remove(&chat_id);
                 if self
@@ -2570,6 +2580,14 @@ impl AppView {
                 }
             }
             UiEvent::Jumped { chat_id, messages } => {
+                let prev_selected = match &self.screen {
+                    Screen::Main { selected, .. } => *selected,
+                    _ => None,
+                };
+                if prev_selected != Some(chat_id) {
+                    self.queue_draft_switch(chat_id, cx);
+                    self.compose = None;
+                }
                 if let Screen::Main {
                     selected, chats, ..
                 } = &mut self.screen
@@ -5136,6 +5154,34 @@ impl AppView {
         row
     }
 
+    /// Save the composer's current text as the draft of the selected chat.
+    fn stash_composer_draft(&mut self, cx: &mut Context<Self>) {
+        let chat_id = match &self.screen {
+            Screen::Main {
+                selected: Some(id), ..
+            } => *id,
+            _ => return,
+        };
+        let text = self.composer.read(cx).value().to_string();
+        if text.is_empty() {
+            self.composer_drafts.remove(&chat_id);
+        } else {
+            self.composer_drafts.insert(chat_id, text);
+        }
+    }
+
+    /// Stash the outgoing chat's draft and queue the target chat's draft for restore.
+    fn queue_draft_switch(&mut self, to_chat: i64, cx: &mut Context<Self>) {
+        self.stash_composer_draft(cx);
+        self.pending_composer_set = Some(
+            self.composer_drafts
+                .get(&to_chat)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        self.animoji_picks.clear();
+    }
+
     fn open_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
         tracing::debug!(target: "ui", chat = chat_id, "open chat");
         let current = match &self.screen {
@@ -5143,6 +5189,7 @@ impl AppView {
             _ => None,
         };
         if current != Some(chat_id) {
+            self.queue_draft_switch(chat_id, cx);
             self.compose = None;
             self.emoji_open = false;
             self.picker_stickers = false;
@@ -5263,10 +5310,19 @@ impl AppView {
         else {
             return;
         };
+        let text = self.composer.read(cx).value().to_string();
+        if text.is_empty() {
+            self.composer_drafts.remove(&chat_id);
+        } else {
+            self.composer_drafts.insert(chat_id, text.clone());
+        }
+        if self.suppress_next_typing {
+            self.suppress_next_typing = false;
+            return;
+        }
         if !self.chat_writable(chat_id) {
             return;
         }
-        let text = self.composer.read(cx).value().to_string();
         self.animoji_picks = max_core::assets::claim_animoji(&text, &self.animoji_picks);
         if text.trim().is_empty() {
             return;
@@ -10385,6 +10441,16 @@ impl AppView {
                 .is_some_and(|c| c.kind == ChatKind::Channel && c.comments_enabled),
             _ => false,
         };
+        let is_channel = match &self.screen {
+            Screen::Main { chats, .. } => chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .is_some_and(|c| c.kind == ChatKind::Channel),
+            _ => false,
+        };
+        if !is_channel {
+            return;
+        }
         let (stats_ids, comments_ids) = {
             let Some(history) = self.histories.get_mut(&chat_id) else {
                 return;
@@ -12489,6 +12555,7 @@ impl AppView {
                     .icon(Lucide::ArrowLeft)
                     .tooltip("К списку чатов")
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.stash_composer_draft(cx);
                         if let Screen::Main { selected, .. } = &mut this.screen {
                             *selected = None;
                         }
@@ -16112,6 +16179,11 @@ impl Render for AppView {
         if std::mem::take(&mut self.pending_composer_clear) {
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if let Some(value) = self.pending_composer_set.take() {
+            self.suppress_next_typing = true;
+            self.composer
+                .update(cx, |input, cx| input.set_value(value, window, cx));
         }
         if let Some(value) = self.pending_comment_input.take() {
             self.comment_input

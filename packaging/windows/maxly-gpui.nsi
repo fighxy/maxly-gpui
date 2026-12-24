@@ -1,15 +1,15 @@
 ﻿; NSIS installer for maxly-gpui (per-user install, no administrator rights needed).
 ; Built by .github/workflows/release.yml:
-;   makensis /DAPP_VERSION=0.6.0 /DAPP_VERSION_4=0.6.0.0 /DAPP_SIZE_KB=... packaging\windows\maxly-gpui.nsi
+;   makensis /DAPP_VERSION=0.6.6 /DAPP_VERSION_4=0.6.6.0 /DAPP_SIZE_KB=... packaging\windows\maxly-gpui.nsi
 ; Expects maxly-gpui.exe, ffmpeg.exe, the notice files and README.md in dist\.
 
 Unicode true
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.6.0"
+  !define APP_VERSION "0.6.6"
 !endif
 !ifndef APP_VERSION_4
-  !define APP_VERSION_4 "0.6.0.0"
+  !define APP_VERSION_4 "0.6.6.0"
 !endif
 !ifndef APP_SIZE_KB
   !define APP_SIZE_KB "0"

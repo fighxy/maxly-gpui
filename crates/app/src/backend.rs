@@ -1247,49 +1247,85 @@ pub fn reaction_counts(info: &messages::ReactionInfo, yours: Option<&str>) -> Ve
 }
 
 impl MessageRow {
-    /// One line for the chat list: the text, or what is attached.
+    /// One line for the chat list: the text, or what is attached (no `[…]` labels).
     pub fn preview(&self) -> String {
         if !self.text.is_empty() {
             return one_line(&self.text);
         }
-        let media = self
-            .attachments
-            .iter()
-            .filter(|a| matches!(a, Attachment::Photo { .. } | Attachment::Video { .. }))
-            .count();
-        if media > 1 {
-            return "Альбом".to_string();
-        }
+        attachments_preview_label(&self.attachments)
+    }
+
+    /// Attachment kind of the preview for the chat-list icon.
+    pub fn preview_kind(&self) -> PreviewKind {
         self.attachments
             .first()
-            .map(|a| match a {
-                Attachment::Photo { .. } => "Фото".to_string(),
-                Attachment::Video { .. } => "Видео".to_string(),
-                Attachment::Audio { .. } => "Голосовое сообщение".to_string(),
-                Attachment::File { name, .. } => format!("Файл: {name}"),
-                Attachment::Sticker { .. } => "Стикер".to_string(),
-                Attachment::Share { title, host, .. } => {
-                    if !title.is_empty() {
-                        title.clone()
-                    } else if !host.is_empty() {
-                        host.clone()
-                    } else {
-                        "Ссылка".to_string()
-                    }
-                }
-                Attachment::Other { kind } => attachment_label(kind).to_string(),
-            })
+            .map(attachment_preview_kind)
             .unwrap_or_default()
     }
 
-    /// Small preview image for the chat list when the message is photos or a video without
-    /// its own text. `None` for captions and for media without a preview address.
+    /// Voice message length in ms for the chat-list preview (0 for other kinds).
+    pub fn preview_dur(&self) -> i64 {
+        self.attachments
+            .first()
+            .map(attachment_preview_dur)
+            .unwrap_or(0)
+    }
+
+    /// Small preview image for the chat list: the first photo or video poster.
+    /// Shown next to the caption too, not only for captionless media.
     pub fn preview_thumb(&self) -> Option<String> {
-        if !self.text.is_empty() {
-            return None;
-        }
         preview_media_thumb(&self.attachments)
     }
+}
+
+fn attachment_preview_kind(a: &Attachment) -> PreviewKind {
+    match a {
+        Attachment::Photo { .. } => PreviewKind::Photo,
+        Attachment::Video { .. } => PreviewKind::Video,
+        Attachment::Audio { .. } => PreviewKind::Voice,
+        Attachment::File { .. } => PreviewKind::File,
+        Attachment::Sticker { .. } => PreviewKind::Sticker,
+        Attachment::Share { .. } => PreviewKind::Link,
+        Attachment::Other { .. } => PreviewKind::Other,
+    }
+}
+
+fn attachment_preview_dur(a: &Attachment) -> i64 {
+    match a {
+        Attachment::Audio { duration, .. } => *duration,
+        _ => 0,
+    }
+}
+
+/// Clean text label for an attachment list in a chat preview (no square brackets).
+fn attachments_preview_label(attachments: &[Attachment]) -> String {
+    let media = attachments
+        .iter()
+        .filter(|a| matches!(a, Attachment::Photo { .. } | Attachment::Video { .. }))
+        .count();
+    if media > 1 {
+        return "Альбом".to_string();
+    }
+    attachments
+        .first()
+        .map(|a| match a {
+            Attachment::Photo { .. } => "Фото".to_string(),
+            Attachment::Video { .. } => "Видео".to_string(),
+            Attachment::Audio { .. } => "Голосовое сообщение".to_string(),
+            Attachment::File { name, .. } => format!("Файл: {name}"),
+            Attachment::Sticker { .. } => "Стикер".to_string(),
+            Attachment::Share { title, host, .. } => {
+                if !title.is_empty() {
+                    title.clone()
+                } else if !host.is_empty() {
+                    host.clone()
+                } else {
+                    "Ссылка".to_string()
+                }
+            }
+            Attachment::Other { kind } => attachment_label(kind).to_string(),
+        })
+        .unwrap_or_default()
 }
 
 /// A small thumbnail URL for the chat list: the MAX CDN takes `fn` to resize an image.
@@ -1301,8 +1337,10 @@ fn preview_thumb_url(base: &str) -> String {
         || base.contains("?fn=")
     {
         base.to_string()
-    } else {
+    } else if base.contains('?') {
         format!("{base}&fn=sqr_48")
+    } else {
+        format!("{base}?fn=sqr_48")
     }
 }
 
@@ -1319,33 +1357,40 @@ fn preview_media_thumb(attachments: &[Attachment]) -> Option<String> {
     Some(preview_thumb_url(base))
 }
 
-/// Thumbnail for the raw `last_message` of a chat row, forwarded original included.
-fn raw_preview_thumb(message: &messages::Message) -> Option<String> {
-    if message
-        .text
-        .as_deref()
-        .is_some_and(|text| !text.trim().is_empty())
-    {
-        return None;
-    }
+/// Chat preview parts from raw `last_message`: clean text, optional thumbnail,
+/// attachment kind and voice duration. Forwarded originals and captions keep thumbs.
+fn raw_chat_preview(message: &messages::Message) -> (String, Option<String>, PreviewKind, i64) {
+    let own_attachments = media::attachments(message);
     let forward = message
         .link
         .as_deref()
         .filter(|link| link.type_ == messages::LINK_FORWARD);
-    if let Some(link) = forward
-        && link
-            .message
+    let mut all_attachments = own_attachments.clone();
+    if let Some(link) = forward {
+        all_attachments.extend(media::attachments(&link.message));
+    }
+    let first = own_attachments.first().or_else(|| all_attachments.first());
+    let kind = first.map(attachment_preview_kind).unwrap_or_default();
+    let dur = first.map(attachment_preview_dur).unwrap_or(0);
+    let own_text = message.text.as_deref().unwrap_or("").trim();
+    let text = if !own_text.is_empty() {
+        own_text.to_string()
+    } else if let Some(link) = forward {
+        link.message
             .text
             .as_deref()
-            .is_some_and(|text| !text.trim().is_empty())
-    {
-        return None;
-    }
-    let mut attachments = media::attachments(message);
-    if let Some(link) = forward {
-        attachments.extend(media::attachments(&link.message));
-    }
-    preview_media_thumb(&attachments)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    let preview = if kind == PreviewKind::Text || !text.is_empty() {
+        one_line(&text)
+    } else {
+        attachments_preview_label(&all_attachments)
+    };
+    (preview, preview_media_thumb(&all_attachments), kind, dur)
 }
 
 /// One person in the contacts section.
@@ -1483,6 +1528,28 @@ impl ChatRow {
     }
 }
 
+/// What kind of attachment the chat-list preview represents (drives icon and label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PreviewKind {
+    /// Plain text or empty preview (no icon).
+    #[default]
+    Text,
+    /// Photo or album of photos.
+    Photo,
+    /// Video clip.
+    Video,
+    /// Voice message or audio clip.
+    Voice,
+    /// Document or file.
+    File,
+    /// Sticker.
+    Sticker,
+    /// Link card.
+    Link,
+    /// Another attachment kind (poll, contact, location…).
+    Other,
+}
+
 /// One row of the chat list.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ChatRow {
@@ -1490,8 +1557,14 @@ pub struct ChatRow {
     pub id: i64,
     /// Title, or the other person's name for a dialog.
     pub title: String,
-    /// Text of the last message.
+    /// Text of the last message (or attachment label without `[…]` wrappers).
     pub preview: String,
+    /// Kind of the preview attachment, for the chat-list icon.
+    #[serde(default)]
+    pub preview_kind: PreviewKind,
+    /// Voice message length in ms (0 when not a voice message).
+    #[serde(default)]
+    pub preview_dur: i64,
     /// Unread messages.
     pub unread: i32,
     /// Time of the last event, Unix ms.
@@ -1858,15 +1931,15 @@ async fn demo_flow(
     let t = now_ms();
     let chats = [
         ("Анна Смирнова", "До завтра! 👋", 2, 5),
-        ("Команда проекта", "Иван: выкладываю сборку", 0, 40),
-        ("Избранное", "Список покупок", 0, 300),
+        ("Команда проекта", "Голосовое сообщение", 0, 40),
+        ("Избранное", "Схема места встречи", 0, 300),
         (
             "Новости района",
             "Плановое отключение воды в четверг",
             12,
             900,
         ),
-        ("Пётр", "Ок", 0, 3000),
+        ("Пётр", "Видео", 0, 3000),
     ];
     let mut chats: Vec<ChatRow> = chats
         .iter()
@@ -1902,7 +1975,22 @@ async fn demo_flow(
             } else {
                 String::new()
             },
-            preview_thumb: (i == 4).then(|| "demo://photo/64x64".to_string()),
+            preview_kind: match i {
+                1 => PreviewKind::Voice,
+                2 => PreviewKind::Photo,
+                4 => PreviewKind::Video,
+                _ => PreviewKind::Text,
+            },
+            preview_dur: match i {
+                1 => 12_000,
+                4 => 15_000,
+                _ => 0,
+            },
+            preview_thumb: match i {
+                2 => Some("demo://photo/640x420".to_string()),
+                4 => Some("demo://photo/640x360".to_string()),
+                _ => None,
+            },
             preview_sender: if i == 1 {
                 "Иван".to_string()
             } else {
@@ -6874,29 +6962,31 @@ fn chat_row_with(
         _ if chat.title.as_deref().is_some_and(|t| !t.is_empty()) => ChatKind::Group,
         _ => ChatKind::Dialog,
     };
-    let (preview, preview_thumb, preview_sender) = match chat.last_message.as_ref() {
-        Some(m) => {
-            let sender = if kind == ChatKind::Group {
-                match m.sender {
-                    Some(id) if id == me_id => "Вы".to_string(),
-                    Some(id) => {
-                        let name = peer(id).0.unwrap_or_default();
-                        let title = chat.title.as_deref().unwrap_or("");
-                        if !name.is_empty() && name != title {
-                            name
-                        } else {
-                            String::new()
+    let (preview, preview_thumb, preview_kind, preview_dur, preview_sender) =
+        match chat.last_message.as_ref() {
+            Some(m) => {
+                let sender = if kind == ChatKind::Group {
+                    match m.sender {
+                        Some(id) if id == me_id => "Вы".to_string(),
+                        Some(id) => {
+                            let name = peer(id).0.unwrap_or_default();
+                            let title = chat.title.as_deref().unwrap_or("");
+                            if !name.is_empty() && name != title {
+                                name
+                            } else {
+                                String::new()
+                            }
                         }
+                        None => String::new(),
                     }
-                    None => String::new(),
-                }
-            } else {
-                String::new()
-            };
-            (one_line(&message_text(m)), raw_preview_thumb(m), sender)
-        }
-        None => (String::new(), None, String::new()),
-    };
+                } else {
+                    String::new()
+                };
+                let (text, thumb, pkind, dur) = raw_chat_preview(m);
+                (text, thumb, pkind, dur, sender)
+            }
+            None => (String::new(), None, PreviewKind::Text, 0, String::new()),
+        };
     let members = match kind {
         // A channel's `participants` lists only some members: trust the count alone.
         ChatKind::Channel => chat.participants_count,
@@ -6920,6 +7010,8 @@ fn chat_row_with(
         id: chat.id,
         title,
         preview,
+        preview_kind,
+        preview_dur,
         unread: chat.new_messages.unwrap_or(0),
         time: chat.last_event_time,
         peer_mark: peer_mark(chat, me_id),
@@ -7939,7 +8031,7 @@ mod tests {
             )
             .preview_thumb()
             .as_deref(),
-            Some("https://i.oneme.ru/p&fn=sqr_48")
+            Some("https://i.oneme.ru/p?fn=sqr_48")
         );
         assert_eq!(
             row("", vec![video]).preview_thumb().as_deref(),
@@ -7947,8 +8039,8 @@ mod tests {
         );
         assert_eq!(
             row("подпись", vec![photo("https://i.oneme.ru/p")]).preview_thumb(),
-            None,
-            "a caption stays the preview text"
+            Some("https://i.oneme.ru/p?fn=sqr_48".to_string()),
+            "a captioned photo also gets a thumbnail"
         );
         assert_eq!(
             row("", vec![photo("demo://photo/64x64")])
@@ -7957,6 +8049,62 @@ mod tests {
             Some("demo://photo/64x64"),
             "demo URLs keep their dimensions"
         );
+    }
+
+    #[test]
+    fn voice_and_raw_previews_are_clean_and_typed() {
+        let voice_row = MessageRow {
+            attachments: vec![Attachment::Audio {
+                audio_id: 7,
+                token: None,
+                duration: 12_000,
+                url: None,
+            }],
+            ..MessageRow::default()
+        };
+        assert_eq!(voice_row.preview(), "Голосовое сообщение");
+        assert_eq!(voice_row.preview_kind(), PreviewKind::Voice);
+        assert_eq!(voice_row.preview_dur(), 12_000);
+        assert_eq!(voice_row.preview_thumb(), None);
+
+        let attach = |entries: Vec<(&str, rmpv::Value)>| {
+            max_proto::schema::Any(rmpv::Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (rmpv::Value::from(k), v))
+                    .collect(),
+            ))
+        };
+        let raw_voice = Message {
+            id: 11,
+            text: Some(String::new()),
+            attaches: Some(vec![attach(vec![
+                ("_type", "AUDIO".into()),
+                ("audioId", 5.into()),
+                ("duration", 7000.into()),
+            ])]),
+            ..Message::default()
+        };
+        let (text, thumb, kind, dur) = raw_chat_preview(&raw_voice);
+        assert_eq!(text, "Голосовое сообщение");
+        assert!(!text.contains('['));
+        assert_eq!(thumb, None);
+        assert_eq!(kind, PreviewKind::Voice);
+        assert_eq!(dur, 7000);
+
+        let raw_photo = Message {
+            id: 12,
+            text: Some("Посмотри снимок".into()),
+            attaches: Some(vec![attach(vec![
+                ("_type", "PHOTO".into()),
+                ("baseUrl", "https://i.oneme.ru/p".into()),
+            ])]),
+            ..Message::default()
+        };
+        let (text, thumb, kind, _) = raw_chat_preview(&raw_photo);
+        assert_eq!(text, "Посмотри снимок");
+        assert_eq!(kind, PreviewKind::Photo);
+        assert_eq!(thumb.as_deref(), Some("https://i.oneme.ru/p?fn=sqr_48"));
     }
 
     #[test]

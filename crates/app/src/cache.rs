@@ -305,6 +305,16 @@ fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
         } else {
             new.preview_sender.clone()
         };
+        let preview_kind = if new.preview.is_empty() {
+            row.preview_kind
+        } else {
+            new.preview_kind
+        };
+        let preview_dur = if new.preview.is_empty() {
+            row.preview_dur
+        } else {
+            new.preview_dur
+        };
         let time = row.time.max(new.time);
         let peer_mark = row.peer_mark.max(new.peer_mark);
         let avatar = new.avatar.clone().or_else(|| row.avatar.take());
@@ -314,6 +324,8 @@ fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
             preview,
             preview_thumb,
             preview_sender,
+            preview_kind,
+            preview_dur,
             time,
             peer_mark,
             avatar,

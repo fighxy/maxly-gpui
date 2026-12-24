@@ -30,7 +30,7 @@ use crate::album;
 use crate::attachments::{self, StagedFile};
 use crate::backend::{
     ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow,
-    OutgoingFileSpec, OwnProfile, PublicHitRow, Quote, ReactionCount, SearchHitRow,
+    OutgoingFileSpec, OwnProfile, PreviewKind, PublicHitRow, Quote, ReactionCount, SearchHitRow,
     SelfPresenceSnapshot, SessionRow, UiCommand, UiEvent, element_marks, one_line, place_row,
     reaction_counts,
 };
@@ -299,6 +299,18 @@ fn notification_text(chat: &ChatRow, m: &MessageRow, preview: bool) -> (String, 
         body
     };
     (title, body)
+}
+
+fn preview_kind_icon(kind: PreviewKind) -> Option<Lucide> {
+    match kind {
+        PreviewKind::Text | PreviewKind::Other => None,
+        PreviewKind::Photo => Some(Lucide::Image),
+        PreviewKind::Video => Some(Lucide::Video),
+        PreviewKind::Voice => Some(Lucide::Mic),
+        PreviewKind::File => Some(Lucide::Paperclip),
+        PreviewKind::Sticker => Some(Lucide::Sticker),
+        PreviewKind::Link => Some(Lucide::Link),
+    }
 }
 
 /// Apply the theme, font family and font size to the app.
@@ -2817,6 +2829,8 @@ impl AppView {
             let mut row = chats.remove(pos);
             row.preview = message.preview();
             row.preview_thumb = message.preview_thumb();
+            row.preview_kind = message.preview_kind();
+            row.preview_dur = message.preview_dur();
             row.preview_sender = if row.kind == ChatKind::Group {
                 if message.out {
                     "Вы".to_string()
@@ -5390,11 +5404,20 @@ impl AppView {
 
     /// Show the newest loaded message as the chat's preview (after an edit or a delete).
     fn refresh_preview(&mut self, chat_id: i64) {
-        let Some((preview, preview_thumb, sender, out)) = self
+        let Some((preview, preview_thumb, pkind, pdur, sender, out)) = self
             .histories
             .get(&chat_id)
             .and_then(|h| h.messages.last())
-            .map(|m| (m.preview(), m.preview_thumb(), m.sender.clone(), m.out))
+            .map(|m| {
+                (
+                    m.preview(),
+                    m.preview_thumb(),
+                    m.preview_kind(),
+                    m.preview_dur(),
+                    m.sender.clone(),
+                    m.out,
+                )
+            })
         else {
             return;
         };
@@ -5403,6 +5426,8 @@ impl AppView {
         {
             row.preview = preview;
             row.preview_thumb = preview_thumb;
+            row.preview_kind = pkind;
+            row.preview_dur = pdur;
             if row.kind == ChatKind::Group {
                 let title = row.title.clone();
                 row.preview_sender = if out {
@@ -8112,20 +8137,50 @@ impl AppView {
         let thumb_failed = matches!(thumb_state, Some(ImageState::Failed));
         let show_thumb =
             thumb.is_some() || (!is_typing && row.preview_thumb.is_some() && !thumb_failed);
-        let show_text = !show_thumb;
+        let preview_icon = if is_typing {
+            None
+        } else {
+            preview_kind_icon(row.preview_kind)
+        };
         let sender = row.preview_sender.as_str();
         let preview_text = if let Some(t) = typing {
             t
-        } else if show_text {
-            match (sender.is_empty(), row.preview.is_empty()) {
-                (true, _) => row.preview.clone(),
-                (false, true) => sender.to_string(),
-                (false, false) => format!("{sender}: {}", row.preview),
-            }
         } else {
-            sender.to_string()
+            let mut body = row.preview.clone();
+            if row.preview_kind == PreviewKind::Voice && row.preview_dur > 0 {
+                body = format!("{body} · {}", media_duration(row.preview_dur));
+            }
+            match (sender.is_empty(), body.is_empty()) {
+                (true, _) => body,
+                (false, true) => sender.to_string(),
+                (false, false) => format!("{sender}: {body}"),
+            }
         };
-        let show_preview_line = show_text || !sender.is_empty();
+        let show_preview_line = !preview_text.is_empty() || preview_icon.is_some();
+        let preview_color = if is_typing {
+            palette::link(cx.theme().is_dark())
+        } else {
+            muted
+        };
+        let thumb_inner = match thumb.clone() {
+            Some(image) => img(image)
+                .size(px(40.))
+                .rounded(px(8.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => h_flex()
+                .size(px(40.))
+                .rounded(px(8.))
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().muted)
+                .child(
+                    Icon::new(Lucide::Image)
+                        .size(px(16.))
+                        .text_color(muted.opacity(0.6)),
+                )
+                .into_any_element(),
+        };
         h_flex()
             .id(("chat", u64::from_ne_bytes(id.to_ne_bytes())))
             .w_full()
@@ -8194,35 +8249,66 @@ impl AppView {
                             .min_w_0()
                             .gap_2()
                             .items_center()
-                            .when(show_thumb, |this| {
-                                this.child(match thumb.clone() {
-                                    Some(image) => img(image)
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .rounded(px(6.))
-                                        .object_fit(ObjectFit::Cover)
-                                        .into_any_element(),
-                                    None => div()
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .rounded(px(6.))
-                                        .bg(cx.theme().muted)
-                                        .into_any_element(),
-                                })
-                            })
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_sm()
-                                    .text_color(if is_typing {
-                                        palette::link(cx.theme().is_dark())
-                                    } else {
-                                        muted
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when_some(preview_icon, |this, icon| {
+                                        this.child(
+                                            Icon::new(icon)
+                                                .size(px(15.))
+                                                .flex_shrink_0()
+                                                .text_color(preview_color),
+                                        )
                                     })
-                                    .line_clamp(2)
-                                    .when(show_preview_line, |this| this.child(preview_text)),
+                                    .when(show_preview_line, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .text_color(preview_color)
+                                                .truncate()
+                                                .child(preview_text),
+                                        )
+                                    }),
                             )
+                            .when(show_thumb, |this| {
+                                this.child(
+                                    div()
+                                        .relative()
+                                        .size(px(40.))
+                                        .flex_shrink_0()
+                                        .rounded(px(8.))
+                                        .overflow_hidden()
+                                        .child(thumb_inner)
+                                        .when(row.preview_kind == PreviewKind::Video, |this| {
+                                            this.child(
+                                                h_flex()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .size(px(20.))
+                                                            .rounded_full()
+                                                            .bg(gpui_kit::black().opacity(0.45))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                Icon::new(Lucide::Play)
+                                                                    .size(px(12.))
+                                                                    .text_color(gpui_kit::white()),
+                                                            ),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                            })
                             .when_some(unread_badge_label(row.unread), |this, label| {
                                 let is_muted = row.muted;
                                 let dark = cx.theme().is_dark();
@@ -14870,6 +14956,7 @@ impl AppView {
                     sender_chars: row.preview_sender.chars().count(),
                     has_thumb: row.preview_thumb.is_some(),
                     thumb_loaded,
+                    preview_kind: row.preview_kind,
                     typing: self.typing_label(row).is_some(),
                 })
             }));

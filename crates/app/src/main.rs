@@ -216,7 +216,10 @@ icon_assets!(
         KeyRound,
         Lock,
         ShieldCheck,
-        Check
+        Check,
+        Mic,
+        Play,
+        Link
     ]
 );
 

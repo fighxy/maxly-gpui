@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use max_core::folders::Folder;
 
-use crate::backend::{ChatKind, ChatRow, order_chats, place_row};
+use crate::backend::{ChatKind, ChatRow, PreviewKind, order_chats, place_row};
 
 /// Put a changed chat into the list: update it in place, or add it by time.
 pub(crate) fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
@@ -25,6 +25,16 @@ pub(crate) fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
         } else {
             new.preview_sender.clone()
         };
+        let preview_kind = if new.preview.is_empty() {
+            row.preview_kind
+        } else {
+            new.preview_kind
+        };
+        let preview_dur = if new.preview.is_empty() {
+            row.preview_dur
+        } else {
+            new.preview_dur
+        };
         let time = row.time.max(new.time);
         let peer_mark = row.peer_mark.max(new.peer_mark);
         // A dialog's photo comes from the contact, which a NOTIF_CHAT may not carry.
@@ -36,6 +46,8 @@ pub(crate) fn upsert_chat(chats: &mut Vec<ChatRow>, new: ChatRow) {
             preview,
             preview_thumb,
             preview_sender,
+            preview_kind,
+            preview_dur,
             time,
             peer_mark,
             avatar,
@@ -149,6 +161,7 @@ pub(crate) struct RowLayoutStamp {
     pub sender_chars: usize,
     pub has_thumb: bool,
     pub thumb_loaded: bool,
+    pub preview_kind: PreviewKind,
     pub typing: bool,
 }
 
@@ -167,7 +180,7 @@ pub(crate) fn chat_rows_stamp(rows: impl Iterator<Item = RowLayoutStamp>) -> u64
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatKind, ChatRow, RowLayoutStamp, apply_pinned_order, chat_matches_filters,
+        ChatKind, ChatRow, PreviewKind, RowLayoutStamp, apply_pinned_order, chat_matches_filters,
         chat_rows_stamp, unread_badge_label, upsert_chat,
     };
 
@@ -277,6 +290,7 @@ mod tests {
             sender_chars: 0,
             has_thumb: false,
             thumb_loaded: false,
+            preview_kind: PreviewKind::Text,
             typing: false,
         };
         let a = chat_rows_stamp([base].into_iter());

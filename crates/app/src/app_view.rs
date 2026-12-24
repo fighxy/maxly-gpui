@@ -9930,6 +9930,9 @@ impl AppView {
                             )
                             .vertical_scrollbar(&self.history_list)
                             // Floating overlay: the feed and its canvas continue underneath it.
+                            // A background color alone inserts no hitbox in GPUI, so without
+                            // block_mouse_except_scroll clicks on padding, gaps between buttons
+                            // and rounded margins pass through to bubbles behind the bar.
                             .child(
                                 h_flex()
                                     .absolute()
@@ -9940,6 +9943,7 @@ impl AppView {
                                     .px_4()
                                     .pt_2()
                                     .pb_3()
+                                    .block_mouse_except_scroll()
                                     .child(
                                         v_flex()
                                             .w(px(CANVAS_W))

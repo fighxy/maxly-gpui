@@ -11,7 +11,7 @@ use crate::read_marks::ReadPoint;
 /// bar when scrolled to the newest message.
 pub(crate) const TAIL_CLEARANCE_PX: f32 = 86.;
 /// Extra clearance while a reply or edit strip floats above the composer.
-const COMPOSE_STRIP_CLEARANCE_PX: f32 = 56.;
+const COMPOSE_STRIP_CLEARANCE_PX: f32 = 68.;
 
 /// Bottom clearance of the transcript's last row under the floating composer.
 pub(crate) fn tail_clearance_px(compose_strip_open: bool) -> f32 {
@@ -338,8 +338,14 @@ mod tests {
 
     #[test]
     fn tail_clearance_covers_the_floating_composer() {
-        assert!(tail_clearance_px(false) > 50.);
-        assert!(tail_clearance_px(true) > tail_clearance_px(false));
+        assert!(
+            tail_clearance_px(false) >= 80.,
+            "clears the ~76px bar plus margins"
+        );
+        assert!(
+            tail_clearance_px(true) - tail_clearance_px(false) >= 60.,
+            "compose strip plus its gap clears the last bubble"
+        );
     }
 
     #[test]

@@ -484,9 +484,15 @@ impl CacheCore {
             } => self.prepend_history(*chat_id, messages, *has_more),
             // UiEvent::Jumped is intentionally not cached: a search jump returns a window from
             // the middle of the chat, not the newest tail.
-            UiEvent::MessageAdded { chat_id, message }
-            | UiEvent::MessageEdited { chat_id, message } => {
-                self.upsert_message(*chat_id, message);
+            UiEvent::MessageAdded { chat_id, message } => {
+                self.upsert_message(*chat_id, message, false);
+            }
+            UiEvent::MessageEdited {
+                chat_id,
+                message,
+                attachments_omitted,
+            } => {
+                self.upsert_message(*chat_id, message, *attachments_omitted);
             }
             UiEvent::MessagesDeleted { chat_id, ids } => self.edit_history(*chat_id, |history| {
                 history
@@ -670,7 +676,7 @@ impl CacheCore {
         self.save_history(chat_id, &cached);
     }
 
-    fn upsert_message(&self, chat_id: i64, message: &MessageRow) {
+    fn upsert_message(&self, chat_id: i64, message: &MessageRow, attachments_omitted: bool) {
         if !cacheable(message) {
             return;
         }
@@ -678,7 +684,13 @@ impl CacheCore {
             return;
         };
         match cached.messages.iter_mut().find(|m| m.id == message.id) {
-            Some(slot) => *slot = message.clone(),
+            Some(slot) => {
+                let mut next = message.clone();
+                if attachments_omitted {
+                    next.attachments = slot.attachments.clone();
+                }
+                *slot = next;
+            }
             None => cached.messages.push(message.clone()),
         }
         normalize_history(&mut cached.messages);

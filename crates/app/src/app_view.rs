@@ -1,14 +1,17 @@
 //! The window content: login screens and the main view, driven by backend events.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::{MotionReveal, MotionStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Escape, Input, InputEvent, InputState, Paste, Textarea, TextareaState,
+};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -41,7 +44,9 @@ use crate::format::{
     clock, clock_seconds, day_label, glide_step, hit_time, human_size, image_format,
     media_duration, normalize_phone, presence_seen_text, short_time, zoned,
 };
-use crate::history::{History, Stored, editable, quote_of, row_key, tail_clearance_px};
+use crate::history::{
+    History, Stored, allows_empty_caption, editable, quote_of, row_key, tail_clearance_px,
+};
 use crate::instance::Instance;
 use crate::read_marks::{self, ReadPoint};
 use crate::search::{
@@ -329,7 +334,12 @@ enum Compose {
     /// The next message answers `quote`.
     Reply { quote: Quote },
     /// The composer holds the text of our message `message_id`.
-    Edit { message_id: i64, original: String },
+    Edit {
+        message_id: i64,
+        original: String,
+        allow_empty: bool,
+        attachments: Vec<max_proto::schema::Any>,
+    },
 }
 
 /// A photo or sticker image for display.
@@ -341,7 +351,12 @@ enum ImageState {
 
 /// A Lottie emoji while it loads and after its frames are known.
 enum LottieState {
+    /// Downloading the Lottie JSON.
     Loading,
+    /// JSON received and waiting for a rasterization worker.
+    Queued,
+    /// A worker is drawing this clip right now.
+    Rendering,
     Ready(LottieClip),
     Failed,
 }
@@ -349,12 +364,91 @@ enum LottieState {
 /// One animated emoji. Every frame is rasterized off the UI thread before it is shown.
 struct LottieClip {
     frames: u32,
-    index: u32,
+    duration_ms: u32,
     cache: Vec<Arc<RenderImage>>,
+    bytes: usize,
+    started: Instant,
+    last_used: Cell<Instant>,
+    shown_ix: Cell<u32>,
+}
+
+impl LottieClip {
+    fn frame(&self, now: Instant) -> Option<Arc<RenderImage>> {
+        let ix = self.frame_ix(now) as usize;
+        self.cache.get(ix).or_else(|| self.cache.first()).cloned()
+    }
+
+    fn frame_ix(&self, now: Instant) -> u32 {
+        let elapsed = u64::try_from(now.saturating_duration_since(self.started).as_millis())
+            .unwrap_or(u64::MAX);
+        max_lottie::frame_at(self.duration_ms, self.frames, elapsed)
+    }
+
+    fn frame_delay_ms(&self) -> u64 {
+        if self.frames <= 1 {
+            return 80;
+        }
+        // A 28px emoji reads smoothly at 30 fps; faster redraws mostly burn CPU
+        // on rebuilding the window. Playback speed itself stays exact.
+        (u64::from(self.duration_ms) / u64::from(self.frames)).clamp(33, 80)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ToastKind {
+    Info,
+    Progress,
+    Error,
+}
+
+impl ToastKind {
+    fn classify(text: &str) -> Self {
+        let trimmed = text.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("не удалось")
+            || lower.starts_with("ошибка")
+            || lower.contains("не удалось ")
+            || lower.contains("не сохранились")
+        {
+            Self::Error
+        } else if trimmed.ends_with('…') {
+            Self::Progress
+        } else {
+            Self::Info
+        }
+    }
+
+    fn duration(self) -> Duration {
+        match self {
+            Self::Info => Duration::from_millis(4000),
+            Self::Error => Duration::from_millis(7500),
+            Self::Progress => Duration::from_millis(15000),
+        }
+    }
+}
+
+struct ToastNotice {
+    text: String,
+    kind: ToastKind,
+}
+
+/// Oldest recently unused clip that is not on screen right now.
+fn oldest_lru_key<'a>(
+    items: impl Iterator<Item = (&'a str, Instant)>,
+    protected: &HashSet<String>,
+) -> Option<String> {
+    items
+        .filter(|(url, _)| !protected.contains(*url))
+        .min_by_key(|(_, used)| *used)
+        .map(|(url, _)| url.to_string())
 }
 
 /// Raster size of an animated emoji. Shown at 28px; 48 keeps it sharp on a 2× screen.
 const LOTTIE_PX: u32 = 48;
+/// At most two ThorVG rasterizations run at once, whatever the catalog size.
+const LOTTIE_RENDER_JOBS: usize = 2;
+/// Pixel memory kept for animated emoji (about 5,300 frames of 48×48 BGRA).
+const LOTTIE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Delivery indicator on our own bubbles: nothing while sending, a grey single tick once the
 /// server accepted it, and a blue double tick once the peer read it.
@@ -421,6 +515,10 @@ fn delivery_tick_icon(tick: DeliveryTick, dark: bool) -> AnyElement {
 /// intrinsic ratio into the layout style, which can override the box height and
 /// overlap the card's text (or misplace the sprite on warm-cache renders).
 const SHARE_CARD_W: f32 = 340.;
+/// At most this many `max.ru` links per message are asked about with `LINK_INFO`.
+const MAX_LINK_INFO_PER_MESSAGE: usize = 4;
+/// Cap on server `SHARE` cards stacked in one bubble.
+const MAX_SHARE_CARDS: usize = 3;
 const SHARE_IMG_H: f32 = 160.;
 
 /// Width of the centered conversation column, px.
@@ -539,8 +637,22 @@ pub struct AppView {
     shown_sensitive: HashSet<String>,
     /// Lottie emoji, keyed by the file address.
     lotties: HashMap<String, LottieState>,
-    /// A timer is advancing the Lottie frames.
+    /// Message id currently awaiting server confirmation of MSG_EDIT.
+    edit_in_flight: Option<i64>,
+    /// Clear composer on the next render after an edit was confirmed.
+    pending_composer_clear: bool,
+    /// Last/current floating toast and its visibility (kept for fade-out animation).
+    toast: Option<ToastNotice>,
+    toast_open: bool,
+    toast_gen: u64,
+    /// A timer is redrawing visible Lottie clips.
     lottie_clock: bool,
+    lottie_clock_gen: u64,
+    /// Bumped when the session resets so stale worker results are dropped.
+    lottie_session: u64,
+    lottie_queue: VecDeque<(String, bytes::Bytes)>,
+    lottie_rendering: usize,
+    lottie_bytes: usize,
     /// Emoji a chat offers. Missing means the usual plate.
     reaction_choices: HashMap<i64, Vec<String>>,
     /// The message whose reaction plate is open (chat, message).
@@ -562,7 +674,8 @@ pub struct AppView {
     /// Animated emoji inserted into the composer and not yet deleted.
     animoji_picks: Vec<max_core::assets::AnimojiFace>,
     /// The sticker picker is open above the composer.
-    sticker_open: bool,
+    /// Inside the open picker panel, show the stickers tab instead of emoji.
+    picker_stickers: bool,
     /// Sticker sets already loaded. `None` until the first request finishes.
     sticker_catalog: Option<max_core::stickers::StickerCatalog>,
     /// A sticker catalog request is in flight.
@@ -1036,7 +1149,17 @@ impl AppView {
             link_cards: HashMap::new(),
             shown_sensitive: HashSet::new(),
             lotties: HashMap::new(),
+            edit_in_flight: None,
+            pending_composer_clear: false,
+            toast: None,
+            toast_open: false,
+            toast_gen: 0,
             lottie_clock: false,
+            lottie_clock_gen: 0,
+            lottie_session: 0,
+            lottie_queue: VecDeque::new(),
+            lottie_rendering: 0,
+            lottie_bytes: 0,
             reaction_choices: HashMap::new(),
             reaction_picker: None,
             reaction_people: None,
@@ -1047,7 +1170,7 @@ impl AppView {
             animoji_picks: Vec::new(),
             sidebar_width: 400.,
             sidebar_drag: None,
-            sticker_open: false,
+            picker_stickers: false,
             sticker_catalog: None,
             sticker_loading: false,
             sticker_note: None,
@@ -1340,24 +1463,22 @@ impl AppView {
                 self.reaction_people = Some((message_id, people));
             }
             UiEvent::Lottie { url, bytes } => {
-                let json = bytes.to_vec();
-                let url_done = url.clone();
-                cx.spawn(async move |this, cx| {
-                    let rendered = cx
-                        .background_executor()
-                        .spawn(async move { max_lottie::render_frames(&json, LOTTIE_PX, None) })
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.store_lottie(url_done, rendered);
-                        view.ensure_lottie_clock(cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                // Ignore late files after a logout or for clips already handled.
+                if matches!(self.lotties.get(&url), Some(LottieState::Loading)) {
+                    self.lottie_queue.push_back((url.clone(), bytes));
+                    self.lotties.insert(url, LottieState::Queued);
+                    self.pump_lottie_renders(cx);
+                }
             }
             UiEvent::LottieFailed { url } => {
                 tracing::debug!(target: "net", "lottie failed");
-                self.lotties.insert(url, LottieState::Failed);
+                if matches!(
+                    self.lotties.get(&url),
+                    Some(LottieState::Loading | LottieState::Queued | LottieState::Rendering)
+                ) {
+                    self.lottie_queue.retain(|(queued, _)| queued != &url);
+                    self.lotties.insert(url, LottieState::Failed);
+                }
             }
             UiEvent::AnimojiCatalog(faces) => {
                 let urls = faces.iter().map(|face| face.lottie_url.clone());
@@ -1468,12 +1589,22 @@ impl AppView {
                 self.link_cards.clear();
                 self.shown_sensitive.clear();
                 self.lotties.clear();
+                self.edit_in_flight = None;
+                self.pending_composer_clear = false;
+                self.toast = None;
+                self.toast_open = false;
+                self.toast_gen = self.toast_gen.wrapping_add(1);
                 self.lottie_clock = false;
+                self.lottie_clock_gen = self.lottie_clock_gen.wrapping_add(1);
+                self.lottie_session = self.lottie_session.wrapping_add(1);
+                self.lottie_queue.clear();
+                self.lottie_rendering = 0;
+                self.lottie_bytes = 0;
                 self.reaction_choices.clear();
                 self.reaction_picker = None;
                 self.reaction_people = None;
                 self.emoji_open = false;
-                self.sticker_open = false;
+                self.picker_stickers = false;
                 self.sticker_catalog = None;
                 self.sticker_loading = false;
                 self.sticker_note = None;
@@ -1489,14 +1620,35 @@ impl AppView {
                 self.animoji_picks.clear();
                 self.screen = Screen::Status("Вы вышли из аккаунта".into());
             }
-            UiEvent::MessageEdited { chat_id, message } => {
+            UiEvent::MessageEdited {
+                chat_id,
+                message,
+                attachments_omitted,
+            } => {
                 let message_id = message.id;
                 if let Some(h) = self.histories.get_mut(&chat_id) {
-                    h.edit(message);
+                    h.edit(message, attachments_omitted);
+                }
+                if self.edit_in_flight == Some(message_id) {
+                    self.edit_in_flight = None;
+                    if matches!(
+                        self.compose,
+                        Some(Compose::Edit { message_id: id, .. }) if id == message_id
+                    ) {
+                        self.compose = None;
+                        self.animoji_picks.clear();
+                        self.pending_composer_clear = true;
+                    }
                 }
                 self.remeasure_id(chat_id, message_id);
                 self.invalidate_read_check();
                 self.refresh_preview(chat_id);
+            }
+            UiEvent::EditFailed { message_id, error } => {
+                if self.edit_in_flight == Some(message_id) {
+                    self.edit_in_flight = None;
+                }
+                self.show_toast(format!("Не удалось изменить сообщение: {error}"), cx);
             }
             UiEvent::MessagesDeleted { chat_id, ids } => {
                 self.drop_messages(chat_id, |m| m.id == 0 || !ids.contains(&m.id));
@@ -1646,8 +1798,8 @@ impl AppView {
                 if self.history_for == Some(chat_id) {
                     self.history_list.reset(0);
                 }
-                if let Screen::Main { status, .. } = &mut self.screen {
-                    *status = Some("Переписка стёрта".into());
+                if matches!(self.screen, Screen::Main { .. }) {
+                    self.show_toast("Переписка стёрта".into(), cx);
                 }
             }
             UiEvent::Transcription {
@@ -1657,10 +1809,12 @@ impl AppView {
                 status,
             } => {
                 self.transcribing.remove(&(chat_id, message_id));
-                if let Screen::Main { status, .. } = &mut self.screen
-                    && status.as_deref() == Some("Расшифровывается…")
+                if self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.text == "Расшифровывается…")
                 {
-                    *status = None;
+                    self.dismiss_toast(cx);
                 }
                 let key = (chat_id, message_id);
                 let entry = self.transcripts.entry(key).or_insert((None, status));
@@ -1793,8 +1947,8 @@ impl AppView {
                 }
                 self.contact_selected = Some(contact_id);
                 self.section = Section::Contacts;
-                if let Screen::Main { status, .. } = &mut self.screen {
-                    *status = Some(format!("Найден: {display}"));
+                if matches!(self.screen, Screen::Main { .. }) {
+                    self.show_toast(format!("Найден: {display}"), cx);
                 }
             }
             UiEvent::ChatCreated(mut row) => {
@@ -1928,8 +2082,8 @@ impl AppView {
                 }
             }
             UiEvent::Notice(text) => {
-                if let Screen::Main { status, .. } = &mut self.screen {
-                    *status = Some(text);
+                if matches!(self.screen, Screen::Main { .. }) {
+                    self.show_toast(text, cx);
                 }
                 // A failed older page must not block the next try.
                 for h in self.histories.values_mut() {
@@ -2146,7 +2300,7 @@ impl AppView {
             return;
         };
         for (ix, message) in history.messages.iter().enumerate() {
-            if uncovered_max_links(message).iter().any(|u| u == url) {
+            if link_info_urls(message).iter().any(|u| u == url) {
                 self.history_list.remeasure_items(ix..ix + 1);
             }
         }
@@ -2157,7 +2311,7 @@ impl AppView {
     /// the reader scrolls; every message is requested at most once per content
     /// version (`History::prepared`, cleared on an edit or a history reload).
     fn prefetch_media(&mut self, chat_id: i64, ix: usize) {
-        let (keys, images, links, lotties) = {
+        let (keys, images, links, lotties, window_lotties) = {
             let Some(history) = self.histories.get(&chat_id) else {
                 return;
             };
@@ -2170,27 +2324,37 @@ impl AppView {
             let Some(window) = history.messages.get(start..end) else {
                 return;
             };
+            // Lottie also checks outside `prepared`: a clip evicted from RAM by
+            // the memory budget is fetched again (from disk cache) when scrolled back.
+            let window_lotties: Vec<String> = window.iter().flat_map(lottie_urls).collect();
             if window
                 .iter()
                 .all(|m| history.prepared.contains(&row_key(m)))
             {
-                return;
-            }
-            let mut keys = Vec::new();
-            let mut images = Vec::new();
-            let mut links = Vec::new();
-            let mut lotties = Vec::new();
-            for message in window {
-                let key = row_key(message);
-                if history.prepared.contains(&key) {
-                    continue;
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    window_lotties,
+                )
+            } else {
+                let mut keys = Vec::new();
+                let mut images = Vec::new();
+                let mut links = Vec::new();
+                let mut lotties = Vec::new();
+                for message in window {
+                    let key = row_key(message);
+                    if history.prepared.contains(&key) {
+                        continue;
+                    }
+                    keys.push(key);
+                    images.extend(image_urls(message));
+                    links.extend(link_info_urls(message));
+                    lotties.extend(lottie_urls(message));
                 }
-                keys.push(key);
-                images.extend(image_urls(message));
-                links.extend(uncovered_max_links(message));
-                lotties.extend(lottie_urls(message));
+                (keys, images, links, lotties, window_lotties)
             }
-            (keys, images, links, lotties)
         };
         if let Some(history) = self.histories.get_mut(&chat_id) {
             history.prepared.extend(keys);
@@ -2198,6 +2362,7 @@ impl AppView {
         self.request_images(images);
         self.request_link_previews(links);
         self.request_lotties(lotties);
+        self.request_lotties(window_lotties);
     }
 
     /// Re-ask images that failed earlier (e.g. while offline or on a flaky CDN), once per
@@ -2242,123 +2407,224 @@ impl AppView {
     }
 
     fn request_lotties(&mut self, urls: impl IntoIterator<Item = String>) {
-        let urls: Vec<String> = urls
-            .into_iter()
-            .filter(|url| !self.lotties.contains_key(url))
-            .collect();
         for url in urls {
+            if self.lotties.contains_key(&url) {
+                continue;
+            }
             self.lotties.insert(url.clone(), LottieState::Loading);
             let _ = self.commands.send(UiCommand::FetchLottie(url));
         }
     }
 
+    /// Rasterize queued clips a couple at a time instead of all at once.
+    fn pump_lottie_renders(&mut self, cx: &mut Context<Self>) {
+        while self.lottie_rendering < LOTTIE_RENDER_JOBS {
+            let Some((url, bytes)) = self.lottie_queue.pop_front() else {
+                break;
+            };
+            if !matches!(self.lotties.get(&url), Some(LottieState::Queued)) {
+                continue;
+            }
+            self.lotties.insert(url.clone(), LottieState::Rendering);
+            self.lottie_rendering += 1;
+            let session = self.lottie_session;
+            let url_done = url.clone();
+            cx.spawn(async move |this, cx| {
+                let rendered = cx
+                    .background_executor()
+                    .spawn(async move { max_lottie::render_clip(&bytes, LOTTIE_PX) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.lottie_session != session {
+                        return;
+                    }
+                    view.lottie_rendering = view.lottie_rendering.saturating_sub(1);
+                    view.store_lottie(url_done, rendered);
+                    view.pump_lottie_renders(cx);
+                    view.ensure_lottie_clock(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     /// Keep a fully rasterized emoji. A file ThorVG cannot draw stays the plain character.
-    fn store_lottie(&mut self, url: String, rendered: Option<Vec<Vec<u8>>>) {
-        let Some(rendered) = rendered.filter(|frames| !frames.is_empty()) else {
+    fn store_lottie(&mut self, url: String, rendered: Option<max_lottie::LottieRender>) {
+        if !matches!(self.lotties.get(&url), Some(LottieState::Rendering)) {
+            return;
+        }
+        let Some(rendered) = rendered.filter(|clip| !clip.frames.is_empty()) else {
             // Do not serve these bytes from the disk cache again on the next run.
             let _ = self.commands.send(UiCommand::EvictLottie(url.clone()));
             self.lotties.insert(url, LottieState::Failed);
             return;
         };
-        let mut cache = Vec::with_capacity(rendered.len());
-        for rgba in rendered {
+        let mut cache = Vec::with_capacity(rendered.frames.len());
+        let mut bytes = 0usize;
+        for rgba in rendered.frames {
+            let len = rgba.len();
             let Some(buffer) = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
                 LOTTIE_PX, LOTTIE_PX, rgba,
             ) else {
+                let _ = self.commands.send(UiCommand::EvictLottie(url.clone()));
                 self.lotties.insert(url, LottieState::Failed);
                 return;
             };
+            bytes += len;
             cache.push(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])));
         }
         let frames = u32::try_from(cache.len()).unwrap_or(u32::MAX);
+        let now = Instant::now();
+        self.lottie_bytes = self.lottie_bytes.saturating_add(bytes);
         self.lotties.insert(
             url,
             LottieState::Ready(LottieClip {
                 frames,
-                index: 0,
+                duration_ms: rendered.duration_ms,
                 cache,
+                bytes,
+                started: now,
+                last_used: Cell::new(now),
+                shown_ix: Cell::new(0),
             }),
         );
+        self.evict_lottie_overflow();
+    }
+
+    /// Drop the least recently shown clips once rasterized pixels pass the RAM budget.
+    /// Disk cache keeps the files, and `prefetch_media` asks for them on the next scroll.
+    fn evict_lottie_overflow(&mut self) {
+        if self.lottie_bytes <= LOTTIE_CACHE_BYTES {
+            return;
+        }
+        let protected: HashSet<String> = self.visible_lottie_urls().into_iter().collect();
+        while self.lottie_bytes > LOTTIE_CACHE_BYTES {
+            let victim = oldest_lru_key(
+                self.lotties.iter().filter_map(|(url, state)| match state {
+                    LottieState::Ready(clip) => Some((url.as_str(), clip.last_used.get())),
+                    _ => None,
+                }),
+                &protected,
+            );
+            let Some(victim) = victim else { break };
+            if let Some(LottieState::Ready(clip)) = self.lotties.remove(&victim) {
+                self.lottie_bytes = self.lottie_bytes.saturating_sub(clip.bytes);
+            }
+        }
     }
 
     fn ensure_lottie_clock(&mut self, cx: &mut Context<Self>) {
         if self.lottie_clock {
             return;
         }
-        let playing = self
-            .lotties
-            .values()
-            .any(|state| matches!(state, LottieState::Ready(clip) if clip.frames > 1));
-        if !playing {
+        let Some(first_delay) = self.lottie_tick_interval() else {
             return;
-        }
+        };
         self.lottie_clock = true;
+        self.lottie_clock_gen = self.lottie_clock_gen.wrapping_add(1);
+        let clock_gen = self.lottie_clock_gen;
+        tracing::debug!(target: "lottie", "lottie clock started");
         cx.spawn(async move |this, cx| {
+            let mut delay = first_delay;
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(50))
-                    .await;
-                let keep = this.update(cx, |view, cx| {
-                    let mut playing = false;
-                    for state in view.lotties.values_mut() {
-                        if let LottieState::Ready(clip) = state
-                            && clip.frames > 1
-                        {
-                            clip.index = (clip.index + 1) % clip.frames;
-                            playing = true;
-                        }
+                cx.background_executor().timer(delay).await;
+                let next = this.update(cx, |view, cx| {
+                    if view.lottie_clock_gen != clock_gen {
+                        return None;
                     }
-                    // A frame that is not on screen does not need a new draw.
-                    // Scrolling stays on the list's own path instead of rebuilding the window.
-                    if playing && view.lottie_visible() {
+                    // Frame position comes from elapsed time, not from tick count;
+                    // redraw only when a visible clip actually advanced a frame.
+                    let (next, changed) = view.poll_lottie_frames(Instant::now(), true);
+                    if changed {
                         cx.notify();
                     }
-                    playing
+                    next
                 });
-                if !keep.unwrap_or(false) {
-                    break;
+                match next {
+                    Ok(Some(next_delay)) => delay = next_delay,
+                    _ => break,
                 }
             }
-            let _ = this.update(cx, |view, _| view.lottie_clock = false);
+            let _ = this.update(cx, |view, _| {
+                if view.lottie_clock_gen == clock_gen {
+                    view.lottie_clock = false;
+                    tracing::debug!(target: "lottie", "lottie clock stopped");
+                }
+            });
         })
         .detach();
     }
 
-    /// Whether a playing emoji is actually on screen. The clock still advances hidden
-    /// frames, but it does not ask the window to draw them.
-    fn lottie_visible(&self) -> bool {
-        if !self.window_active || self.viewer.is_some() {
-            return false;
+    /// Frame interval of the fastest visible clip, or `None` when nothing playing is on screen.
+    fn lottie_tick_interval(&self) -> Option<Duration> {
+        self.poll_lottie_frames(Instant::now(), false).0
+    }
+
+    fn poll_lottie_frames(&self, now: Instant, mark_drawn: bool) -> (Option<Duration>, bool) {
+        let mut delay: Option<u64> = None;
+        let mut changed = false;
+        for url in self.visible_lottie_urls() {
+            if let Some(LottieState::Ready(clip)) = self.lotties.get(&url)
+                && clip.frames > 1
+            {
+                let ms = clip.frame_delay_ms();
+                delay = Some(delay.map_or(ms, |d: u64| d.min(ms)));
+                if mark_drawn {
+                    let ix = clip.frame_ix(now);
+                    if clip.shown_ix.get() != ix {
+                        clip.shown_ix.set(ix);
+                        changed = true;
+                    }
+                }
+            }
         }
+        (delay.map(Duration::from_millis), changed)
+    }
+
+    fn visible_lottie_urls(&self) -> Vec<String> {
+        if !matches!(self.screen, Screen::Main { .. })
+            || !self.window_active
+            || self.viewer.is_some()
+            || self.video.is_some()
+            || self.section != Section::Chats
+        {
+            return Vec::new();
+        }
+        let mut urls = Vec::new();
         if self.emoji_open
-            && self.animoji.as_ref().is_some_and(|faces| {
+            && !self.picker_stickers
+            && let Some(faces) = self.animoji.as_ref()
+        {
+            urls.extend(
                 faces
                     .iter()
-                    .any(|face| self.lottie_playing(&face.lottie_url))
-            })
+                    .map(|face| face.lottie_url.clone())
+                    .filter(|url| self.lottie_playing(url)),
+            );
+        }
+        if let Some(chat_id) = self.history_for
+            && let Some(history) = self.histories.get(&chat_id)
         {
-            return true;
+            let count = history.messages.len();
+            if count > 0 {
+                let top = self.history_list.logical_scroll_top().item_ix;
+                let start = if top >= count {
+                    count.saturating_sub(16)
+                } else {
+                    top.saturating_sub(2)
+                };
+                let end = (start + 24).min(count);
+                for message in &history.messages[start..end] {
+                    urls.extend(
+                        lottie_urls(message)
+                            .into_iter()
+                            .filter(|url| self.lottie_playing(url)),
+                    );
+                }
+            }
         }
-        let Some(chat_id) = self.history_for else {
-            return false;
-        };
-        let Some(history) = self.histories.get(&chat_id) else {
-            return false;
-        };
-        let count = history.messages.len();
-        if count == 0 {
-            return false;
-        }
-        let top = self.history_list.logical_scroll_top().item_ix;
-        let start = if top >= count {
-            count.saturating_sub(16)
-        } else {
-            top.saturating_sub(2)
-        };
-        let end = (start + 24).min(count);
-        history.messages[start..end]
-            .iter()
-            .any(|m| lottie_urls(m).iter().any(|url| self.lottie_playing(url)))
+        urls
     }
 
     fn lottie_playing(&self, url: &str) -> bool {
@@ -2601,7 +2867,14 @@ impl AppView {
         };
         if !self.chat_writable(chat_id) || matches!(self.compose, Some(Compose::Edit { .. })) {
             cleanup_temps(temp_paths);
-            self.set_status("Сначала завершите редактирование сообщения".into(), cx);
+            self.show_toast(
+                if matches!(self.compose, Some(Compose::Edit { .. })) {
+                    "Сначала завершите редактирование сообщения".into()
+                } else {
+                    "В этот чат нельзя прикреплять файлы".into()
+                },
+                cx,
+            );
             return;
         }
         let temp_set: HashSet<&std::path::Path> = temp_paths.iter().map(PathBuf::as_path).collect();
@@ -2713,15 +2986,39 @@ impl AppView {
             parts.push("такие файлы уже прикреплены".into());
         }
         if !parts.is_empty() {
-            self.set_status(parts.join("; "), cx);
+            self.show_toast(parts.join("; "), cx);
         }
         cx.notify();
     }
 
-    fn set_status(&mut self, text: String, cx: &mut Context<Self>) {
-        if let Screen::Main { status, .. } = &mut self.screen {
-            *status = Some(text);
+    /// Show a floating toast above the composer. It dismisses itself after a
+    /// bounded delay (or by click on its close button) and never shifts the sidebar.
+    fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            return;
         }
+        let kind = ToastKind::classify(&text);
+        let duration = kind.duration();
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let toast_gen_id = self.toast_gen;
+        self.toast = Some(ToastNotice { text, kind });
+        self.toast_open = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_gen == toast_gen_id {
+                    view.toast_open = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        self.toast_open = false;
         cx.notify();
     }
 
@@ -2810,7 +3107,7 @@ impl AppView {
             }
         }
         if !self.chat_writable(chat_id) || matches!(self.compose, Some(Compose::Edit { .. })) {
-            self.set_status(
+            self.show_toast(
                 if matches!(self.compose, Some(Compose::Edit { .. })) {
                     "Сначала завершите редактирование сообщения".into()
                 } else {
@@ -2839,7 +3136,7 @@ impl AppView {
         }
         self.stage_paths(chat_id, paths, &temp_paths, cx);
         if failed_images > 0 {
-            self.set_status(
+            self.show_toast(
                 "Не удалось прочитать изображение из буфера обмена".into(),
                 cx,
             );
@@ -3121,6 +3418,96 @@ impl AppView {
             .p_5()
             .opacity(progress)
             .child(card)
+            .into_any_element()
+    }
+
+    fn toast_overlay(&self, progress: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let note = self.toast.as_ref()?;
+        let icon: AnyElement = match note.kind {
+            ToastKind::Error => Icon::new(Lucide::CircleAlert)
+                .size(px(16.))
+                .text_color(cx.theme().danger)
+                .into_any_element(),
+            ToastKind::Progress => Spinner::new().xsmall().into_any_element(),
+            ToastKind::Info => Icon::new(Lucide::Info)
+                .size(px(16.))
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element(),
+        };
+        let card = h_flex()
+            .max_w(px(560.))
+            .gap_2p5()
+            .items_center()
+            .px_3()
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(if note.kind == ToastKind::Error {
+                cx.theme().danger.opacity(0.4)
+            } else {
+                cx.theme().border
+            })
+            .shadow_md()
+            .occlude()
+            .child(icon)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().popover_foreground)
+                    .child(note.text.clone()),
+            )
+            .child(
+                Button::new("toast-dismiss")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::X)
+                    .tooltip("Скрыть уведомление")
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_toast(cx))),
+            );
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(84.))
+                .flex()
+                .justify_center()
+                .opacity(progress)
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Compact connection banner above the transcript for `UiEvent::Status` while
+    /// logged in. Cleared on `LoggedIn`; never touches the sidebar search row.
+    fn connection_banner(&self, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .max_w(px(520.))
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py(px(6.))
+            .rounded_full()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().warning.opacity(0.35))
+            .shadow_md()
+            .occlude()
+            .child(
+                div()
+                    .size(px(7.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(cx.theme().warning),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .text_color(cx.theme().popover_foreground)
+                    .child(text.to_string()),
+            )
             .into_any_element()
     }
 
@@ -3689,9 +4076,9 @@ impl AppView {
                 .commands
                 .send(UiCommand::JumpToMessage { chat_id, time })
                 .is_ok()
-                && let Screen::Main { status, .. } = &mut self.screen
+                && matches!(self.screen, Screen::Main { .. })
             {
-                *status = Some("Открывается…".into());
+                self.show_toast("Открывается…".into(), cx);
             }
         } else {
             self.open_search_message(chat_id, message_id, cx);
@@ -3733,18 +4120,18 @@ impl AppView {
         if let Some(link) = link {
             self.search_open = false;
             if self.commands.send(UiCommand::JoinChat { link }).is_ok()
-                && let Screen::Main { status, .. } = &mut self.screen
+                && matches!(self.screen, Screen::Main { .. })
             {
-                *status = Some("Вступаем…".into());
+                self.show_toast("Вступаем…".into(), cx);
             }
         } else if let Some(contact_id) = contact_id
             && self
                 .commands
                 .send(UiCommand::AddContact { contact_id })
                 .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Добавляем контакт…".into());
+            self.show_toast("Добавляем контакт…".into(), cx);
         }
         cx.notify();
     }
@@ -3996,9 +4383,9 @@ impl AppView {
                     time: hit.message.time,
                 })
                 .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Открывается…".into());
+            self.show_toast("Открывается…".into(), cx);
         }
         cx.notify();
     }
@@ -4148,7 +4535,7 @@ impl AppView {
         if current != Some(chat_id) {
             self.compose = None;
             self.emoji_open = false;
-            self.sticker_open = false;
+            self.picker_stickers = false;
             self.info_menu_open = false;
             if self.chat_search_open && self.chat_search_chat != Some(chat_id) {
                 self.chat_search_open = false;
@@ -4479,10 +4866,12 @@ impl AppView {
                     .commands
                     .send(UiCommand::SetGhost { on: self.ui.ghost })
                     .is_err()
-                    && let Screen::Main { status, .. } = &mut self.screen
+                    && matches!(self.screen, Screen::Main { .. })
                 {
-                    *status =
-                        Some("Не удалось применить режим призрака: канал с ядром закрыт.".into());
+                    self.show_toast(
+                        "Не удалось применить режим призрака: канал с ядром закрыт.".into(),
+                        cx,
+                    );
                 }
             }
             if cache_changed
@@ -4503,10 +4892,10 @@ impl AppView {
         }
         if save
             && let Err(e) = self.ui.save()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
             tracing::warn!(target: "ui", error = %e, "cannot save ui settings");
-            *status = Some(format!("Настройки не сохранились: {e}"));
+            self.show_toast(format!("Настройки не сохранились: {e}"), cx);
         }
         if changed || save {
             cx.notify();
@@ -5581,40 +5970,55 @@ impl AppView {
         if !self.chat_writable(chat_id) {
             return;
         }
-        let staged = self.staged.get(&chat_id).cloned().unwrap_or_default();
-        let editing = matches!(self.compose, Some(Compose::Edit { .. }));
         let text = self.composer.read(cx).value().trim().to_string();
-        if text.is_empty() && (staged.is_empty() || editing) {
+        if let Some(Compose::Edit {
+            message_id,
+            original,
+            allow_empty,
+            attachments,
+        }) = self.compose.clone()
+        {
+            // Stay in edit mode until MSG_EDIT is confirmed: a failed edit keeps
+            // the typed text in the composer for retry. Attachments are sent back
+            // as the full replacement list so photos/files are never dropped.
+            if self.edit_in_flight.is_some() || (text.is_empty() && !allow_empty) {
+                return;
+            }
+            if original == text {
+                self.cancel_compose(window, cx);
+                return;
+            }
+            let elements = max_core::assets::animoji_elements(&text, &self.animoji_picks);
+            if self
+                .commands
+                .send(UiCommand::EditText {
+                    chat_id,
+                    message_id,
+                    text,
+                    elements,
+                    attachments,
+                })
+                .is_ok()
+            {
+                self.edit_in_flight = Some(message_id);
+                cx.notify();
+            } else {
+                self.show_toast("Соединение недоступно: изменения не отправлены".into(), cx);
+            }
+            return;
+        }
+        let staged = self.staged.get(&chat_id).cloned().unwrap_or_default();
+        if text.is_empty() && staged.is_empty() {
             return;
         }
         tracing::info!(
             target: "ui",
             chat = chat_id,
             chars = text.chars().count(),
-            editing = matches!(&self.compose, Some(Compose::Edit { .. })),
+            editing = false,
             "send message"
         );
         let elements = max_core::assets::animoji_elements(&text, &self.animoji_picks);
-        if let Some(Compose::Edit {
-            message_id,
-            original,
-        }) = &self.compose
-        {
-            let (message_id, unchanged) = (*message_id, *original == text);
-            if unchanged
-                || self
-                    .commands
-                    .send(UiCommand::EditText {
-                        chat_id,
-                        message_id,
-                        text,
-                    })
-                    .is_ok()
-            {
-                self.cancel_compose(window, cx);
-            }
-            return;
-        }
         let quote = match &self.compose {
             Some(Compose::Reply { quote }) => Some(quote.clone()),
             _ => None,
@@ -5679,7 +6083,7 @@ impl AppView {
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 cx.notify();
             } else {
-                self.set_status("Соединение недоступно: вложения не отправлены".into(), cx);
+                self.show_toast("Соединение недоступно: вложения не отправлены".into(), cx);
             }
             return;
         }
@@ -5741,9 +6145,14 @@ impl AppView {
             .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
         self.menu_row = None;
         self.compose_gen = self.compose_gen.wrapping_add(1);
+        self.edit_in_flight = None;
+        self.animoji_picks.clear();
         self.compose = Some(Compose::Edit {
             message_id: m.id,
             original: text,
+            allow_empty: allows_empty_caption(m),
+            attachments: max_core::media::edit_attachment_values(&m.attachments)
+                .unwrap_or_default(),
         });
         self.focus_composer(window, cx);
         cx.notify();
@@ -5752,6 +6161,8 @@ impl AppView {
     /// Drop the reply or edit; an edit also takes its text out of the composer.
     fn cancel_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.compose.take(), Some(Compose::Edit { .. })) {
+            self.edit_in_flight = None;
+            self.animoji_picks.clear();
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -6367,21 +6778,10 @@ impl AppView {
         });
     }
 
-    /// Link cards under the text: `SHARE` attachments, then a cached `LINK_INFO` card for a
-    /// `max.ru` link that has none.
+    /// Link cards under the text: server `SHARE` cards, or — when the server attached none —
+    /// one `LINK_INFO` card for the first `max.ru` link that has a ready preview.
     fn share_cards(&self, m: &MessageRow) -> Vec<Attachment> {
-        let mut cards: Vec<Attachment> = m
-            .attachments
-            .iter()
-            .filter(|a| matches!(a, Attachment::Share { .. }))
-            .cloned()
-            .collect();
-        for url in uncovered_max_links(m) {
-            if let Some(Some(card)) = self.link_cards.get(&url) {
-                cards.push(card.clone());
-            }
-        }
-        cards
+        pick_link_cards(&m.attachments, &link_info_urls(m), &self.link_cards)
     }
 
     /// One link card. A left click opens the address the way a link in the text does.
@@ -7103,8 +7503,12 @@ impl AppView {
     }
 
     fn animoji_view(&self, url: &str, fallback: &str) -> AnyElement {
+        let now = Instant::now();
         let frame = self.lotties.get(url).and_then(|state| match state {
-            LottieState::Ready(clip) => clip.cache.get(clip.index as usize).cloned(),
+            LottieState::Ready(clip) => {
+                clip.last_used.set(now);
+                clip.frame(now)
+            }
             _ => None,
         });
         match frame {
@@ -8256,8 +8660,8 @@ impl AppView {
                                 })
                                 .is_ok()
                             {
-                                if let Screen::Main { status, .. } = &mut this.screen {
-                                    *status = Some("Сохраняем видео…".into());
+                                if matches!(this.screen, Screen::Main { .. }) {
+                                    this.show_toast("Сохраняем видео…".into(), cx);
                                 }
                                 cx.notify();
                             }
@@ -8759,8 +9163,8 @@ impl AppView {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             let _ = view.update(cx, |this, cx| {
                                 this.menu_row = None;
-                                if let Screen::Main { status, .. } = &mut this.screen {
-                                    *status = Some("Текст скопирован".into());
+                                if matches!(this.screen, Screen::Main { .. }) {
+                                    this.show_toast("Текст скопирован".into(), cx);
                                 }
                                 cx.notify();
                             });
@@ -8795,7 +9199,7 @@ impl AppView {
                                     });
                                 }
                                 this.menu_row = None;
-                                this.set_status("Сохраняем фото…".into(), cx);
+                                this.show_toast("Сохраняем фото…".into(), cx);
                             });
                         }),
                 );
@@ -8823,7 +9227,7 @@ impl AppView {
                                     });
                                 }
                                 this.menu_row = None;
-                                this.set_status("Сохраняем видео…".into(), cx);
+                                this.show_toast("Сохраняем видео…".into(), cx);
                             });
                         }),
                 );
@@ -9018,9 +9422,9 @@ impl AppView {
             .commands
             .send(UiCommand::ClearHistory { chat_id })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Переписка стирается…".into());
+            self.show_toast("Переписка стирается…".into(), cx);
             cx.notify();
         }
     }
@@ -9101,9 +9505,9 @@ impl AppView {
                 to_chat_id,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Пересылается…".into());
+            self.show_toast("Пересылается…".into(), cx);
             cx.notify();
         }
     }
@@ -9335,15 +9739,9 @@ impl AppView {
         let can_write = chat.kind != ChatKind::Channel || chat.can_write;
         // The pickers above the composer keep their content while closed, so
         // both directions of the reveal play, and a toggle mid-flight reverses.
-        let emoji = motion::presence(
+        let picker = motion::presence(
             "emoji-panel",
             self.emoji_open && chat.kind != ChatKind::Channel,
-            window,
-            cx,
-        );
-        let stickers = motion::presence(
-            "sticker-panel",
-            self.sticker_open && chat.kind != ChatKind::Channel,
             window,
             cx,
         );
@@ -9356,6 +9754,7 @@ impl AppView {
             cx,
         );
         let composer_view = cx.entity().downgrade();
+        let composer_escape_view = composer_view.clone();
         // None: no older page; Some(loading) otherwise.
         let older_state = history
             .filter(|h| h.has_more && !h.messages.is_empty())
@@ -9548,29 +9947,19 @@ impl AppView {
                                             .gap_2()
                                             .when(can_write, |this| {
                                                 this.children(self.compose_reveal(window, cx))
-                                                .when(emoji.should_render(), |this| {
+                                                .when(picker.should_render(), |this| {
                                                     this.child(motion::reveal(
                                                         "emoji-panel",
-                                                        emoji.progress,
+                                                        picker.progress,
                                                         div()
                                                             .w_full()
-                                                            .rounded(px(12.))
+                                                            .rounded(px(14.))
                                                             .overflow_hidden()
-                                                            .shadow_sm()
-                                                            .child(self.emoji_panel(cx))
-                                                            .into_any_element(),
-                                                    ))
-                                                })
-                                                .when(stickers.should_render(), |this| {
-                                                    this.child(motion::reveal(
-                                                        "sticker-panel",
-                                                        stickers.progress,
-                                                        div()
-                                                            .w_full()
-                                                            .rounded(px(12.))
-                                                            .overflow_hidden()
-                                                            .shadow_sm()
-                                                            .child(self.sticker_panel(cx))
+                                                            .border_1()
+                                                            .border_color(cx.theme().border)
+                                                            .bg(cx.theme().popover)
+                                                            .shadow_md()
+                                                            .child(self.picker_panel(cx).into_any_element())
                                                             .into_any_element(),
                                                     ))
                                                 })
@@ -9589,11 +9978,11 @@ impl AppView {
                                                 .child(
                                                     h_flex()
                                                         .w_full()
-                                                        .gap_1()
-                                                        .px_2()
-                                                        .py_1()
+                                                        .gap_2()
+                                                        .px_3()
+                                                        .py(px(6.))
                                                         .items_center()
-                                                        .rounded(px(14.))
+                                                        .rounded(px(18.))
                                                         .bg(cx.theme().popover)
                                                         .border_1()
                                                         .border_color(cx.theme().border)
@@ -9601,43 +9990,53 @@ impl AppView {
                                                         .child(
                                                             Button::new("attach")
                                                                 .ghost()
-                                                                .icon(Lucide::Paperclip)
-                                                                .tooltip("Прикрепить файл")
-                                                                .disabled(matches!(
-                                                                    self.compose,
-                                                                    Some(Compose::Edit { .. })
-                                                                ))
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| this.pick_file(cx),
-                                                                )),
+                                                                .w(px(40.))
+                                                                .h(px(40.))
+                                                                .rounded(px(12.))
+                                                                .tooltip("Прикрепить файлы")
+                                                                .disabled(matches!(self.compose, Some(Compose::Edit { .. })))
+                                                                .on_click(cx.listener(|this, _, _, cx| this.pick_file(cx)))
+                                                                .child(
+                                                                    Icon::new(Lucide::Plus)
+                                                                        .size(px(22.))
+                                                                        .text_color(cx.theme().muted_foreground),
+                                                                ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .capture_action(
-                                                                    move |_: &Paste, window, cx| {
-                                                                        let clipboard =
-                                                                            cx.read_from_clipboard();
-                                                                        let handled = composer_view
-                                                                            .update(cx, |this, cx| {
-                                                                                this.paste_into_composer(
-                                                                                    clipboard.as_ref(),
-                                                                                    window,
-                                                                                    cx,
-                                                                                )
-                                                                            })
-                                                                            .unwrap_or(false);
-                                                                        if handled {
-                                                                            cx.stop_propagation();
-                                                                        }
-                                                                    },
-                                                                )
+                                                                .capture_action(move |_: &Escape, window, cx| {
+                                                                    let handled = composer_escape_view
+                                                                        .update(cx, |this, cx| {
+                                                                            if matches!(this.compose, Some(Compose::Edit { .. } | Compose::Reply { .. })) && this.edit_in_flight.is_none() {
+                                                                                this.cancel_compose(window, cx);
+                                                                                true
+                                                                            } else {
+                                                                                false
+                                                                            }
+                                                                        })
+                                                                        .unwrap_or(false);
+                                                                    if handled {
+                                                                        cx.stop_propagation();
+                                                                    }
+                                                                })
+                                                                .capture_action(move |_: &Paste, window, cx| {
+                                                                    let clipboard = cx.read_from_clipboard();
+                                                                    let handled = composer_view
+                                                                        .update(cx, |this, cx| {
+                                                                            this.paste_into_composer(clipboard.as_ref(), window, cx)
+                                                                        })
+                                                                        .unwrap_or(false);
+                                                                    if handled {
+                                                                        cx.stop_propagation();
+                                                                    }
+                                                                })
                                                                 .child(
                                                                     Input::new(&self.composer)
                                                                         .appearance(false)
                                                                         .bordered(false)
-                                                                        .h(px(38.)),
+                                                                        .h(px(44.)),
                                                                 ),
                                                         )
                                                         .when(chat.kind != ChatKind::Channel, |this| {
@@ -9646,101 +10045,63 @@ impl AppView {
                                                                 Button::new("emoji")
                                                                     .ghost()
                                                                     .selected(open)
-                                                                    .icon(Lucide::FaceGrinning)
-                                                                    .tooltip("Смайлики")
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.emoji_open =
-                                                                                !this.emoji_open;
-                                                                            if this.emoji_open {
-                                                                                this.sticker_open =
-                                                                                    false;
-                                                                            }
-                                                                            if this.emoji_open
-                                                    && this.animoji.is_none()
-                                                    && !this.animoji_loading
-                                                    && this
-                                                        .commands
-                                                        .send(UiCommand::LoadAnimoji)
-                                                        .is_ok()
-                                                {
-                                                    this.animoji_loading = true;
-                                                }
+                                                                    .w(px(40.))
+                                                                    .h(px(40.))
+                                                                    .rounded(px(12.))
+                                                                    .tooltip("Смайлики и стикеры")
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.emoji_open = !this.emoji_open;
+                                                                        if this.emoji_open {
+                                                                            this.load_picker_tab_data(cx);
+                                                                        } else {
                                                                             cx.notify();
-                                                                        },
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                Button::new("stickers")
-                                                                    .ghost()
-                                                                    .selected(self.sticker_open)
-                                                                    .icon(Lucide::Sticker)
-                                                                    .tooltip("Стикеры")
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.sticker_open =
-                                                                                !this.sticker_open;
-                                                                            if this.sticker_open {
-                                                                                this.emoji_open = false;
-                                                                            }
-                                                                            if this.sticker_open
-                                                    && this.sticker_catalog.is_none()
-                                                    && !this.sticker_loading
-                                                    && this
-                                                        .commands
-                                                        .send(UiCommand::LoadStickers)
-                                                        .is_ok()
-                                                {
-                                                    this.sticker_loading = true;
-                                                }
-                                                                            cx.notify();
-                                                                        },
-                                                                    )),
+                                                                        }
+                                                                    }))
+                                                                    .child(
+                                                                        Icon::new(Lucide::FaceSlightlySmiling)
+                                                                            .size(px(21.))
+                                                                            .text_color(if open {
+                                                                                palette::link(cx.theme().is_dark())
+                                                                            } else {
+                                                                                cx.theme().muted_foreground
+                                                                            }),
+                                                                    ),
                                                             )
                                                         })
-                                                        .when(
-                                                            chat.kind != ChatKind::Channel && !can_send,
-                                                            |this| {
-                                                                this.child(
-                                        Button::new("voice")
-                                            .ghost()
-                                            .icon(Lucide::Mic)
-                                            .tooltip("Отправить голосовое из файла")
-                                            .disabled(matches!(
-                                                self.compose,
-                                                Some(Compose::Edit { .. })
-                                            ))
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.pick_voice(cx)),
-                                            ),
-                                    )
-                                                            },
-                                                        )
+                                                        .when(chat.kind != ChatKind::Channel && !can_send, |this| {
+                                                            this.child(
+                                                                Button::new("voice")
+                                                                    .ghost()
+                                                                    .w(px(40.))
+                                                                    .h(px(40.))
+                                                                    .rounded(px(12.))
+                                                                    .tooltip("Голосовое из файла")
+                                                                    .disabled(matches!(self.compose, Some(Compose::Edit { .. })))
+                                                                    .on_click(cx.listener(|this, _, _, cx| this.pick_voice(cx)))
+                                                                    .child(
+                                                                        Icon::new(Lucide::Mic)
+                                                                            .size(px(20.))
+                                                                            .text_color(cx.theme().muted_foreground),
+                                                                    ),
+                                                            )
+                                                        })
                                                         .when(can_send, |this| {
+                                                            let editing = matches!(self.compose, Some(Compose::Edit { .. }));
                                                             this.child(
                                                                 Button::new("send")
                                                                     .primary()
                                                                     .rounded_full()
-                                                                    .w(px(34.))
-                                                                    .h(px(34.))
-                                                                    .icon(Lucide::Send)
-                                                                    .tooltip(
-                                                                        if matches!(
-                                                                            self.compose,
-                                                                            Some(Compose::Edit { .. })
-                                                                        ) {
-                                                                            "Сохранить"
-                                                                        } else {
-                                                                            "Отправить"
-                                                                        },
-                                                                    )
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, window, cx| {
-                                                                            this.send_message(
-                                                                                window, cx,
-                                                                            )
-                                                                        },
-                                                                    )),
+                                                                    .w(px(40.))
+                                                                    .h(px(40.))
+                                                                    .tooltip(if editing { "Сохранить" } else { "Отправить" })
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                                        this.send_message(window, cx)
+                                                                    }))
+                                                                    .child(
+                                                                        Icon::new(if editing { Lucide::Check } else { Lucide::ArrowUp })
+                                                                            .size(px(20.))
+                                                                            .text_color(gpui_kit::white()),
+                                                                    ),
                                                             )
                                                         }),
                                                 )
@@ -10083,7 +10444,7 @@ impl AppView {
                         this.history_for = None;
                         this.page = ChatPage::Chat;
                         this.emoji_open = false;
-                        this.sticker_open = false;
+                        this.picker_stickers = false;
                         this.compose = None;
                         this.menu_row = None;
                         this.chat_search_open = false;
@@ -10349,8 +10710,8 @@ impl AppView {
                                 .label("Копировать")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    if let Screen::Main { status, .. } = &mut this.screen {
-                                        *status = Some("Ссылка скопирована".into());
+                                    if matches!(this.screen, Screen::Main { .. }) {
+                                        this.show_toast("Ссылка скопирована".into(), cx);
                                     }
                                     cx.notify();
                                 })),
@@ -10688,10 +11049,11 @@ impl AppView {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(link.clone()),
                                                     );
-                                                    if let Screen::Main { status, .. } =
-                                                        &mut this.screen
-                                                    {
-                                                        *status = Some("Ссылка скопирована".into());
+                                                    if matches!(this.screen, Screen::Main { .. }) {
+                                                        this.show_toast(
+                                                            "Ссылка скопирована".into(),
+                                                            cx,
+                                                        );
                                                     }
                                                     cx.notify();
                                                 })),
@@ -10859,11 +11221,13 @@ impl AppView {
                                                                     copy_url.clone(),
                                                                 ),
                                                             );
-                                                            if let Screen::Main { status, .. } =
-                                                                &mut this.screen
-                                                            {
-                                                                *status = Some(
+                                                            if matches!(
+                                                                this.screen,
+                                                                Screen::Main { .. }
+                                                            ) {
+                                                                this.show_toast(
                                                                     "Ссылка скопирована".into(),
+                                                                    cx,
                                                                 );
                                                             }
                                                             cx.notify();
@@ -11054,10 +11418,7 @@ impl AppView {
 
     /// Show a short line in the status bar of the chat list.
     fn notice(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Screen::Main { status, .. } = &mut self.screen {
-            *status = Some(text.to_string());
-        }
-        cx.notify();
+        self.show_toast(text.to_string(), cx);
     }
 
     /// Plain emoji the picker offers. Animated ones come from the server.
@@ -11067,24 +11428,96 @@ impl AppView {
     ];
 
     /// The plate above the composer: plain emoji, then the animated ones that play.
+    /// Load animoji or sticker packs for the currently selected picker tab.
+    fn load_picker_tab_data(&mut self, cx: &mut Context<Self>) {
+        if self.picker_stickers {
+            if self.sticker_catalog.is_none()
+                && !self.sticker_loading
+                && self.commands.send(UiCommand::LoadStickers).is_ok()
+            {
+                self.sticker_loading = true;
+            }
+        } else if self.animoji.is_none()
+            && !self.animoji_loading
+            && self.commands.send(UiCommand::LoadAnimoji).is_ok()
+        {
+            self.animoji_loading = true;
+        }
+        cx.notify();
+    }
+
+    /// One emoji/sticker panel with tabs inside it, so the composer bar needs
+    /// only a single smile button and no separate square "document" sticker icon.
+    fn picker_panel(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("picker-tab-emoji")
+                                    .ghost()
+                                    .small()
+                                    .selected(!self.picker_stickers)
+                                    .icon(Lucide::FaceSlightlySmiling)
+                                    .label("Смайлики")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.picker_stickers = false;
+                                        this.load_picker_tab_data(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("picker-tab-stickers")
+                                    .ghost()
+                                    .small()
+                                    .selected(self.picker_stickers)
+                                    .icon(Lucide::Sticker)
+                                    .label("Стикеры")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.picker_stickers = true;
+                                        this.load_picker_tab_data(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("picker-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::X)
+                            .tooltip("Закрыть панель")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emoji_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(if self.picker_stickers {
+                self.sticker_panel(cx).into_any_element()
+            } else {
+                self.emoji_panel(cx).into_any_element()
+            })
+    }
+
     fn emoji_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let faces = self.animoji.clone().unwrap_or_default();
         v_flex()
             .id("emoji-panel")
             .w_full()
-            .max_h(px(240.))
+            .max_h(px(220.))
             .overflow_y_scroll()
             .px_3()
-            .py_2()
+            .pt_1()
+            .pb_3()
             .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Смайлики"),
-            )
             .child(
                 h_flex()
                     .flex_wrap()
@@ -11172,13 +11605,12 @@ impl AppView {
         let mut panel = v_flex()
             .id("sticker-panel")
             .w_full()
-            .max_h(px(260.))
+            .max_h(px(220.))
             .overflow_y_scroll()
             .px_3()
-            .py_2()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border);
+            .pt_1()
+            .pb_3()
+            .gap_2();
         if !packs.is_empty() {
             panel = panel.child(
                 h_flex()
@@ -11242,6 +11674,13 @@ impl AppView {
 
     /// Send one sticker; the message arrives from the server reply.
     fn send_sticker(&mut self, chat_id: i64, sticker_id: i64, cx: &mut Context<Self>) {
+        if matches!(self.compose, Some(Compose::Edit { .. })) {
+            self.show_toast(
+                "Во время правки можно менять текст, а не прикреплять стикеры".into(),
+                cx,
+            );
+            return;
+        }
         if self
             .commands
             .send(UiCommand::SendSticker {
@@ -11249,9 +11688,9 @@ impl AppView {
                 sticker_id,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Стикер отправляется…".into());
+            self.show_toast("Стикер отправляется…".into(), cx);
             cx.notify();
         }
     }
@@ -11276,9 +11715,9 @@ impl AppView {
                 url,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Загружается голосовое…".into());
+            self.show_toast("Загружается голосовое…".into(), cx);
             cx.notify();
         }
     }
@@ -11394,8 +11833,23 @@ impl AppView {
                 },
                 quote.text.clone(),
             ),
-            Compose::Edit { original, .. } => {
-                ("Изменение сообщения".to_string(), one_line(original))
+            Compose::Edit {
+                message_id,
+                original,
+                ..
+            } => {
+                let saving = self.edit_in_flight == Some(*message_id);
+                let title = if saving {
+                    "Сохранение изменений…".to_string()
+                } else {
+                    "Изменение сообщения".to_string()
+                };
+                let body = if original.trim().is_empty() {
+                    "Добавить подпись к вложению".to_string()
+                } else {
+                    one_line(original)
+                };
+                (title, body)
             }
         };
         Some(
@@ -11452,7 +11906,6 @@ impl AppView {
         me: &str,
         chats: &[ChatRow],
         selected: Option<i64>,
-        status: &Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -11543,9 +11996,6 @@ impl AppView {
                                 },
                             ),
                     )
-                    .when_some(status.clone(), |this, s| {
-                        this.child(div().text_xs().text_color(cx.theme().warning).child(s))
-                    })
                     .when(self.section == Section::Chats, |this| {
                         this.child(
                             div()
@@ -12371,9 +12821,9 @@ impl AppView {
             .commands
             .send(UiCommand::RenameContact { contact_id, name })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Переименовывается…".into());
+            self.show_toast("Переименовывается…".into(), cx);
             cx.notify();
         }
     }
@@ -12431,9 +12881,9 @@ impl AppView {
             .commands
             .send(UiCommand::RenameChat { chat_id, title })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Переименовывается…".into());
+            self.show_toast("Переименовывается…".into(), cx);
             cx.notify();
         }
     }
@@ -12481,9 +12931,9 @@ impl AppView {
 
     fn create_group(&mut self, title: String, cx: &mut Context<Self>) {
         if self.commands.send(UiCommand::CreateGroup { title }).is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Создаётся…".into());
+            self.show_toast("Создаётся…".into(), cx);
             cx.notify();
         }
     }
@@ -12547,9 +12997,9 @@ impl AppView {
             .commands
             .send(UiCommand::AddMember { chat_id, user_id })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Добавляется…".into());
+            self.show_toast("Добавляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12559,9 +13009,9 @@ impl AppView {
             .commands
             .send(UiCommand::RemoveMember { chat_id, user_id })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Удаляется…".into());
+            self.show_toast("Удаляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12576,13 +13026,16 @@ impl AppView {
                 admin,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some(if admin {
-                "Назначается админом…".into()
-            } else {
-                "Права снимаются…".into()
-            });
+            self.show_toast(
+                if admin {
+                    "Назначается админом…".into()
+                } else {
+                    "Права снимаются…".into()
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -12594,13 +13047,16 @@ impl AppView {
             .commands
             .send(UiCommand::PinMessage { chat_id, message })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some(if pinning {
-                "Закрепляется…".into()
-            } else {
-                "Открепляется…".into()
-            });
+            self.show_toast(
+                if pinning {
+                    "Закрепляется…".into()
+                } else {
+                    "Открепляется…".into()
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -12662,9 +13118,9 @@ impl AppView {
             .commands
             .send(UiCommand::CreateContact { phone, name })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Добавляется…".into());
+            self.show_toast("Добавляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12712,9 +13168,9 @@ impl AppView {
 
     fn find_phone(&mut self, phone: String, cx: &mut Context<Self>) {
         if self.commands.send(UiCommand::FindPhone { phone }).is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Ищем по номеру…".into());
+            self.show_toast("Ищем по номеру…".into(), cx);
             cx.notify();
         }
     }
@@ -12738,9 +13194,9 @@ impl AppView {
             .commands
             .send(UiCommand::CreateInviteLink { chat_id, channel })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Создаётся ссылка…".into());
+            self.show_toast("Создаётся ссылка…".into(), cx);
             cx.notify();
         }
     }
@@ -12760,9 +13216,9 @@ impl AppView {
                 link_id,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Ссылка удаляется…".into());
+            self.show_toast("Ссылка удаляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12776,13 +13232,16 @@ impl AppView {
                 blocked,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some(if blocked {
-                "Блокируется…".into()
-            } else {
-                "Разблокируется…".into()
-            });
+            self.show_toast(
+                if blocked {
+                    "Блокируется…".into()
+                } else {
+                    "Разблокируется…".into()
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -13476,8 +13935,9 @@ fn lottie_urls(m: &MessageRow) -> Vec<String> {
         .collect()
 }
 
-/// `max.ru` links in the message that have no `SHARE` card of their own yet.
+/// Unique `max.ru` links in text order that have no `SHARE` card of their own yet.
 fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
+    let mut seen = HashSet::new();
     rich::links(&m.marks)
         .into_iter()
         .filter(|link| rich::is_max_link(&link.url))
@@ -13486,8 +13946,58 @@ fn uncovered_max_links(m: &MessageRow) -> Vec<String> {
                 |a| matches!(a, Attachment::Share { url, .. } if !rich::is_hidden(url, &link.url)),
             )
         })
+        .filter(|link| seen.insert(rich::url_key(&link.url)))
         .map(|link| link.url)
         .collect()
+}
+
+/// Links to ask `LINK_INFO` for. A message with server `SHARE` cards shows those and
+/// fetches nothing extra; otherwise at most `MAX_LINK_INFO_PER_MESSAGE` links, so a
+/// news post listing many addresses never triggers a request storm.
+fn link_info_urls(m: &MessageRow) -> Vec<String> {
+    if m.attachments
+        .iter()
+        .any(|a| matches!(a, Attachment::Share { .. }))
+    {
+        return Vec::new();
+    }
+    uncovered_max_links(m)
+        .into_iter()
+        .take(MAX_LINK_INFO_PER_MESSAGE)
+        .collect()
+}
+
+/// Picks the link cards for a bubble. Same-address `SHARE` duplicates are merged and
+/// extra `LINK_INFO` cards are never stacked: one card for the first link with a
+/// ready preview. Remaining URLs stay clickable in the message text.
+fn pick_link_cards(
+    attachments: &[Attachment],
+    info_urls: &[String],
+    cache: &HashMap<String, Option<Attachment>>,
+) -> Vec<Attachment> {
+    let mut seen = HashSet::new();
+    let mut cards = Vec::new();
+    for a in attachments {
+        let Attachment::Share { url, .. } = a else {
+            continue;
+        };
+        if !url.is_empty() && !seen.insert(rich::url_key(url)) {
+            continue;
+        }
+        cards.push(a.clone());
+        if cards.len() >= MAX_SHARE_CARDS {
+            return cards;
+        }
+    }
+    if cards.is_empty() {
+        for url in info_urls {
+            if let Some(Some(card)) = cache.get(url) {
+                cards.push(card.clone());
+                break;
+            }
+        }
+    }
+    cards
 }
 
 /// Russian plural form of "N файлов" for cache file counts.
@@ -13548,6 +14058,11 @@ impl Render for AppView {
             let _ = window.drop_image(image);
         }
         self.sync_unread(window);
+        if std::mem::take(&mut self.pending_composer_clear) {
+            self.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.ensure_lottie_clock(cx);
         let body: AnyElement = match &self.screen {
             Screen::Status(s) => Self::centered(
                 v_flex()
@@ -13597,6 +14112,13 @@ impl Render for AppView {
                 let video = self.render_video(window, cx);
                 let drop_reveal =
                     motion::presence("file-drop-overlay", self.file_drag_active, window, cx);
+                let toast_reveal = motion::presence("app-toast", self.toast_open, window, cx);
+                let conn_banner = status.as_deref().map(|s| self.connection_banner(s, cx));
+                let toast_overlay = if toast_reveal.should_render() {
+                    self.toast_overlay(toast_reveal.progress, cx)
+                } else {
+                    None
+                };
                 let drop_chat_title = selected
                     .and_then(|id| chats.iter().find(|c| c.id == id))
                     .map(|c| c.title.clone())
@@ -13630,10 +14152,21 @@ impl Render for AppView {
                             cx.notify();
                         }
                     }))
-                    .child(self.render_main(&me, &chats, selected, &status, window, cx))
+                    .child(self.render_main(&me, &chats, selected, window, cx))
                     .children(viewer)
                     .children(people)
-                    .children(video);
+                    .children(video)
+                    .children(conn_banner.map(|pill| {
+                        div()
+                            .absolute()
+                            .top(px(10.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(pill)
+                    }))
+                    .children(toast_overlay);
                 if drop_reveal.should_render() {
                     let progress = drop_reveal.progress;
                     root = root.child(self.file_drop_overlay(&drop_chat_title, progress, cx));
@@ -13742,5 +14275,200 @@ mod delivery_tick_tests {
             delivery_tick(true, Delivery::Sent, true),
             DeliveryTick::Read
         );
+    }
+}
+
+#[cfg(test)]
+mod lottie_cache_tests {
+    use super::{LottieClip, oldest_lru_key};
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn lru_evicts_oldest_unprotected_clip() {
+        let t0 = Instant::now();
+        let items = [
+            ("fresh", t0),
+            ("protected-old", t0 - Duration::from_secs(30)),
+            ("old", t0 - Duration::from_secs(10)),
+        ];
+        let protected = HashSet::from(["protected-old".to_string()]);
+        let victim = oldest_lru_key(items.into_iter(), &protected);
+        assert_eq!(victim.as_deref(), Some("old"));
+
+        let all_protected: HashSet<String> = ["fresh", "old", "protected-old"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(oldest_lru_key(items.into_iter(), &all_protected).is_none());
+    }
+
+    #[test]
+    fn clip_frame_position_follows_elapsed_time_and_caps_tick_rate() {
+        let t0 = Instant::now();
+        // 30 frames over 0.5s (a 60 fps file): half a loop is 15 frames.
+        let fast = LottieClip {
+            frames: 30,
+            duration_ms: 500,
+            cache: Vec::new(),
+            bytes: 0,
+            started: t0,
+            last_used: Cell::new(t0),
+            shown_ix: Cell::new(0),
+        };
+        assert_eq!(fast.frame_ix(t0), 0);
+        assert_eq!(fast.frame_ix(t0 + Duration::from_millis(250)), 15);
+        assert_eq!(fast.frame_ix(t0 + Duration::from_millis(500)), 0);
+        assert_eq!(fast.frame_delay_ms(), 33, "ticks capped at 30 fps");
+        assert_eq!(
+            fast.frame(t0 + Duration::from_millis(100)),
+            None,
+            "no cache yet"
+        );
+
+        let normal = LottieClip {
+            frames: 30,
+            duration_ms: 1000,
+            ..fast
+        };
+        assert_eq!(normal.frame_delay_ms(), 33);
+        assert_eq!(normal.frame_ix(t0 + Duration::from_millis(250)), 7);
+    }
+}
+
+#[cfg(test)]
+mod link_preview_tests {
+    use super::{
+        Attachment, MAX_LINK_INFO_PER_MESSAGE, MessageRow, link_info_urls, pick_link_cards, rich,
+        uncovered_max_links,
+    };
+    use std::collections::HashMap;
+
+    fn share(url: &str, title: &str) -> Attachment {
+        Attachment::Share {
+            url: url.to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            host: String::new(),
+            image: None,
+            sensitive: false,
+        }
+    }
+
+    fn row(text: &str) -> MessageRow {
+        MessageRow {
+            text: text.to_string(),
+            marks: rich::autolinks(text, &[]),
+            ..MessageRow::default()
+        }
+    }
+
+    #[test]
+    fn repeated_links_collapse_to_one_uncovered_entry() {
+        let m = row("Смотри https://max.ru/a, потом https://max.ru/a/ и ещё раз max.ru");
+        assert_eq!(m.marks.len(), 2, "two autolinks (www. missing in third)");
+        let m2 = row("https://max.ru/a https://max.ru/a https://max.ru/b");
+        assert_eq!(
+            uncovered_max_links(&m2),
+            vec![
+                "https://max.ru/a".to_string(),
+                "https://max.ru/b".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_link_info_card_for_first_ready_link_and_none_for_uncovered_preview() {
+        let m = row("https://max.ru/first https://max.ru/second https://max.ru/third");
+        let urls = link_info_urls(&m);
+        assert_eq!(urls.len(), 3);
+
+        let mut cache = HashMap::new();
+        cache.insert("https://max.ru/first".to_string(), None);
+        cache.insert(
+            "https://max.ru/second".to_string(),
+            Some(share("https://max.ru/second", "Второй")),
+        );
+        cache.insert(
+            "https://max.ru/third".to_string(),
+            Some(share("https://max.ru/third", "Третий")),
+        );
+
+        let picked = pick_link_cards(&m.attachments, &urls, &cache);
+        assert_eq!(picked.len(), 1, "only one preview card under the bubble");
+        assert!(matches!(
+            &picked[0],
+            Attachment::Share { title, .. } if title == "Второй"
+        ));
+    }
+
+    #[test]
+    fn server_share_card_suppresses_extra_link_info_fetch_and_cards() {
+        let mut m = row("https://max.ru/a https://max.ru/b");
+        m.attachments.push(share("https://max.ru/a", "Канал A"));
+        assert_eq!(
+            uncovered_max_links(&m),
+            vec!["https://max.ru/b".to_string()]
+        );
+        assert!(link_info_urls(&m).is_empty(), "no LINK_INFO fetch needed");
+
+        let mut cache = HashMap::new();
+        cache.insert(
+            "https://max.ru/b".to_string(),
+            Some(share("https://max.ru/b", "Канал B")),
+        );
+        let picked = pick_link_cards(&m.attachments, &link_info_urls(&m), &cache);
+        assert_eq!(picked, m.attachments);
+    }
+
+    #[test]
+    fn link_info_requests_per_message_and_server_cards_are_bounded() {
+        let text = (0..10)
+            .map(|i| format!("https://max.ru/c{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let m = row(&text);
+        assert_eq!(link_info_urls(&m).len(), MAX_LINK_INFO_PER_MESSAGE);
+
+        let mut m2 = MessageRow::default();
+        for i in 0..(MAX_LINK_INFO_PER_MESSAGE + 3) {
+            m2.attachments
+                .push(share(&format!("https://max.ru/s{i}"), "Канал"));
+            m2.attachments
+                .push(share(&format!("https://max.ru/s{i}/"), "Дубль"));
+        }
+        let picked = pick_link_cards(&m2.attachments, &[], &HashMap::new());
+        assert_eq!(picked.len(), 3, "capped and deduplicated server cards");
+    }
+}
+
+#[cfg(test)]
+mod toast_tests {
+    use super::{Duration, ToastKind};
+
+    #[test]
+    fn toast_kind_separates_errors_progress_and_info() {
+        assert_eq!(
+            ToastKind::classify("Не удалось сохранить фото"),
+            ToastKind::Error
+        );
+        assert_eq!(
+            ToastKind::classify("Настройки не сохранились: сеть"),
+            ToastKind::Error
+        );
+        assert_eq!(
+            ToastKind::classify("Переименовывается…"),
+            ToastKind::Progress
+        );
+        assert_eq!(ToastKind::classify("Пересылается…"), ToastKind::Progress);
+        assert_eq!(ToastKind::classify("Текст скопирован"), ToastKind::Info);
+        assert_eq!(
+            ToastKind::classify("Сохранено: /tmp/a.png"),
+            ToastKind::Info
+        );
+
+        assert!(ToastKind::Info.duration() < ToastKind::Error.duration());
+        assert!(ToastKind::Progress.duration() < Duration::from_secs(30));
     }
 }

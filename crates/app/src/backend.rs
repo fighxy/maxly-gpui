@@ -355,6 +355,94 @@ pub enum UiEvent {
         message_id: i64,
         error: String,
     },
+    /// Initial page of a post's comments.
+    CommentsLoaded {
+        chat_id: i64,
+        post_id: i64,
+        messages: Vec<MessageRow>,
+        has_more: bool,
+    },
+    /// Loading comments failed.
+    CommentsFailed {
+        chat_id: i64,
+        post_id: i64,
+        error: String,
+    },
+    /// An older page of comments arrived.
+    OlderComments {
+        chat_id: i64,
+        post_id: i64,
+        messages: Vec<MessageRow>,
+        has_more: bool,
+    },
+    /// A comment we sent was stored by the server.
+    CommentSent {
+        chat_id: i64,
+        post_id: i64,
+        cid: i64,
+        message: MessageRow,
+    },
+    /// Sending a comment failed.
+    CommentSendFailed {
+        post_id: i64,
+        text: String,
+        error: String,
+    },
+    /// Fresh view counters for channel posts of `chat_id`.
+    PostStats {
+        chat_id: i64,
+        views: Vec<(i64, i32)>,
+    },
+    /// Fresh comment counters for posts of `chat_id`.
+    CommentsInfo {
+        chat_id: i64,
+        updates: Vec<(i64, i32)>,
+    },
+    /// A new comment arrived via `NOTIF_MESSAGE` with envelope `postId`.
+    CommentPushed {
+        chat_id: i64,
+        post_id: i64,
+        message: MessageRow,
+    },
+    /// A comment was edited (`NOTIF_MESSAGE` with `status: EDITED` and `postId`).
+    CommentEditedPushed {
+        chat_id: i64,
+        post_id: i64,
+        message: MessageRow,
+    },
+    /// Comments of a post were deleted.
+    CommentsRemoved {
+        chat_id: i64,
+        post_id: i64,
+        ids: Vec<i64>,
+    },
+    /// Account privacy settings (`UserSettings` snapshot).
+    UserSettings(max_proto::schema::types::UserSettings),
+    /// Cloud 2FA password status and its hint/email.
+    TwoFactorStatus {
+        enabled: bool,
+        hint: Option<String>,
+        email: Option<String>,
+    },
+    /// A 2FA enable request asked for the emailed confirmation code.
+    TwoFactorEmailCode {
+        code_length: i32,
+    },
+    /// A 2FA set/change/remove operation succeeded.
+    TwoFactorDone {
+        enabled: bool,
+        hint: Option<String>,
+        email: Option<String>,
+    },
+    /// A 2FA operation failed (dialog stays open with its inputs).
+    TwoFactorFailed {
+        error: String,
+    },
+    /// A privacy change was refused: revert to the server's known settings.
+    PrivacySettingFailed {
+        error: String,
+        settings: max_proto::schema::types::UserSettings,
+    },
     /// Messages were deleted.
     MessagesDeleted {
         chat_id: i64,
@@ -508,6 +596,11 @@ pub enum UiEvent {
         chat_id: i64,
         messages: Vec<MessageRow>,
     },
+    /// Server-confirmed unread count after our read mark moved.
+    UnreadUpdated {
+        chat_id: i64,
+        unread: i32,
+    },
     /// A page of a group/channel member list.
     Members {
         chat_id: i64,
@@ -568,6 +661,22 @@ impl UiEvent {
             UiEvent::LoggedOut => "logged_out",
             UiEvent::MessageEdited { .. } => "message_edited",
             UiEvent::EditFailed { .. } => "edit_failed",
+            UiEvent::CommentsLoaded { .. } => "comments_loaded",
+            UiEvent::CommentsFailed { .. } => "comments_failed",
+            UiEvent::OlderComments { .. } => "older_comments",
+            UiEvent::CommentSent { .. } => "comment_sent",
+            UiEvent::CommentSendFailed { .. } => "comment_send_failed",
+            UiEvent::PostStats { .. } => "post_stats",
+            UiEvent::CommentsInfo { .. } => "comments_info",
+            UiEvent::CommentPushed { .. } => "comment_pushed",
+            UiEvent::CommentEditedPushed { .. } => "comment_edited_pushed",
+            UiEvent::CommentsRemoved { .. } => "comments_removed",
+            UiEvent::UserSettings(_) => "user_settings",
+            UiEvent::TwoFactorStatus { .. } => "two_factor_status",
+            UiEvent::TwoFactorEmailCode { .. } => "two_factor_email_code",
+            UiEvent::TwoFactorDone { .. } => "two_factor_done",
+            UiEvent::TwoFactorFailed { .. } => "two_factor_failed",
+            UiEvent::PrivacySettingFailed { .. } => "privacy_setting_failed",
             UiEvent::MessagesDeleted { .. } => "messages_deleted",
             UiEvent::MessagesDeletedRange { .. } => "messages_deleted_range",
             UiEvent::Typing { .. } => "typing",
@@ -601,6 +710,7 @@ impl UiEvent {
             UiEvent::SearchHits { .. } => "search_hits",
             UiEvent::PublicHits { .. } => "public_hits",
             UiEvent::ChatSearch { .. } => "chat_search",
+            UiEvent::UnreadUpdated { .. } => "unread_updated",
             UiEvent::Jumped { .. } => "jumped",
             UiEvent::Members { .. } => "members",
             UiEvent::InviteLinks { .. } => "invite_links",
@@ -809,9 +919,60 @@ pub enum UiCommand {
         chat_id: i64,
         message_id: i64,
         emoji: String,
+        /// Set when reacting to a comment on a channel post.
+        post_id: Option<i64>,
     },
     /// Take our reaction off a message.
-    CancelReaction { chat_id: i64, message_id: i64 },
+    CancelReaction {
+        chat_id: i64,
+        message_id: i64,
+        post_id: Option<i64>,
+    },
+    /// Open the comments of a channel post and subscribe to their pushes.
+    OpenComments { chat_id: i64, post_id: i64 },
+    /// Unsubscribe from a post's comment pushes.
+    CloseComments { chat_id: i64, post_id: i64 },
+    /// Load an older page of comments before `before` (Unix ms cursor).
+    LoadOlderComments {
+        chat_id: i64,
+        post_id: i64,
+        before: i64,
+    },
+    /// Post a text comment.
+    SendComment {
+        chat_id: i64,
+        post_id: i64,
+        text: String,
+        elements: Vec<max_proto::schema::types::MessageElement>,
+        cid: i64,
+    },
+    /// Fetch fresh view counters for channel posts.
+    LoadPostStats { chat_id: i64, message_ids: Vec<i64> },
+    /// Fetch fresh comment counters for channel posts.
+    LoadCommentsInfo { chat_id: i64, post_ids: Vec<i64> },
+    /// Refresh security page state (2FA details via `DETAILS_2FA` and settings snapshot).
+    LoadSecuritySettings,
+    /// Fetch the account's blocked user ids.
+    LoadBlocked,
+    /// Write one partial privacy change (`CONFIG` with `settings.user`).
+    SetPrivacy {
+        patch: max_core::security::PrivacyPatch,
+    },
+    /// Start setting a new cloud password (optionally with hint and email verification).
+    Set2fa {
+        password: String,
+        hint: Option<String>,
+        email: Option<String>,
+    },
+    /// Confirm the emailed code of the pending 2FA setup and commit it.
+    Confirm2faEmail { code: String },
+    /// Change an existing cloud password.
+    Change2fa {
+        old_password: String,
+        new_password: String,
+    },
+    /// Remove the cloud password after checking it.
+    Remove2fa { password: String },
     /// Who reacted to a message.
     ReactionDetails { chat_id: i64, message_id: i64 },
     /// Load a Lottie emoji.
@@ -909,6 +1070,19 @@ impl UiCommand {
             UiCommand::LinkInfo(_) => "link_info",
             UiCommand::React { .. } => "react",
             UiCommand::CancelReaction { .. } => "cancel_reaction",
+            UiCommand::OpenComments { .. } => "open_comments",
+            UiCommand::CloseComments { .. } => "close_comments",
+            UiCommand::LoadOlderComments { .. } => "load_older_comments",
+            UiCommand::SendComment { .. } => "send_comment",
+            UiCommand::LoadPostStats { .. } => "load_post_stats",
+            UiCommand::LoadCommentsInfo { .. } => "load_comments_info",
+            UiCommand::LoadSecuritySettings => "load_security_settings",
+            UiCommand::LoadBlocked => "load_blocked",
+            UiCommand::SetPrivacy { .. } => "set_privacy",
+            UiCommand::Set2fa { .. } => "set_2fa",
+            UiCommand::Confirm2faEmail { .. } => "confirm_2fa_email",
+            UiCommand::Change2fa { .. } => "change_2fa",
+            UiCommand::Remove2fa { .. } => "remove_2fa",
             UiCommand::ReactionDetails { .. } => "reaction_details",
             UiCommand::FetchLottie(_) => "fetch_lottie",
             UiCommand::LoadAnimoji => "load_animoji",
@@ -1037,6 +1211,12 @@ pub struct MessageRow {
     pub marks: Vec<rich::Mark>,
     /// Emoji reactions under the message, ours marked.
     pub reactions: Vec<ReactionCount>,
+    /// Channel post view count (`stats.views` or `MSG_GET_STAT`), when known.
+    #[serde(default)]
+    pub views: Option<i32>,
+    /// Channel post comment count (`commentsInfo.totalCount` or opcode 91), when known.
+    #[serde(default)]
+    pub comments_count: Option<i32>,
 }
 
 /// One emoji on a message: how many people, and whether it is ours.
@@ -1067,49 +1247,85 @@ pub fn reaction_counts(info: &messages::ReactionInfo, yours: Option<&str>) -> Ve
 }
 
 impl MessageRow {
-    /// One line for the chat list: the text, or what is attached.
+    /// One line for the chat list: the text, or what is attached (no `[…]` labels).
     pub fn preview(&self) -> String {
         if !self.text.is_empty() {
             return one_line(&self.text);
         }
-        let media = self
-            .attachments
-            .iter()
-            .filter(|a| matches!(a, Attachment::Photo { .. } | Attachment::Video { .. }))
-            .count();
-        if media > 1 {
-            return "Альбом".to_string();
-        }
+        attachments_preview_label(&self.attachments)
+    }
+
+    /// Attachment kind of the preview for the chat-list icon.
+    pub fn preview_kind(&self) -> PreviewKind {
         self.attachments
             .first()
-            .map(|a| match a {
-                Attachment::Photo { .. } => "Фото".to_string(),
-                Attachment::Video { .. } => "Видео".to_string(),
-                Attachment::Audio { .. } => "Голосовое сообщение".to_string(),
-                Attachment::File { name, .. } => format!("Файл: {name}"),
-                Attachment::Sticker { .. } => "Стикер".to_string(),
-                Attachment::Share { title, host, .. } => {
-                    if !title.is_empty() {
-                        title.clone()
-                    } else if !host.is_empty() {
-                        host.clone()
-                    } else {
-                        "Ссылка".to_string()
-                    }
-                }
-                Attachment::Other { kind } => attachment_label(kind).to_string(),
-            })
+            .map(attachment_preview_kind)
             .unwrap_or_default()
     }
 
-    /// Small preview image for the chat list when the message is photos or a video without
-    /// its own text. `None` for captions and for media without a preview address.
+    /// Voice message length in ms for the chat-list preview (0 for other kinds).
+    pub fn preview_dur(&self) -> i64 {
+        self.attachments
+            .first()
+            .map(attachment_preview_dur)
+            .unwrap_or(0)
+    }
+
+    /// Small preview image for the chat list: the first photo or video poster.
+    /// Shown next to the caption too, not only for captionless media.
     pub fn preview_thumb(&self) -> Option<String> {
-        if !self.text.is_empty() {
-            return None;
-        }
         preview_media_thumb(&self.attachments)
     }
+}
+
+fn attachment_preview_kind(a: &Attachment) -> PreviewKind {
+    match a {
+        Attachment::Photo { .. } => PreviewKind::Photo,
+        Attachment::Video { .. } => PreviewKind::Video,
+        Attachment::Audio { .. } => PreviewKind::Voice,
+        Attachment::File { .. } => PreviewKind::File,
+        Attachment::Sticker { .. } => PreviewKind::Sticker,
+        Attachment::Share { .. } => PreviewKind::Link,
+        Attachment::Other { .. } => PreviewKind::Other,
+    }
+}
+
+fn attachment_preview_dur(a: &Attachment) -> i64 {
+    match a {
+        Attachment::Audio { duration, .. } => *duration,
+        _ => 0,
+    }
+}
+
+/// Clean text label for an attachment list in a chat preview (no square brackets).
+fn attachments_preview_label(attachments: &[Attachment]) -> String {
+    let media = attachments
+        .iter()
+        .filter(|a| matches!(a, Attachment::Photo { .. } | Attachment::Video { .. }))
+        .count();
+    if media > 1 {
+        return "Альбом".to_string();
+    }
+    attachments
+        .first()
+        .map(|a| match a {
+            Attachment::Photo { .. } => "Фото".to_string(),
+            Attachment::Video { .. } => "Видео".to_string(),
+            Attachment::Audio { .. } => "Голосовое сообщение".to_string(),
+            Attachment::File { name, .. } => format!("Файл: {name}"),
+            Attachment::Sticker { .. } => "Стикер".to_string(),
+            Attachment::Share { title, host, .. } => {
+                if !title.is_empty() {
+                    title.clone()
+                } else if !host.is_empty() {
+                    host.clone()
+                } else {
+                    "Ссылка".to_string()
+                }
+            }
+            Attachment::Other { kind } => attachment_label(kind).to_string(),
+        })
+        .unwrap_or_default()
 }
 
 /// A small thumbnail URL for the chat list: the MAX CDN takes `fn` to resize an image.
@@ -1121,8 +1337,10 @@ fn preview_thumb_url(base: &str) -> String {
         || base.contains("?fn=")
     {
         base.to_string()
-    } else {
+    } else if base.contains('?') {
         format!("{base}&fn=sqr_48")
+    } else {
+        format!("{base}?fn=sqr_48")
     }
 }
 
@@ -1139,33 +1357,40 @@ fn preview_media_thumb(attachments: &[Attachment]) -> Option<String> {
     Some(preview_thumb_url(base))
 }
 
-/// Thumbnail for the raw `last_message` of a chat row, forwarded original included.
-fn raw_preview_thumb(message: &messages::Message) -> Option<String> {
-    if message
-        .text
-        .as_deref()
-        .is_some_and(|text| !text.trim().is_empty())
-    {
-        return None;
-    }
+/// Chat preview parts from raw `last_message`: clean text, optional thumbnail,
+/// attachment kind and voice duration. Forwarded originals and captions keep thumbs.
+fn raw_chat_preview(message: &messages::Message) -> (String, Option<String>, PreviewKind, i64) {
+    let own_attachments = media::attachments(message);
     let forward = message
         .link
         .as_deref()
         .filter(|link| link.type_ == messages::LINK_FORWARD);
-    if let Some(link) = forward
-        && link
-            .message
+    let mut all_attachments = own_attachments.clone();
+    if let Some(link) = forward {
+        all_attachments.extend(media::attachments(&link.message));
+    }
+    let first = own_attachments.first().or_else(|| all_attachments.first());
+    let kind = first.map(attachment_preview_kind).unwrap_or_default();
+    let dur = first.map(attachment_preview_dur).unwrap_or(0);
+    let own_text = message.text.as_deref().unwrap_or("").trim();
+    let text = if !own_text.is_empty() {
+        own_text.to_string()
+    } else if let Some(link) = forward {
+        link.message
             .text
             .as_deref()
-            .is_some_and(|text| !text.trim().is_empty())
-    {
-        return None;
-    }
-    let mut attachments = media::attachments(message);
-    if let Some(link) = forward {
-        attachments.extend(media::attachments(&link.message));
-    }
-    preview_media_thumb(&attachments)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    let preview = if kind == PreviewKind::Text || !text.is_empty() {
+        one_line(&text)
+    } else {
+        attachments_preview_label(&all_attachments)
+    };
+    (preview, preview_media_thumb(&all_attachments), kind, dur)
 }
 
 /// One person in the contacts section.
@@ -1303,6 +1528,28 @@ impl ChatRow {
     }
 }
 
+/// What kind of attachment the chat-list preview represents (drives icon and label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PreviewKind {
+    /// Plain text or empty preview (no icon).
+    #[default]
+    Text,
+    /// Photo or album of photos.
+    Photo,
+    /// Video clip.
+    Video,
+    /// Voice message or audio clip.
+    Voice,
+    /// Document or file.
+    File,
+    /// Sticker.
+    Sticker,
+    /// Link card.
+    Link,
+    /// Another attachment kind (poll, contact, location…).
+    Other,
+}
+
 /// One row of the chat list.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ChatRow {
@@ -1310,8 +1557,14 @@ pub struct ChatRow {
     pub id: i64,
     /// Title, or the other person's name for a dialog.
     pub title: String,
-    /// Text of the last message.
+    /// Text of the last message (or attachment label without `[…]` wrappers).
     pub preview: String,
+    /// Kind of the preview attachment, for the chat-list icon.
+    #[serde(default)]
+    pub preview_kind: PreviewKind,
+    /// Voice message length in ms (0 when not a voice message).
+    #[serde(default)]
+    pub preview_dur: i64,
     /// Unread messages.
     pub unread: i32,
     /// Time of the last event, Unix ms.
@@ -1342,6 +1595,9 @@ pub struct ChatRow {
     pub muted: bool,
     /// Whether the composer is offered: channel subscribers cannot post.
     pub can_write: bool,
+    /// Channel comments are enabled (`options` has no `COMMENTS_DISABLED`).
+    #[serde(default)]
+    pub comments_enabled: bool,
 }
 
 /// Put `row` where the list keeps pinned chats above the rest, each group newest-pin or
@@ -1413,6 +1669,13 @@ impl Backend {
 /// reacting, marking a chat manually unread, logging out) still reach the server.
 fn ghost_blocks_command(cmd: &UiCommand, ghost: bool) -> bool {
     ghost && matches!(cmd, UiCommand::MarkRead { .. } | UiCommand::Typing { .. })
+}
+
+struct Pending2faEmail {
+    track_id: String,
+    password: String,
+    hint: Option<String>,
+    email: String,
 }
 
 fn settings_hash_now(slot: &Mutex<String>) -> String {
@@ -1542,6 +1805,19 @@ async fn demo_flow(
             }
             UiCommand::Code(_) | UiCommand::Password(_) => break,
             UiCommand::OpenChat(_) | UiCommand::SendText { .. } => {}
+            UiCommand::LoadSecuritySettings
+            | UiCommand::LoadBlocked
+            | UiCommand::SetPrivacy { .. }
+            | UiCommand::Set2fa { .. }
+            | UiCommand::Confirm2faEmail { .. }
+            | UiCommand::Change2fa { .. }
+            | UiCommand::Remove2fa { .. }
+            | UiCommand::OpenComments { .. }
+            | UiCommand::CloseComments { .. }
+            | UiCommand::LoadOlderComments { .. }
+            | UiCommand::SendComment { .. }
+            | UiCommand::LoadPostStats { .. }
+            | UiCommand::LoadCommentsInfo { .. } => {}
             UiCommand::EditText { .. } | UiCommand::Delete { .. } => {}
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
@@ -1655,15 +1931,15 @@ async fn demo_flow(
     let t = now_ms();
     let chats = [
         ("Анна Смирнова", "До завтра! 👋", 2, 5),
-        ("Команда проекта", "Иван: выкладываю сборку", 0, 40),
-        ("Избранное", "Список покупок", 0, 300),
+        ("Команда проекта", "Голосовое сообщение", 0, 40),
+        ("Избранное", "Схема места встречи", 0, 300),
         (
             "Новости района",
             "Плановое отключение воды в четверг",
             12,
             900,
         ),
-        ("Пётр", "Ок", 0, 3000),
+        ("Пётр", "Видео", 0, 3000),
     ];
     let mut chats: Vec<ChatRow> = chats
         .iter()
@@ -1699,7 +1975,22 @@ async fn demo_flow(
             } else {
                 String::new()
             },
-            preview_thumb: (i == 4).then(|| "demo://photo/64x64".to_string()),
+            preview_kind: match i {
+                1 => PreviewKind::Voice,
+                2 => PreviewKind::Photo,
+                4 => PreviewKind::Video,
+                _ => PreviewKind::Text,
+            },
+            preview_dur: match i {
+                1 => 12_000,
+                4 => 15_000,
+                _ => 0,
+            },
+            preview_thumb: match i {
+                2 => Some("demo://photo/640x420".to_string()),
+                4 => Some("demo://photo/640x360".to_string()),
+                _ => None,
+            },
             preview_sender: if i == 1 {
                 "Иван".to_string()
             } else {
@@ -1710,6 +2001,7 @@ async fn demo_flow(
             muted: i == 3,
             // The demo account owns its channel, so the composer stays available.
             can_write: true,
+            comments_enabled: i == 3,
         })
         .collect();
     order_chats(&mut chats);
@@ -1737,6 +2029,24 @@ async fn demo_flow(
             })
             .collect(),
     ));
+    let mut demo_user_settings = max_proto::schema::types::UserSettings {
+        search_by_phone: Some(max_core::security::ACCESS_ALL.to_string()),
+        incoming_call: Some(max_core::security::ACCESS_ALL.to_string()),
+        chats_invite: Some(max_core::security::ACCESS_ALL.to_string()),
+        phone_number_privacy: Some(max_core::security::ACCESS_CONTACTS.to_string()),
+        hidden: Some(false),
+        content_level_access: Some(false),
+        safe_mode: Some(false),
+        family_protection: Some("OFF".to_string()),
+        ..Default::default()
+    };
+    let _ = ui.send(UiEvent::UserSettings(demo_user_settings.clone()));
+    let mut demo_2fa = (false, None::<String>, None::<String>);
+    let mut demo_pending_email: Option<(String, Option<String>, String)> = None;
+    let mut demo_blocked: Vec<i64> = vec![101];
+    let mut demo_pin_overrides: std::collections::HashMap<i64, Option<MessageRow>> =
+        std::collections::HashMap::new();
+    let _ = ui.send(UiEvent::BlockedContacts(demo_blocked.clone()));
     if walk {
         tokio::time::sleep(Duration::from_millis(800)).await;
         let _ = ui.send(UiEvent::History {
@@ -1760,6 +2070,8 @@ async fn demo_flow(
     // Serve the chat screen: history, sending, images and files.
     let mut demo_histories: std::collections::HashMap<i64, Vec<MessageRow>> =
         [(1, demo_history(1, t))].into_iter().collect();
+    let mut demo_comments: std::collections::HashMap<(i64, i64), Vec<MessageRow>> =
+        std::collections::HashMap::new();
     while let Some(cmd) = commands.recv().await {
         match cmd {
             UiCommand::CheckSelfPresence { .. } => {
@@ -1781,11 +2093,281 @@ async fn demo_flow(
                     .entry(chat_id)
                     .or_insert_with(|| demo_history(chat_id, t))
                     .clone();
+                let default_pin = match chat_id {
+                    4 => messages.iter().find(|m| m.id == 420).cloned(),
+                    1 => Some(demo_pinned_archive_row(t)),
+                    _ => None,
+                };
+                let pinned = demo_pin_overrides
+                    .get(&chat_id)
+                    .cloned()
+                    .unwrap_or(default_pin);
                 let _ = ui.send(UiEvent::History {
                     chat_id,
                     messages,
                     has_more: true,
                 });
+                let _ = ui.send(UiEvent::Pinned {
+                    chat_id,
+                    message: pinned,
+                });
+            }
+            UiCommand::PinMessage { chat_id, message } => {
+                demo_pin_overrides.insert(chat_id, message.clone());
+                let _ = ui.send(UiEvent::Pinned { chat_id, message });
+            }
+            UiCommand::JumpToMessage { chat_id, time } => {
+                let list = demo_histories
+                    .entry(chat_id)
+                    .or_insert_with(|| demo_history(chat_id, t));
+                // Archive pinned post is part of server history, only absent from page 1.
+                if chat_id == 1 && !list.iter().any(|m| m.id == 77_000) {
+                    list.push(demo_pinned_archive_row(t));
+                    list.sort_by_key(|m| (m.time, m.id));
+                }
+                let at = list.partition_point(|m| m.time < time);
+                let start = at.saturating_sub(15);
+                let end = (at + 10).min(list.len());
+                let window: Vec<MessageRow> = list[start..end].to_vec();
+                let _ = ui.send(UiEvent::Jumped {
+                    chat_id,
+                    messages: window,
+                });
+            }
+            UiCommand::LoadSecuritySettings => {
+                let _ = ui.send(UiEvent::UserSettings(demo_user_settings.clone()));
+                let _ = ui.send(UiEvent::TwoFactorStatus {
+                    enabled: demo_2fa.0,
+                    hint: demo_2fa.1.clone(),
+                    email: demo_2fa.2.clone(),
+                });
+            }
+            UiCommand::LoadBlocked => {
+                let _ = ui.send(UiEvent::BlockedContacts(demo_blocked.clone()));
+            }
+            UiCommand::SetPrivacy { patch } => {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                patch.apply_to(&mut demo_user_settings);
+                let _ = ui.send(UiEvent::UserSettings(demo_user_settings.clone()));
+            }
+            UiCommand::SetContactBlocked {
+                contact_id,
+                blocked,
+            } => {
+                if blocked {
+                    if !demo_blocked.contains(&contact_id) {
+                        demo_blocked.push(contact_id);
+                    }
+                } else {
+                    demo_blocked.retain(|id| *id != contact_id);
+                }
+                let _ = ui.send(UiEvent::ContactBlocked {
+                    contact_id,
+                    blocked,
+                });
+                let _ = ui.send(UiEvent::BlockedContacts(demo_blocked.clone()));
+            }
+            UiCommand::Set2fa {
+                password,
+                hint,
+                email,
+            } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let clean_hint = hint.filter(|s| !s.trim().is_empty());
+                let clean_email = email
+                    .map(|e| e.trim().to_string())
+                    .filter(|e| !e.is_empty());
+                if password.is_empty() {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Пароль не может быть пустым".into(),
+                    });
+                } else if let Some(mail) = clean_email {
+                    demo_pending_email = Some((password, clean_hint, mail));
+                    let _ = ui.send(UiEvent::TwoFactorEmailCode { code_length: 6 });
+                } else {
+                    demo_2fa = (true, clean_hint, None);
+                    let _ = ui.send(UiEvent::TwoFactorDone {
+                        enabled: true,
+                        hint: demo_2fa.1.clone(),
+                        email: None,
+                    });
+                }
+            }
+            UiCommand::Confirm2faEmail { code } => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if code.trim().len() >= 4 {
+                    if let Some((_, hint, email)) = demo_pending_email.take() {
+                        demo_2fa = (true, hint.clone(), Some(email.clone()));
+                        let _ = ui.send(UiEvent::TwoFactorDone {
+                            enabled: true,
+                            hint,
+                            email: Some(email),
+                        });
+                    } else {
+                        let _ = ui.send(UiEvent::TwoFactorFailed {
+                            error: "Сессия подтверждения истекла — начните заново".into(),
+                        });
+                    }
+                } else {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Неверный код из письма (в демо подойдут 4 знака и больше)".into(),
+                    });
+                }
+            }
+            UiCommand::Change2fa {
+                old_password,
+                new_password,
+            } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if old_password == "0000" {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Неверный текущий пароль".into(),
+                    });
+                } else if new_password.is_empty() {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Новый пароль пустой".into(),
+                    });
+                } else {
+                    demo_2fa.0 = true;
+                    let _ = ui.send(UiEvent::TwoFactorDone {
+                        enabled: true,
+                        hint: demo_2fa.1.clone(),
+                        email: demo_2fa.2.clone(),
+                    });
+                }
+            }
+            UiCommand::Remove2fa { password } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if password == "0000" || password.is_empty() {
+                    let _ = ui.send(UiEvent::TwoFactorFailed {
+                        error: "Неверный пароль".into(),
+                    });
+                } else {
+                    demo_2fa = (false, None, None);
+                    let _ = ui.send(UiEvent::TwoFactorDone {
+                        enabled: false,
+                        hint: None,
+                        email: None,
+                    });
+                }
+            }
+
+            UiCommand::MarkRead {
+                chat_id,
+                message_id,
+            } => {
+                // Demo server: remaining unread incoming messages after this one.
+                let remaining = demo_histories
+                    .get(&chat_id)
+                    .and_then(|msgs| {
+                        msgs.iter()
+                            .position(|m| m.id == message_id)
+                            .map(|pos| (msgs, pos))
+                    })
+                    .map(|(msgs, pos)| msgs[pos + 1..].iter().filter(|m| !m.out).count() as i32)
+                    .unwrap_or(0);
+                let _ = ui.send(UiEvent::UnreadUpdated {
+                    chat_id,
+                    unread: remaining,
+                });
+            }
+            UiCommand::OpenComments { chat_id, post_id } => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let list = demo_comments
+                    .entry((chat_id, post_id))
+                    .or_insert_with(|| demo_comments_seed(chat_id, post_id, now_ms()))
+                    .clone();
+                let _ = ui.send(UiEvent::CommentsLoaded {
+                    chat_id,
+                    post_id,
+                    messages: list,
+                    has_more: false,
+                });
+            }
+            UiCommand::LoadOlderComments {
+                chat_id, post_id, ..
+            } => {
+                let _ = ui.send(UiEvent::OlderComments {
+                    chat_id,
+                    post_id,
+                    messages: Vec::new(),
+                    has_more: false,
+                });
+            }
+            UiCommand::SendComment {
+                chat_id,
+                post_id,
+                text,
+                cid,
+                ..
+            } => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let mut row = demo_row(
+                    cid.wrapping_add(5_000_000_000),
+                    true,
+                    &text,
+                    now_ms(),
+                    Delivery::Sent,
+                );
+                row.cid = Some(cid);
+                row.sender = "Вы".into();
+                demo_comments
+                    .entry((chat_id, post_id))
+                    .or_default()
+                    .push(row.clone());
+                let count = if let Some(post) = demo_histories
+                    .get_mut(&chat_id)
+                    .and_then(|h| h.iter_mut().find(|m| m.id == post_id))
+                {
+                    let next = post.comments_count.unwrap_or(0).saturating_add(1);
+                    post.comments_count = Some(next);
+                    next
+                } else {
+                    1
+                };
+                let _ = ui.send(UiEvent::CommentSent {
+                    chat_id,
+                    post_id,
+                    cid,
+                    message: row,
+                });
+                let _ = ui.send(UiEvent::CommentsInfo {
+                    chat_id,
+                    updates: vec![(post_id, count)],
+                });
+            }
+            UiCommand::LoadPostStats {
+                chat_id,
+                message_ids,
+            } => {
+                let views: Vec<(i64, i32)> = message_ids
+                    .into_iter()
+                    .map(|id| {
+                        let v = demo_histories
+                            .get(&chat_id)
+                            .and_then(|h| h.iter().find(|m| m.id == id))
+                            .and_then(|m| m.views)
+                            .unwrap_or(12_200);
+                        (id, v)
+                    })
+                    .collect();
+                let _ = ui.send(UiEvent::PostStats { chat_id, views });
+            }
+            UiCommand::LoadCommentsInfo { chat_id, post_ids } => {
+                let updates: Vec<(i64, i32)> = post_ids
+                    .into_iter()
+                    .map(|id| {
+                        let c = demo_histories
+                            .get(&chat_id)
+                            .and_then(|h| h.iter().find(|m| m.id == id))
+                            .and_then(|m| m.comments_count)
+                            .unwrap_or(0);
+                        (id, c)
+                    })
+                    .collect();
+                if !updates.is_empty() {
+                    let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates });
+                }
             }
             UiCommand::LoadOlder { chat_id, before } => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1841,7 +2423,6 @@ async fn demo_flow(
             UiCommand::Forward { .. } => {}
             UiCommand::RenameContact { .. } => {}
             UiCommand::CreateContact { .. } => {}
-            UiCommand::SetContactBlocked { .. } => {}
             UiCommand::RenameChat { .. } => {}
             UiCommand::CreateGroup { .. } => {}
             UiCommand::SearchServer { .. } => {}
@@ -1849,7 +2430,6 @@ async fn demo_flow(
             UiCommand::JoinChat { .. } => {}
             UiCommand::AddContact { .. } => {}
             UiCommand::FindPhone { .. } => {}
-            UiCommand::JumpToMessage { .. } => {}
             UiCommand::AddMember { .. } => {}
             UiCommand::SetAdmin { .. } => {}
             UiCommand::RemoveMember { .. } => {}
@@ -2109,9 +2689,11 @@ async fn demo_flow(
                         .unwrap_or(0);
                     let header = crate::attachments::read_header(&spec.path, 256);
                     attachments.push(if crate::attachments::looks_like_photo(&name, &header) {
+                        // Like the real server: the confirmed message points at a CDN-style
+                        // URL, not the sender's local preview file (which is later removed).
                         Attachment::Photo {
-                            photo_id: None,
-                            url: crate::attachments::local_image_url(&spec.path),
+                            photo_id: Some(4242),
+                            url: "demo://photo/640x420".into(),
                             width: 640,
                             height: 420,
                         }
@@ -2124,7 +2706,15 @@ async fn demo_flow(
                     });
                 }
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                let mut row = demo_row(cid, true, &text, now_ms(), Delivery::Sent);
+                // Server message id differs from client id, as on the live server.
+                let mut row = demo_row(
+                    cid.wrapping_add(1_000_000_000),
+                    true,
+                    &text,
+                    now_ms(),
+                    Delivery::Sent,
+                );
+                row.cid = Some(cid);
                 row.attachments = attachments;
                 let _ = ui.send(UiEvent::MessageAdded {
                     chat_id,
@@ -2648,10 +3238,112 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
             image: Some("demo://photo/640x360".into()),
             sensitive: false,
         });
+        multi.views = Some(22_600);
+        multi.comments_count = Some(23);
+        multi.sender.clear();
+        with_share.views = Some(12_800);
+        with_share.comments_count = Some(12);
+        with_share.sender.clear();
         rows.push(multi);
         rows.push(with_share);
+
+        // A photo post in the reference layout: media, caption, reaction pills,
+        // views + time on one line and the comments footer below.
+        let mut weather = demo_row(
+            chat_id * 100 + 40,
+            false,
+            "Снегопады придут на смену морозам. Потепление сохранится в регионе на все выходные.",
+            now - 15_000,
+            Delivery::Sent,
+        );
+        weather.cid = None;
+        weather.sender.clear();
+        weather.attachments = vec![Attachment::Photo {
+            photo_id: Some(4244),
+            url: "demo://photo/640x420".into(),
+            width: 640,
+            height: 360,
+        }];
+        weather.reactions = [
+            ("👍", 86),
+            ("🎄", 36),
+            ("😭", 17),
+            ("🎅", 4),
+            ("❤️", 3),
+            ("🤣", 1),
+        ]
+        .into_iter()
+        .map(|(emoji, count)| ReactionCount {
+            emoji: emoji.to_string(),
+            count,
+            mine: false,
+        })
+        .collect();
+        weather.views = Some(12_200);
+        weather.comments_count = Some(5);
+        rows.push(weather);
     }
     rows
+}
+
+/// Demo pinned post stored deeper in history than the first loaded page.
+fn demo_pinned_archive_row(now: i64) -> MessageRow {
+    let mut row = demo_row(
+        77_000,
+        false,
+        "Важный архивный закреп: встреча по району перенесена на субботу, 12:00",
+        now - 900_000,
+        Delivery::Sent,
+    );
+    row.cid = None;
+    row.sender.clear();
+    row.views = Some(4_320);
+    row
+}
+
+/// Demo comments under a channel post.
+fn demo_comments_seed(chat_id: i64, post_id: i64, now: i64) -> Vec<MessageRow> {
+    let samples: [(&str, &str); 5] = [
+        (
+            "Мария",
+            "Ура, наконец-то отпустит! А то неделю не могли отогреться.",
+        ),
+        (
+            "Игорь",
+            "Вчера машину из сугроба полчаса откапывал, а сегодня уже слякоть.",
+        ),
+        (
+            "Светлана",
+            "Снежно — это лучше, чем этот страшный ледяной ветер.",
+        ),
+        (
+            "Пётр",
+            "В Новосибирске от метели пару дорог не чистили до обеда, интересно, как сейчас.",
+        ),
+        ("Анна", "Спасибо за новость! Будем ждать снег."),
+    ];
+    samples
+        .into_iter()
+        .enumerate()
+        .map(|(i, (who, text))| {
+            let mut row = demo_row(
+                post_id * 1_000 + i as i64 + 1,
+                false,
+                text,
+                now - (40 - i as i64 * 6) * 60_000,
+                Delivery::Sent,
+            );
+            row.cid = None;
+            row.sender = who.to_string();
+            row.reactions = vec![ReactionCount {
+                emoji: "👍".into(),
+                count: (i % 3 + 1) as i32,
+                mine: false,
+            }];
+            let _ = chat_id;
+            row
+        })
+        .collect()
 }
 
 // ---- real ----------------------------------------------------------------------------------
@@ -2770,6 +3462,9 @@ async fn run_logged_in(
     // files and must not open a hundred sockets at once.
     let lottie_downloads = Arc::new(tokio::sync::Semaphore::new(4));
     let settings_hash = Arc::new(Mutex::new(String::new()));
+    let user_settings_slot =
+        Arc::new(Mutex::new(max_proto::schema::types::UserSettings::default()));
+    let pending_2fa_email: Arc<Mutex<Option<Pending2faEmail>>> = Arc::new(Mutex::new(None));
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -2782,6 +3477,21 @@ async fn run_logged_in(
                         *settings_hash
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = login.config.hash.clone();
+                        let initial_user_settings = login.config.user.clone().unwrap_or_default();
+                        *user_settings_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = initial_user_settings.clone();
+                        let _ = ui.send(UiEvent::UserSettings(initial_user_settings));
+                        let enabled_2fa = login
+                            .profile
+                            .profile_options
+                            .as_ref()
+                            .is_some_and(|o| o.contains(&max_core::security::PROFILE_OPT_2FA));
+                        let _ = ui.send(UiEvent::TwoFactorStatus {
+                            enabled: enabled_2fa,
+                            hint: None,
+                            email: None,
+                        });
                         *names.write().unwrap_or_else(PoisonError::into_inner) = Names::from_login(&login);
                         let _ = ui.send(UiEvent::OwnProfile(own_profile_from_contact(
                             &login.profile.contact,
@@ -2857,6 +3567,19 @@ async fn run_logged_in(
                         continue;
                     }
                     CoreEvent::Push(push) => {
+                        if push.header.opcode() == Some(max_proto::Opcode::ConfigChange) {
+                            let decoded: Result<max_proto::schema::packets::events::config_change_data::Payload, _> = push.decode();
+                            if let Ok(payload) = decoded {
+                                if !payload.config.hash.is_empty() {
+                                    *settings_hash.lock().unwrap_or_else(PoisonError::into_inner) = payload.config.hash;
+                                }
+                                if let Some(u) = payload.config.user {
+                                    *user_settings_slot.lock().unwrap_or_else(PoisonError::into_inner) = u.clone();
+                                    let _ = ui.send(UiEvent::UserSettings(u));
+                                }
+                            }
+                            continue;
+                        }
                         let Some(event) = max_core::events::decode(&push) else { continue };
                         let names = names.read().unwrap_or_else(PoisonError::into_inner);
                         match names.ui_event(event) {
@@ -3575,9 +4298,390 @@ async fn run_logged_in(
                     UiCommand::MarkRead { chat_id, message_id } => {
                         tokio::spawn(async move {
                             if let Ok(t) = handle.transport() {
-                                // A failed read mark is retried with the next one; nothing to show.
-                                if let Err(e) = messages::mark_read(&t, chat_id, message_id).await {
-                                    crate::trace::note(&format!("read mark failed: {e}"));
+                                // Read marks are cumulative: a later successful mark also covers
+                                // any earlier one that failed on the wire.
+                                match messages::mark_read(&t, chat_id, message_id).await {
+                                    Ok(answer) => {
+                                        if let Some(unread) = answer.unread {
+                                            let _ = ui.send(UiEvent::UnreadUpdated { chat_id, unread });
+                                        }
+                                    }
+                                    Err(e) => crate::trace::note(&format!("read mark failed: {e}")),
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::OpenComments { chat_id, post_id } => {
+                        let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                let _ = max_core::comments::subscribe_comments(&t, chat_id, post_id, true).await;
+                                let list = max_core::comments::comments_history(
+                                    &t,
+                                    chat_id,
+                                    post_id,
+                                    -1,
+                                    max_core::comments::COMMENTS_PAGE,
+                                )
+                                .await?;
+                                resolve_names(&t, &names, list.iter().flat_map(sender_ids)).await;
+                                let info = max_core::comments::comments_info(&t, chat_id, &[post_id])
+                                    .await
+                                    .unwrap_or_default();
+                                Ok::<_, CoreError>((list, info))
+                            }
+                            .await;
+                            match result {
+                                Ok((list, info)) => {
+                                    let has_more = list.len()
+                                        >= usize::try_from(max_core::comments::COMMENTS_PAGE).unwrap_or(30);
+                                    let messages = {
+                                        let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                        list.iter().map(|m| names.row(m)).collect()
+                                    };
+                                    let _ = ui.send(UiEvent::CommentsLoaded {
+                                        chat_id,
+                                        post_id,
+                                        messages,
+                                        has_more,
+                                    });
+                                    if !info.is_empty() {
+                                        let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates: info });
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::CommentsFailed {
+                                        chat_id,
+                                        post_id,
+                                        error: message(&e),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::CloseComments { chat_id, post_id } => {
+                        let handle = handle.clone();
+                        tokio::spawn(async move {
+                            if let Ok(t) = handle.transport() {
+                                let _ = max_core::comments::subscribe_comments(&t, chat_id, post_id, false).await;
+                            }
+                        });
+                    }
+                    UiCommand::LoadOlderComments { chat_id, post_id, before } => {
+                        let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                let list = max_core::comments::comments_history(
+                                    &t,
+                                    chat_id,
+                                    post_id,
+                                    before,
+                                    max_core::comments::COMMENTS_PAGE,
+                                )
+                                .await?;
+                                resolve_names(&t, &names, list.iter().flat_map(sender_ids)).await;
+                                Ok::<_, CoreError>(list)
+                            }
+                            .await;
+                            match result {
+                                Ok(list) => {
+                                    let has_more = list.len()
+                                        >= usize::try_from(max_core::comments::COMMENTS_PAGE).unwrap_or(30);
+                                    let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                    let _ = ui.send(UiEvent::OlderComments {
+                                        chat_id,
+                                        post_id,
+                                        messages: list.iter().map(|m| names.row(m)).collect(),
+                                        has_more,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::CommentsFailed {
+                                        chat_id,
+                                        post_id,
+                                        error: message(&e),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::SendComment { chat_id, post_id, text, elements, cid } => {
+                        let (handle, ui, names) = (handle.clone(), ui.clone(), names.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                let sent = max_core::comments::send_comment(
+                                    &t, chat_id, post_id, &text, cid, None, &elements,
+                                )
+                                .await?;
+                                resolve_names(&t, &names, sender_ids(&sent.message)).await;
+                                let info = max_core::comments::comments_info(&t, chat_id, &[post_id])
+                                    .await
+                                    .unwrap_or_default();
+                                Ok::<_, CoreError>((sent, info))
+                            }
+                            .await;
+                            match result {
+                                Ok((sent, info)) => {
+                                    let row = {
+                                        let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                                        names.row(&sent.message)
+                                    };
+                                    let _ = ui.send(UiEvent::CommentSent {
+                                        chat_id,
+                                        post_id,
+                                        cid,
+                                        message: row,
+                                    });
+                                    if !info.is_empty() {
+                                        let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates: info });
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::CommentSendFailed {
+                                        post_id,
+                                        text,
+                                        error: message(&e),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoadPostStats { chat_id, message_ids } => {
+                        let handle = handle.clone();
+                        tokio::spawn(async move {
+                            let Ok(t) = handle.transport() else { return };
+                            match max_core::comments::message_stats(&t, chat_id, &message_ids).await {
+                                Ok(views) if !views.is_empty() => {
+                                    let _ = ui.send(UiEvent::PostStats { chat_id, views });
+                                }
+                                Ok(_) => {}
+                                Err(e) => crate::trace::note(&format!("post stats failed: {e}")),
+                            }
+                        });
+                    }
+                    UiCommand::LoadCommentsInfo { chat_id, post_ids } => {
+                        let handle = handle.clone();
+                        tokio::spawn(async move {
+                            let Ok(t) = handle.transport() else { return };
+                            match max_core::comments::comments_info(&t, chat_id, &post_ids).await {
+                                Ok(updates) if !updates.is_empty() => {
+                                    let _ = ui.send(UiEvent::CommentsInfo { chat_id, updates });
+                                }
+                                Ok(_) => {}
+                                Err(e) => crate::trace::note(&format!("comments info failed: {e}")),
+                            }
+                        });
+                    }
+                    UiCommand::LoadSecuritySettings => {
+                        let current_user = user_settings_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        let _ = ui.send(UiEvent::UserSettings(current_user));
+                        let handle = handle.clone();
+                        let ui = ui.clone();
+                        tokio::spawn(async move {
+                            if let Ok(t) = handle.transport()
+                                && let Ok(details) = max_core::security::two_factor_details(&t).await
+                            {
+                                let _ = ui.send(UiEvent::TwoFactorStatus {
+                                    enabled: details.enabled,
+                                    hint: details.hint,
+                                    email: details.email,
+                                });
+                            }
+                        });
+                    }
+                    UiCommand::LoadBlocked => {
+                        let handle = handle.clone();
+                        let ui = ui.clone();
+                        tokio::spawn(async move {
+                            if let Ok(t) = handle.transport()
+                                && let Ok(ids) = max_core::contacts::blocked(&t).await
+                            {
+                                let _ = ui.send(UiEvent::BlockedContacts(ids));
+                            }
+                        });
+                    }
+                    UiCommand::SetPrivacy { patch } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        let (hash_slot, settings_slot) = (settings_hash.clone(), user_settings_slot.clone());
+                        tokio::spawn(async move {
+                            let hash = settings_hash_now(&hash_slot);
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::write_privacy(&t, &hash, &patch).await
+                            }
+                            .await;
+                            match result {
+                                Ok((stored_user, next_hash)) => {
+                                    remember_hash(&hash_slot, next_hash);
+                                    let mut guard = settings_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                    match stored_user {
+                                        Some(u) => *guard = u,
+                                        None => patch.apply_to(&mut guard),
+                                    }
+                                    let _ = ui.send(UiEvent::UserSettings(guard.clone()));
+                                }
+                                Err(e) => {
+                                    let current = settings_slot
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .clone();
+                                    let _ = ui.send(UiEvent::PrivacySettingFailed {
+                                        error: format!("Не удалось сохранить настройку: {}", message(&e)),
+                                        settings: current,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Set2fa { password, hint, email } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        let pending_slot = pending_2fa_email.clone();
+                        *pending_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        tokio::spawn(async move {
+                            let clean_hint = hint.filter(|s| !s.trim().is_empty());
+                            let clean_email = email.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
+                            let result: Result<Option<i32>, CoreError> = async {
+                                let t = handle.transport()?;
+                                let track_id = max_core::security::create_auth_track(&t).await?;
+                                max_core::security::prepare_new_password(
+                                    &t,
+                                    &track_id,
+                                    &password,
+                                    clean_hint.as_deref(),
+                                )
+                                .await?;
+                                if let Some(mail) = &clean_email {
+                                    let code_length = max_core::security::request_email_code(
+                                        &t, &track_id, mail,
+                                    )
+                                    .await?;
+                                    *pending_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        Some(Pending2faEmail {
+                                            track_id,
+                                            password: password.clone(),
+                                            hint: clean_hint.clone(),
+                                            email: mail.clone(),
+                                        });
+                                    Ok(Some(code_length))
+                                } else {
+                                    max_core::security::commit_set_password(
+                                        &t,
+                                        &track_id,
+                                        &password,
+                                        clean_hint.as_deref(),
+                                        false,
+                                    )
+                                    .await?;
+                                    Ok(None)
+                                }
+                            }
+                            .await;
+                            match result {
+                                Ok(Some(code_length)) => {
+                                    let _ = ui.send(UiEvent::TwoFactorEmailCode { code_length });
+                                }
+                                Ok(None) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: true,
+                                        hint: clean_hint,
+                                        email: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    *pending_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Confirm2faEmail { code } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        let op = pending_2fa_email
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
+                        tokio::spawn(async move {
+                            let Some(op) = op else {
+                                let _ = ui.send(UiEvent::TwoFactorFailed {
+                                    error: "Сессия подтверждения истекла — начните заново".into(),
+                                });
+                                return;
+                            };
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::check_email_code(&t, &op.track_id, &code).await?;
+                                max_core::security::commit_set_password(
+                                    &t,
+                                    &op.track_id,
+                                    &op.password,
+                                    op.hint.as_deref(),
+                                    true,
+                                )
+                                .await?;
+                                Ok::<_, CoreError>(())
+                            }
+                            .await;
+                            match result {
+                                Ok(()) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: true,
+                                        hint: op.hint,
+                                        email: Some(op.email),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Change2fa { old_password, new_password } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::change_password(&t, &old_password, &new_password).await?;
+                                Ok::<_, CoreError>(max_core::security::two_factor_details(&t).await.ok())
+                            }
+                            .await;
+                            match result {
+                                Ok(details) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: true,
+                                        hint: details.as_ref().and_then(|d| d.hint.clone()),
+                                        email: details.as_ref().and_then(|d| d.email.clone()),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Remove2fa { password } => {
+                        let (handle, ui) = (handle.clone(), ui.clone());
+                        tokio::spawn(async move {
+                            let result = async {
+                                let t = handle.transport()?;
+                                max_core::security::remove_2fa(&t, &password).await
+                            }
+                            .await;
+                            match result {
+                                Ok(()) => {
+                                    let _ = ui.send(UiEvent::TwoFactorDone {
+                                        enabled: false,
+                                        hint: None,
+                                        email: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ui.send(UiEvent::TwoFactorFailed { error: message(&e) });
                                 }
                             }
                         });
@@ -3586,11 +4690,12 @@ async fn run_logged_in(
                         chat_id,
                         message_id,
                         emoji,
+                        post_id,
                     } => {
                         tokio::spawn(async move {
                             let sent = async {
                                 let t = handle.transport()?;
-                                messages::react(&t, chat_id, message_id, &emoji).await
+                                messages::react(&t, chat_id, message_id, &emoji, post_id).await
                             }
                             .await;
                             let _ = ui.send(match sent {
@@ -3613,11 +4718,12 @@ async fn run_logged_in(
                     UiCommand::CancelReaction {
                         chat_id,
                         message_id,
+                        post_id,
                     } => {
                         tokio::spawn(async move {
                             let sent = async {
                                 let t = handle.transport()?;
-                                messages::cancel_reaction(&t, chat_id, message_id).await
+                                messages::cancel_reaction(&t, chat_id, message_id, post_id).await
                             }
                             .await;
                             let _ = ui.send(match sent {
@@ -4431,11 +5537,12 @@ async fn run_logged_in(
                         tokio::spawn(async move {
                             let result = match handle.transport() {
                                 Ok(t) => {
-                                    max_core::messages::history(
+                                    max_core::messages::history_around(
                                         &t,
                                         chat_id,
-                                        time.saturating_add(1),
-                                        40,
+                                        time,
+                                        30,
+                                        20,
                                     )
                                     .await
                                 }
@@ -5025,25 +6132,59 @@ impl Names {
     pub fn ui_event(&self, event: max_core::events::ServerEvent) -> Option<UiEvent> {
         use max_core::events::ServerEvent as E;
         Some(match event {
-            E::Message(new) => UiEvent::MessageAdded {
-                chat_id: new.chat_id,
-                message: self.row(&new.message),
+            E::Message(new) => match new.post_id {
+                // A comment on a channel post is not a post of the channel itself.
+                Some(post_id) => UiEvent::CommentPushed {
+                    chat_id: new.chat_id,
+                    post_id,
+                    message: self.row(&new.message),
+                },
+                None => UiEvent::MessageAdded {
+                    chat_id: new.chat_id,
+                    message: self.row(&new.message),
+                },
             },
-            E::Edited { chat_id, message } => UiEvent::MessageEdited {
+            E::Edited {
                 chat_id,
-                attachments_omitted: message.attaches.is_none(),
-                message: self.row(&message),
+                post_id,
+                message,
+            } => match post_id {
+                Some(post_id) => UiEvent::CommentEditedPushed {
+                    chat_id,
+                    post_id,
+                    message: self.row(&message),
+                },
+                None => UiEvent::MessageEdited {
+                    chat_id,
+                    attachments_omitted: message.attaches.is_none(),
+                    message: self.row(&message),
+                },
             },
             E::Deleted {
                 chat_id,
+                post_id,
                 message_ids,
-            } => UiEvent::MessagesDeleted {
-                chat_id,
-                ids: message_ids,
+            } => match post_id {
+                Some(post_id) => UiEvent::CommentsRemoved {
+                    chat_id,
+                    post_id,
+                    ids: message_ids,
+                },
+                None => UiEvent::MessagesDeleted {
+                    chat_id,
+                    ids: message_ids,
+                },
             },
-            E::DeletedRange { chat_id, from, to } => {
-                UiEvent::MessagesDeletedRange { chat_id, from, to }
-            }
+            E::DeletedRange {
+                chat_id,
+                post_id: None,
+                from,
+                to,
+            } => UiEvent::MessagesDeletedRange { chat_id, from, to },
+            // A range deletion of comments must never clear posts of the channel.
+            E::DeletedRange {
+                post_id: Some(_), ..
+            } => return None,
             E::Typing {
                 chat_id, user_id, ..
             } if user_id != self.me => UiEvent::Typing {
@@ -5158,6 +6299,8 @@ impl Names {
                     .unwrap_or_else(|| self.name(l.message.sender))
             }),
             marks,
+            views: m.stats.as_ref().and_then(|s| s.views),
+            comments_count: m.comments_info.as_ref().map(|c| c.total_count),
         }
     }
 
@@ -5819,29 +6962,31 @@ fn chat_row_with(
         _ if chat.title.as_deref().is_some_and(|t| !t.is_empty()) => ChatKind::Group,
         _ => ChatKind::Dialog,
     };
-    let (preview, preview_thumb, preview_sender) = match chat.last_message.as_ref() {
-        Some(m) => {
-            let sender = if kind == ChatKind::Group {
-                match m.sender {
-                    Some(id) if id == me_id => "Вы".to_string(),
-                    Some(id) => {
-                        let name = peer(id).0.unwrap_or_default();
-                        let title = chat.title.as_deref().unwrap_or("");
-                        if !name.is_empty() && name != title {
-                            name
-                        } else {
-                            String::new()
+    let (preview, preview_thumb, preview_kind, preview_dur, preview_sender) =
+        match chat.last_message.as_ref() {
+            Some(m) => {
+                let sender = if kind == ChatKind::Group {
+                    match m.sender {
+                        Some(id) if id == me_id => "Вы".to_string(),
+                        Some(id) => {
+                            let name = peer(id).0.unwrap_or_default();
+                            let title = chat.title.as_deref().unwrap_or("");
+                            if !name.is_empty() && name != title {
+                                name
+                            } else {
+                                String::new()
+                            }
                         }
+                        None => String::new(),
                     }
-                    None => String::new(),
-                }
-            } else {
-                String::new()
-            };
-            (one_line(&message_text(m)), raw_preview_thumb(m), sender)
-        }
-        None => (String::new(), None, String::new()),
-    };
+                } else {
+                    String::new()
+                };
+                let (text, thumb, pkind, dur) = raw_chat_preview(m);
+                (text, thumb, pkind, dur, sender)
+            }
+            None => (String::new(), None, PreviewKind::Text, 0, String::new()),
+        };
     let members = match kind {
         // A channel's `participants` lists only some members: trust the count alone.
         ChatKind::Channel => chat.participants_count,
@@ -5856,10 +7001,17 @@ fn chat_row_with(
         ChatKind::Dialog | ChatKind::Saved | ChatKind::Group => true,
     };
     let is_bot = kind == ChatKind::Dialog && peer_is_bot;
+    let comments_enabled = kind == ChatKind::Channel
+        && chat
+            .options
+            .as_ref()
+            .is_none_or(|o| o.get("COMMENTS_DISABLED") != Some(&true));
     ChatRow {
         id: chat.id,
         title,
         preview,
+        preview_kind,
+        preview_dur,
         unread: chat.new_messages.unwrap_or(0),
         time: chat.last_event_time,
         peer_mark: peer_mark(chat, me_id),
@@ -5874,6 +7026,7 @@ fn chat_row_with(
         pin_index: 0,
         muted: false,
         can_write,
+        comments_enabled,
     }
 }
 
@@ -5944,6 +7097,7 @@ mod tests {
                 chat_id: 1,
                 message_id: 2,
                 emoji: "👍".into(),
+                post_id: None,
             },
             UiCommand::SetGhost { on: true },
         ] {
@@ -6718,6 +7872,97 @@ mod tests {
     }
 
     #[test]
+    fn comment_pushes_never_touch_channel_posts() {
+        use max_core::events::ServerEvent as E;
+        use max_proto::schema::types::{CommentsInfo, Message, MessageStats};
+        let names = Names::from_login(&login_with(vec![]));
+        let msg = || Message {
+            id: 11,
+            time: 100,
+            type_: "USER".to_string(),
+            text: Some("комментарий".into()),
+            stats: Some(MessageStats {
+                views: Some(12200),
+                ..Default::default()
+            }),
+            comments_info: Some(CommentsInfo { total_count: 5 }),
+            ..Default::default()
+        };
+        let push = max_core::messages::NewMessage {
+            chat_id: 4,
+            post_id: Some(440),
+            message: msg(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            names.ui_event(E::Message(Box::new(push))),
+            Some(UiEvent::CommentPushed {
+                chat_id: 4,
+                post_id: 440,
+                ..
+            })
+        ));
+        assert!(matches!(
+            names.ui_event(E::Edited {
+                chat_id: 4,
+                post_id: Some(440),
+                message: Box::new(msg()),
+            }),
+            Some(UiEvent::CommentEditedPushed { post_id: 440, .. })
+        ));
+        assert!(matches!(
+            names.ui_event(E::Deleted {
+                chat_id: 4,
+                post_id: Some(440),
+                message_ids: vec![11],
+            }),
+            Some(UiEvent::CommentsRemoved { post_id: 440, .. })
+        ));
+        assert!(
+            names
+                .ui_event(E::DeletedRange {
+                    chat_id: 4,
+                    post_id: Some(440),
+                    from: 1,
+                    to: 200,
+                })
+                .is_none()
+        );
+
+        // Without postId it is an ordinary channel post, and stats/comments land on the row.
+        let post_push = max_core::messages::NewMessage {
+            chat_id: 4,
+            message: msg(),
+            ..Default::default()
+        };
+        match names.ui_event(E::Message(Box::new(post_push))) {
+            Some(UiEvent::MessageAdded { message, .. }) => {
+                assert_eq!(message.views, Some(12200));
+                assert_eq!(message.comments_count, Some(5));
+            }
+            other => panic!("expected MessageAdded, got {other:?}"),
+        }
+
+        // Channel options control whether comment footers are offered.
+        let channel = |opts: Vec<(&str, bool)>| Chat {
+            id: 4,
+            type_: "CHANNEL".to_string(),
+            options: Some(opts.into_iter().map(|(k, v)| (k.to_string(), v)).collect()),
+            ..Default::default()
+        };
+        assert!(
+            names
+                .chat_row(&channel(vec![("COMMENTS_DISABLED", false)]))
+                .comments_enabled
+        );
+        assert!(
+            !names
+                .chat_row(&channel(vec![("COMMENTS_DISABLED", true)]))
+                .comments_enabled
+        );
+    }
+
+    #[test]
     fn peer_mark_is_the_newest_other_mark() {
         let chat = Chat {
             id: 3,
@@ -6786,7 +8031,7 @@ mod tests {
             )
             .preview_thumb()
             .as_deref(),
-            Some("https://i.oneme.ru/p&fn=sqr_48")
+            Some("https://i.oneme.ru/p?fn=sqr_48")
         );
         assert_eq!(
             row("", vec![video]).preview_thumb().as_deref(),
@@ -6794,8 +8039,8 @@ mod tests {
         );
         assert_eq!(
             row("подпись", vec![photo("https://i.oneme.ru/p")]).preview_thumb(),
-            None,
-            "a caption stays the preview text"
+            Some("https://i.oneme.ru/p?fn=sqr_48".to_string()),
+            "a captioned photo also gets a thumbnail"
         );
         assert_eq!(
             row("", vec![photo("demo://photo/64x64")])
@@ -6804,6 +8049,62 @@ mod tests {
             Some("demo://photo/64x64"),
             "demo URLs keep their dimensions"
         );
+    }
+
+    #[test]
+    fn voice_and_raw_previews_are_clean_and_typed() {
+        let voice_row = MessageRow {
+            attachments: vec![Attachment::Audio {
+                audio_id: 7,
+                token: None,
+                duration: 12_000,
+                url: None,
+            }],
+            ..MessageRow::default()
+        };
+        assert_eq!(voice_row.preview(), "Голосовое сообщение");
+        assert_eq!(voice_row.preview_kind(), PreviewKind::Voice);
+        assert_eq!(voice_row.preview_dur(), 12_000);
+        assert_eq!(voice_row.preview_thumb(), None);
+
+        let attach = |entries: Vec<(&str, rmpv::Value)>| {
+            max_proto::schema::Any(rmpv::Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (rmpv::Value::from(k), v))
+                    .collect(),
+            ))
+        };
+        let raw_voice = Message {
+            id: 11,
+            text: Some(String::new()),
+            attaches: Some(vec![attach(vec![
+                ("_type", "AUDIO".into()),
+                ("audioId", 5.into()),
+                ("duration", 7000.into()),
+            ])]),
+            ..Message::default()
+        };
+        let (text, thumb, kind, dur) = raw_chat_preview(&raw_voice);
+        assert_eq!(text, "Голосовое сообщение");
+        assert!(!text.contains('['));
+        assert_eq!(thumb, None);
+        assert_eq!(kind, PreviewKind::Voice);
+        assert_eq!(dur, 7000);
+
+        let raw_photo = Message {
+            id: 12,
+            text: Some("Посмотри снимок".into()),
+            attaches: Some(vec![attach(vec![
+                ("_type", "PHOTO".into()),
+                ("baseUrl", "https://i.oneme.ru/p".into()),
+            ])]),
+            ..Message::default()
+        };
+        let (text, thumb, kind, _) = raw_chat_preview(&raw_photo);
+        assert_eq!(text, "Посмотри снимок");
+        assert_eq!(kind, PreviewKind::Photo);
+        assert_eq!(thumb.as_deref(), Some("https://i.oneme.ru/p?fn=sqr_48"));
     }
 
     #[test]

@@ -948,6 +948,62 @@ async fn reply_edit_and_delete() {
 }
 
 #[tokio::test]
+async fn jump_window_around_message_flow() {
+    use max_core::messages::history_around;
+
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+        let mk = |id: i64, time: i64, text: &str| {
+            map(&[
+                ("id", id.into()),
+                ("time", time.into()),
+                ("type", "USER".into()),
+                ("text", text.into()),
+            ])
+        };
+        let (seq, body) = s.expect(Opcode::ChatHistory).await;
+        assert_eq!(get(&body, "backward").as_i64(), Some(30));
+        assert_eq!(get(&body, "forward").as_i64(), Some(0));
+        s.reply(
+            Opcode::ChatHistory,
+            seq,
+            &map(&[(
+                "messages",
+                Value::Array(vec![mk(2, 990, "до"), mk(1, 1000, "цель")]),
+            )]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::ChatHistory).await;
+        assert_eq!(get(&body, "forward").as_i64(), Some(20));
+        assert_eq!(get(&body, "backward").as_i64(), Some(0));
+        s.reply(
+            Opcode::ChatHistory,
+            seq,
+            &map(&[(
+                "messages",
+                Value::Array(vec![mk(1, 1000, "цель"), mk(3, 1010, "после")]),
+            )]),
+        )
+        .await;
+        s
+    });
+    let session = Session::start(client, &config(), &mut p, &env())
+        .await
+        .unwrap();
+    let rows = history_around(session.transport(), 42, 1000, 30, 20)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = rows.iter().map(|m| m.id).collect();
+    assert_eq!(ids, vec![2, 1, 3]);
+    let _keep = srv.await.unwrap();
+}
+
+#[tokio::test]
 async fn older_page_and_mark_read() {
     use max_core::messages::{history, mark_read};
 
@@ -1190,4 +1246,273 @@ async fn pin_mute_unread_leave_and_delete() {
     leave(t, 8).await.unwrap();
     delete_for_me(t, 9).await.unwrap();
     let _keep = srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn channel_views_and_comments_flow() {
+    use max_core::comments::{
+        comments_history, comments_info, message_stats, send_comment, subscribe_comments,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+
+        // Newest page of comments: CHAT_HISTORY carries postId and from = -1.
+        let (seq, body) = s.expect(Opcode::ChatHistory).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(get(&body, "postId").as_i64(), Some(900));
+        assert_eq!(get(&body, "from").as_i64(), Some(-1));
+        assert_eq!(get(&body, "backward").as_i64(), Some(30));
+        let c1 = map(&[
+            ("id", 11i64.into()),
+            ("time", 100i64.into()),
+            ("type", "USER".into()),
+            ("sender", 7i64.into()),
+            ("text", "первый".into()),
+        ]);
+        let c2 = map(&[
+            ("id", 12i64.into()),
+            ("time", 200i64.into()),
+            ("type", "USER".into()),
+            ("sender", 8i64.into()),
+            ("text", "второй".into()),
+        ]);
+        s.reply(
+            Opcode::ChatHistory,
+            seq,
+            &map(&[("messages", Value::Array(vec![c2, c1]))]),
+        )
+        .await;
+
+        // Sending a comment: MSG_SEND has top-level postId.
+        let (seq, body) = s.expect(Opcode::MessagingSend).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(get(&body, "postId").as_i64(), Some(900));
+        assert_eq!(
+            get(get(&body, "message"), "text").as_str(),
+            Some("комментарий")
+        );
+        assert_eq!(get(get(&body, "message"), "cid").as_i64(), Some(555));
+        let sent_msg = map(&[
+            ("id", 13i64.into()),
+            ("time", 300i64.into()),
+            ("type", "USER".into()),
+            ("sender", 1i64.into()),
+            ("cid", 555i64.into()),
+            ("text", "комментарий".into()),
+        ]);
+        s.reply(
+            Opcode::MessagingSend,
+            seq,
+            &map(&[("chatId", Value::from(-100i64)), ("message", sent_msg)]),
+        )
+        .await;
+
+        // Subscribing to a post's comment pushes.
+        let (seq, body) = s.expect(Opcode::ChatSubscribe).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(get(&body, "postId").as_i64(), Some(900));
+        assert_eq!(get(&body, "subscribe").as_bool(), Some(true));
+        s.reply(Opcode::ChatSubscribe, seq, &map(&[])).await;
+
+        // Comment counters via opcode 91.
+        let (seq, body) = s.expect(Opcode::GetCommentsUpdates).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(
+            get(&body, "postIds").as_array().unwrap()[0].as_i64(),
+            Some(900)
+        );
+        s.reply(
+            Opcode::GetCommentsUpdates,
+            seq,
+            &map(&[(
+                "commentsInfoUpdates",
+                Value::Array(vec![map(&[
+                    ("postId", 900i64.into()),
+                    ("commentsInfo", map(&[("totalCount", 23.into())])),
+                ])]),
+            )]),
+        )
+        .await;
+
+        // View counters via opcode 74: keys of `stats` are message ids.
+        let (seq, body) = s.expect(Opcode::MsgGetStat).await;
+        assert_eq!(get(&body, "chatId").as_i64(), Some(-100));
+        assert_eq!(
+            get(&body, "messageIds").as_array().unwrap()[0].as_i64(),
+            Some(900)
+        );
+        let stats = Value::Map(vec![(
+            Value::from(900i64),
+            map(&[("views", 12200i64.into()), ("forwards", 4i64.into())]),
+        )]);
+        s.reply(Opcode::MsgGetStat, seq, &map(&[("stats", stats)]))
+            .await;
+    });
+
+    let session = Session::start(client, &config(), &mut p, &env())
+        .await
+        .unwrap();
+    let t = session.transport();
+    let page = comments_history(t, -100, 900, -1, 30).await.unwrap();
+    assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), [11, 12]);
+    let sent = send_comment(t, -100, 900, "комментарий", 555, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(sent.message.id, 13);
+    subscribe_comments(t, -100, 900, true).await.unwrap();
+    assert_eq!(comments_info(t, -100, &[900]).await.unwrap(), [(900, 23)]);
+    assert_eq!(
+        message_stats(t, -100, &[900]).await.unwrap(),
+        [(900, 12200)]
+    );
+    drop(session);
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn security_privacy_and_2fa_wire_flow() {
+    use max_core::security::{
+        ACCESS_CONTACTS, PrivacyPatch, change_password, remove_2fa, two_factor_details,
+        write_privacy,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+    let mut p = profile(&root, &secrets);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        let mut s = Server::new(server);
+        s.session_init().await;
+
+        // Privacy partial write: only changed keys inside settings.user, config hash included.
+        let (seq, body) = s.expect(Opcode::Config).await;
+        let settings = get(&body, "settings");
+        assert_eq!(get(settings, "hash").as_str(), Some("cfg-1"));
+        let user = get(settings, "user");
+        assert_eq!(get(user, "SEARCH_BY_PHONE").as_str(), Some("CONTACTS"));
+        assert_eq!(get(user, "HIDDEN").as_bool(), Some(true));
+        assert!(!has(user, "INCOMING_CALL"));
+        s.reply(
+            Opcode::Config,
+            seq,
+            &map(&[
+                ("hash", "cfg-2".into()),
+                (
+                    "user",
+                    map(&[
+                        ("SEARCH_BY_PHONE", "CONTACTS".into()),
+                        ("HIDDEN", true.into()),
+                        ("INCOMING_CALL", "CONTACTS".into()),
+                    ]),
+                ),
+            ]),
+        )
+        .await;
+
+        // Details2FA on a fresh track.
+        let (seq, body) = s.expect(Opcode::CreateTrack).await;
+        assert_eq!(get(&body, "type").as_i64(), Some(0));
+        s.reply(
+            Opcode::CreateTrack,
+            seq,
+            &map(&[("trackId", "trk-1".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::Details2FA).await;
+        assert_eq!(get(&body, "trackId").as_str(), Some("trk-1"));
+        s.reply(
+            Opcode::Details2FA,
+            seq,
+            &map(&[(
+                "password",
+                map(&[
+                    ("enabled", true.into()),
+                    ("hint", "подсказка".into()),
+                    ("email", "a@b.c".into()),
+                ]),
+            )]),
+        )
+        .await;
+
+        // Change password: track -> CHECK_PASSWORD -> VALIDATE_PASSWORD -> SET_2FA [1].
+        let (seq, _) = s.expect(Opcode::CreateTrack).await;
+        s.reply(
+            Opcode::CreateTrack,
+            seq,
+            &map(&[("trackId", "trk-2".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::CheckPassword).await;
+        assert_eq!(get(&body, "password").as_str(), Some("old-pass"));
+        s.reply(
+            Opcode::CheckPassword,
+            seq,
+            &map(&[("trackId", "trk-2".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::ValidatePassword).await;
+        assert_eq!(get(&body, "password").as_str(), Some("new-pass"));
+        s.reply(Opcode::ValidatePassword, seq, &map(&[])).await;
+        let (seq, body) = s.expect(Opcode::Set2FA).await;
+        assert_eq!(get(&body, "password").as_str(), Some("new-pass"));
+        assert_eq!(
+            get(&body, "expectedCapabilities").as_array().unwrap(),
+            &[Value::from(1)]
+        );
+        assert!(!has(&body, "remove2fa"));
+        s.reply(Opcode::Set2FA, seq, &map(&[])).await;
+
+        // Remove 2FA: track -> CHECK_PASSWORD -> SET_2FA remove2fa=true, capabilities [5].
+        let (seq, _) = s.expect(Opcode::CreateTrack).await;
+        s.reply(
+            Opcode::CreateTrack,
+            seq,
+            &map(&[("trackId", "trk-3".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::CheckPassword).await;
+        assert_eq!(get(&body, "password").as_str(), Some("new-pass"));
+        s.reply(
+            Opcode::CheckPassword,
+            seq,
+            &map(&[("trackId", "trk-3".into())]),
+        )
+        .await;
+        let (seq, body) = s.expect(Opcode::Set2FA).await;
+        assert_eq!(get(&body, "remove2fa").as_bool(), Some(true));
+        assert!(!has(&body, "password"));
+        assert_eq!(
+            get(&body, "expectedCapabilities").as_array().unwrap(),
+            &[Value::from(5)]
+        );
+        s.reply(Opcode::Set2FA, seq, &map(&[])).await;
+    });
+
+    let session = Session::start(client, &config(), &mut p, &env())
+        .await
+        .unwrap();
+    let t = session.transport();
+    let patch = PrivacyPatch {
+        search_by_phone: Some(ACCESS_CONTACTS.to_string()),
+        hidden: Some(true),
+        ..Default::default()
+    };
+    let (user, hash) = write_privacy(t, "cfg-1", &patch).await.unwrap();
+    assert_eq!(hash.as_deref(), Some("cfg-2"));
+    assert_eq!(
+        user.and_then(|u| u.incoming_call).as_deref(),
+        Some("CONTACTS")
+    );
+    let details = two_factor_details(t).await.unwrap();
+    assert!(details.enabled && details.hint.as_deref() == Some("подсказка"));
+    change_password(t, "old-pass", "new-pass").await.unwrap();
+    remove_2fa(t, "new-pass").await.unwrap();
+    drop(session);
+    srv.await.unwrap();
 }

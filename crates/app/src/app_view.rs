@@ -30,7 +30,7 @@ use crate::album;
 use crate::attachments::{self, StagedFile};
 use crate::backend::{
     ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow,
-    OutgoingFileSpec, OwnProfile, PublicHitRow, Quote, ReactionCount, SearchHitRow,
+    OutgoingFileSpec, OwnProfile, PreviewKind, PublicHitRow, Quote, ReactionCount, SearchHitRow,
     SelfPresenceSnapshot, SessionRow, UiCommand, UiEvent, element_marks, one_line, place_row,
     reaction_counts,
 };
@@ -299,6 +299,18 @@ fn notification_text(chat: &ChatRow, m: &MessageRow, preview: bool) -> (String, 
         body
     };
     (title, body)
+}
+
+fn preview_kind_icon(kind: PreviewKind) -> Option<Lucide> {
+    match kind {
+        PreviewKind::Text | PreviewKind::Other => None,
+        PreviewKind::Photo => Some(Lucide::Image),
+        PreviewKind::Video => Some(Lucide::Video),
+        PreviewKind::Voice => Some(Lucide::Mic),
+        PreviewKind::File => Some(Lucide::Paperclip),
+        PreviewKind::Sticker => Some(Lucide::Sticker),
+        PreviewKind::Link => Some(Lucide::Link),
+    }
 }
 
 /// Apply the theme, font family and font size to the app.
@@ -628,6 +640,258 @@ struct FoundMessage {
     message: MessageRow,
 }
 
+/// Static parts of one navigation row on the Security page.
+struct SecRowSpec {
+    id: &'static str,
+    icon: Option<Lucide>,
+    label: &'static str,
+    subtitle: Option<String>,
+    value: Option<String>,
+    warn_badge: bool,
+}
+
+/// Dialog open on the Security settings page.
+enum SecurityDialog {
+    TwoFactor,
+    PrivacyChoice(PrivacyField),
+    Blacklist,
+    FamilyProtection,
+}
+
+/// Tab of the 2FA dialog when a cloud password is already enabled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TwoFactorTab {
+    Change,
+    Remove,
+}
+
+/// One clickable privacy row on the Security page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivacyField {
+    SearchByPhone,
+    IncomingCall,
+    ChatsInvite,
+    ContentLevel,
+    OnlineStatus,
+    PhoneNumber,
+}
+
+impl PrivacyField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SearchByPhone => "Найти меня по номеру",
+            Self::IncomingCall => "Позвонить",
+            Self::ChatsInvite => "Пригласить в чат",
+            Self::ContentLevel => "Показывать контент",
+            Self::OnlineStatus => "Видеть статус «в сети»",
+            Self::PhoneNumber => "Видеть мой номер",
+        }
+    }
+
+    fn current_label(self, s: &max_proto::schema::types::UserSettings) -> String {
+        use max_core::security::privacy_access_label;
+        match self {
+            Self::SearchByPhone => match s.search_by_phone.as_deref() {
+                Some(v) => privacy_access_label(Some(v)),
+                None if s.find_by_phone == Some(false) => "могут контакты".to_string(),
+                _ => privacy_access_label(Some(max_core::security::ACCESS_ALL)),
+            },
+            Self::IncomingCall => privacy_access_label(s.incoming_call.as_deref()),
+            Self::ChatsInvite => privacy_access_label(s.chats_invite.as_deref()),
+            Self::PhoneNumber => privacy_access_label(s.phone_number_privacy.as_deref()),
+            Self::ContentLevel => {
+                if s.content_level_access.unwrap_or(false) {
+                    "безопасный".to_string()
+                } else {
+                    "весь".to_string()
+                }
+            }
+            Self::OnlineStatus => {
+                if s.hidden.unwrap_or(false) {
+                    "никто".to_string()
+                } else {
+                    "контакты".to_string()
+                }
+            }
+        }
+    }
+
+    /// Options of the choice sheet: `(label, partial patch)` pairs.
+    fn choices(self) -> Vec<(&'static str, max_core::security::PrivacyPatch)> {
+        use max_core::security::{ACCESS_ALL, ACCESS_CONTACTS, ACCESS_NONE, PrivacyPatch};
+        match self {
+            Self::SearchByPhone => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        search_by_phone: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        search_by_phone: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        search_by_phone: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::IncomingCall => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        incoming_call: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        incoming_call: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        incoming_call: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::ChatsInvite => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        chats_invite: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        chats_invite: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        chats_invite: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::PhoneNumber => vec![
+                (
+                    "могут все",
+                    PrivacyPatch {
+                        phone_number_privacy: Some(ACCESS_ALL.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "могут контакты",
+                    PrivacyPatch {
+                        phone_number_privacy: Some(ACCESS_CONTACTS.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        phone_number_privacy: Some(ACCESS_NONE.into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::ContentLevel => vec![
+                (
+                    "весь",
+                    PrivacyPatch {
+                        content_level_access: Some(false),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "безопасный",
+                    PrivacyPatch {
+                        content_level_access: Some(true),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Self::OnlineStatus => vec![
+                (
+                    "контакты",
+                    PrivacyPatch {
+                        hidden: Some(false),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "никто",
+                    PrivacyPatch {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        }
+    }
+}
+
+/// One-shot initial position of a freshly opened transcript: the tail when there
+/// are no unread messages, or the first unread bubble when `unread > 0`.
+#[derive(Clone, Copy)]
+struct InitialChatPosition {
+    chat_id: i64,
+    unread: i32,
+}
+
+/// State of the channel-post comments overlay while it is open.
+struct CommentsView {
+    chat_id: i64,
+    post_id: i64,
+    title: String,
+    post_preview: String,
+    loading: bool,
+    error: Option<String>,
+    rows: Vec<MessageRow>,
+    has_more: bool,
+    loading_more: bool,
+}
+
+/// Toggle `emoji` on a row's local reaction chips; returns `true` when it removed ours.
+fn toggle_reaction_chips(row: &mut MessageRow, emoji: &str) -> bool {
+    let removing = row.reactions.iter().any(|r| r.mine && r.emoji == emoji);
+    if let Some(prev) = row.reactions.iter_mut().find(|r| r.mine) {
+        prev.mine = false;
+        prev.count -= 1;
+    }
+    row.reactions.retain(|r| r.count > 0);
+    if !removing {
+        if let Some(chip) = row.reactions.iter_mut().find(|r| r.emoji == emoji) {
+            chip.count += 1;
+            chip.mine = true;
+        } else {
+            row.reactions.push(ReactionCount {
+                emoji: emoji.to_string(),
+                count: 1,
+                mine: true,
+            });
+        }
+    }
+    removing
+}
+
 /// Root view of the main window.
 pub struct AppView {
     images: HashMap<String, ImageState>,
@@ -641,6 +905,41 @@ pub struct AppView {
     edit_in_flight: Option<i64>,
     /// Clear composer on the next render after an edit was confirmed.
     pending_composer_clear: bool,
+    /// Open channel-post comments overlay.
+    comments: Option<CommentsView>,
+    /// Bumped on each opening of the comments overlay (keys its enter fade).
+    comments_gen: u64,
+    /// Text input of a new comment in the comments overlay.
+    comment_input: Entity<InputState>,
+    /// Set `comment_input` text on the next render (window access happens there).
+    pending_comment_input: Option<String>,
+    /// Account privacy settings snapshot (`UserSettings` from login / CONFIG / pushes).
+    user_settings: max_proto::schema::types::UserSettings,
+    /// Cloud 2FA password status shown on the Security page.
+    two_factor_enabled: bool,
+    two_factor_hint: Option<String>,
+    two_factor_email: Option<String>,
+    /// Ids of blocked users (for the blacklist screen).
+    blocked_ids: std::collections::HashSet<i64>,
+    /// Modal dialog open over the Security settings page.
+    security_dialog: Option<SecurityDialog>,
+    security_focus: FocusHandle,
+    /// Selected tab inside the 2FA dialog when password is on.
+    two_factor_tab: TwoFactorTab,
+    /// A security operation (2FA write or privacy write) is in flight.
+    security_busy: bool,
+    /// Error line inside a security dialog.
+    security_error: Option<String>,
+    /// Whether the 2FA dialog is waiting for the emailed verification code.
+    two_factor_email_step: bool,
+    /// Clear security dialog inputs on the next render.
+    pending_security_input_clear: bool,
+    sec_pass_old: Entity<InputState>,
+    sec_pass_new: Entity<InputState>,
+    sec_pass_repeat: Entity<InputState>,
+    sec_pass_hint: Entity<InputState>,
+    sec_email: Entity<InputState>,
+    sec_email_code: Entity<InputState>,
     /// Last/current floating toast and its visibility (kept for fade-out animation).
     toast: Option<ToastNotice>,
     toast_open: bool,
@@ -780,6 +1079,16 @@ pub struct AppView {
     read_paused_for: Option<i64>,
     /// Visibility changed; check read marks after the next frame is laid out.
     read_check_pending: bool,
+    /// Initial scroll position not yet applied for a newly opened chat.
+    initial_chat_position: Option<InitialChatPosition>,
+    /// Pinned bars the reader closed locally: chat id -> pinned message id.
+    dismissed_pins: HashMap<i64, i64>,
+    /// Message a jump window must land on once `UiEvent::Jumped` delivers it.
+    pending_jump_message: Option<(i64, i64)>,
+    /// Last `logical_scroll_top` seen in `render`, to catch every kind of scrolling.
+    last_read_scroll: Option<ListOffset>,
+    /// Bounded frame retries when viewport rows were not measured yet.
+    read_bounds_retry: u8,
     /// The newest visible bubble waiting out the read debounce: (chat, point).
     read_pending: Option<(i64, ReadPoint)>,
     /// Bumped when a debounce is replaced or cancelled, so an old timer does nothing.
@@ -811,6 +1120,12 @@ pub struct AppView {
     typing_sent: Option<(i64, std::time::Instant)>,
     /// Reply or edit in the open chat's composer.
     compose: Option<Compose>,
+    /// Unsent composer drafts keyed by chat id: switching chats never leaks text.
+    composer_drafts: HashMap<i64, String>,
+    /// Value to put into the composer on the next render (window access happens there).
+    pending_composer_set: Option<String>,
+    /// Suppress one typing notification triggered by programmatic draft restore.
+    suppress_next_typing: bool,
     /// The message row whose right-click menu is open (its element key), kept tinted.
     menu_row: Option<u64>,
     /// The full-screen photo viewer, while open.
@@ -921,6 +1236,29 @@ impl AppView {
         });
         attachments::cleanup_old_paste_dirs();
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
+        let comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Написать комментарий…"));
+        let sec_pass_old = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Текущий пароль")
+                .masked(true)
+        });
+        let sec_pass_new = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Новый пароль")
+                .masked(true)
+        });
+        let sec_pass_repeat = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Повторите новый пароль")
+                .masked(true)
+        });
+        let sec_pass_hint =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Подсказка (необязательно)"));
+        let sec_email = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Почта для восстановления (необязательно)")
+        });
+        let sec_email_code = cx.new(|cx| InputState::new(window, cx).placeholder("Код из письма"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Найти"));
         let chat_search = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск в чате"));
         let profile_first = cx.new(|cx| InputState::new(window, cx).placeholder("Имя"));
@@ -951,6 +1289,15 @@ impl AppView {
             });
         });
         let subscriptions = vec![
+            cx.subscribe_in(
+                &comment_input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        this.send_comment(window, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -1109,6 +1456,13 @@ impl AppView {
             code,
             password,
             composer,
+            comment_input,
+            sec_pass_old,
+            sec_pass_new,
+            sec_pass_repeat,
+            sec_pass_hint,
+            sec_email,
+            sec_email_code,
             search,
             search_open: false,
             server_search: None,
@@ -1135,6 +1489,11 @@ impl AppView {
             shown_transcript: None,
             read_paused_for: None,
             read_check_pending: false,
+            initial_chat_position: None,
+            dismissed_pins: HashMap::new(),
+            pending_jump_message: None,
+            last_read_scroll: None,
+            read_bounds_retry: 0,
             read_pending: None,
             read_gen: 0,
             history_glide: 0.,
@@ -1151,6 +1510,21 @@ impl AppView {
             lotties: HashMap::new(),
             edit_in_flight: None,
             pending_composer_clear: false,
+            comments: None,
+            comments_gen: 0,
+            pending_comment_input: None,
+            user_settings: Default::default(),
+            two_factor_enabled: false,
+            two_factor_hint: None,
+            two_factor_email: None,
+            blocked_ids: std::collections::HashSet::new(),
+            security_dialog: None,
+            security_focus: cx.focus_handle(),
+            two_factor_tab: TwoFactorTab::Change,
+            security_busy: false,
+            security_error: None,
+            two_factor_email_step: false,
+            pending_security_input_clear: false,
             toast: None,
             toast_open: false,
             toast_gen: 0,
@@ -1187,6 +1561,9 @@ impl AppView {
             typing: HashMap::new(),
             typing_sent: None,
             compose: None,
+            composer_drafts: HashMap::new(),
+            pending_composer_set: None,
+            suppress_next_typing: false,
             menu_row: None,
             viewer: None,
             viewer_image: None,
@@ -1293,22 +1670,40 @@ impl AppView {
                 // The full page replaces the rows; media is requested again for
                 // the bubbles that come near the viewport.
                 h.prepared.clear();
+                h.post_meta_prepared.clear();
                 for m in pending {
                     h.add(m);
                 }
                 h.messages.sort_by_key(|m| (m.time, m.id));
                 // `--demo-walk` sends a history without a click: open that chat.
+                let mut auto_opened = false;
                 if let Screen::Main {
                     selected, chats, ..
                 } = &mut self.screen
                     && selected.is_none()
                 {
+                    let unread = chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .map(|c| c.unread)
+                        .unwrap_or(0);
                     *selected = Some(chat_id);
-                    if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
-                        row.unread = 0;
-                    }
+                    self.initial_chat_position = Some(InitialChatPosition { chat_id, unread });
+                    auto_opened = true;
                 }
+                let same_chat_open = self.history_for == Some(chat_id);
+                let was_following = self.history_list.is_following_tail();
+                let prev_anchor = self.history_list.logical_scroll_top();
                 self.stick_history(chat_id);
+                if self.initial_chat_position.is_some() {
+                    self.history_list.set_follow_mode(FollowMode::Normal);
+                    self.try_apply_initial_position(chat_id);
+                } else if same_chat_open && !auto_opened && !was_following {
+                    // A background refresh of an open chat keeps the reader's place.
+                    self.history_list.set_follow_mode(FollowMode::Normal);
+                    self.history_list.scroll_to(prev_anchor);
+                }
+                self.invalidate_read_check();
             }
             UiEvent::Older {
                 chat_id,
@@ -1446,6 +1841,241 @@ impl AppView {
                     self.invalidate_read_check();
                 }
             }
+            UiEvent::UserSettings(settings) => {
+                self.user_settings = settings;
+                cx.notify();
+            }
+            UiEvent::TwoFactorStatus {
+                enabled,
+                hint,
+                email,
+            } => {
+                self.two_factor_enabled = enabled;
+                self.two_factor_hint = hint;
+                self.two_factor_email = email;
+                cx.notify();
+            }
+            UiEvent::TwoFactorEmailCode { code_length } => {
+                self.security_busy = false;
+                self.two_factor_email_step = true;
+                self.security_error = None;
+                self.show_toast(format!("Код отправлен на почту ({code_length} знаков)"), cx);
+                cx.notify();
+            }
+            UiEvent::TwoFactorDone {
+                enabled,
+                hint,
+                email,
+            } => {
+                self.two_factor_enabled = enabled;
+                self.two_factor_hint = hint;
+                self.two_factor_email = email;
+                self.security_dialog = None;
+                self.security_busy = false;
+                self.two_factor_email_step = false;
+                self.security_error = None;
+                self.pending_security_input_clear = true;
+                self.show_toast(
+                    if enabled {
+                        "Пароль для входа сохранён".into()
+                    } else {
+                        "Пароль для входа отключён".into()
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            UiEvent::TwoFactorFailed { error } => {
+                self.security_busy = false;
+                self.security_error = Some(error);
+                cx.notify();
+            }
+            UiEvent::PrivacySettingFailed { error, settings } => {
+                self.user_settings = settings;
+                self.show_toast(error, cx);
+                cx.notify();
+            }
+            UiEvent::CommentsLoaded {
+                chat_id,
+                post_id,
+                messages,
+                has_more,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.rows = messages;
+                    p.loading = false;
+                    p.loading_more = false;
+                    p.has_more = has_more;
+                    p.error = None;
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentsFailed {
+                chat_id,
+                post_id,
+                error,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.loading = false;
+                    p.loading_more = false;
+                    p.error = Some(error);
+                    cx.notify();
+                }
+            }
+            UiEvent::OlderComments {
+                chat_id,
+                post_id,
+                messages,
+                has_more,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    let known: std::collections::HashSet<i64> =
+                        p.rows.iter().map(|m| m.id).collect();
+                    let mut fresh: Vec<MessageRow> = messages
+                        .into_iter()
+                        .filter(|m| m.id == 0 || !known.contains(&m.id))
+                        .collect();
+                    fresh.append(&mut p.rows);
+                    p.rows = fresh;
+                    p.has_more = has_more;
+                    p.loading_more = false;
+                    p.error = None;
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentSent {
+                chat_id,
+                post_id,
+                cid,
+                message,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.rows.retain(|r| !(r.id == 0 && r.cid == Some(cid)));
+                    if !p.rows.iter().any(|r| r.id == message.id) {
+                        p.rows.push(message);
+                        p.rows.sort_by_key(|r| (r.time, r.id));
+                    }
+                    self.pending_comment_input = Some(String::new());
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentSendFailed {
+                post_id,
+                text,
+                error,
+                ..
+            } => {
+                if self.comments.as_ref().is_some_and(|p| p.post_id == post_id) {
+                    if self.comment_input.read(cx).value().trim().is_empty() {
+                        self.pending_comment_input = Some(text);
+                    }
+                    self.show_toast(format!("Не удалось отправить комментарий: {error}"), cx);
+                }
+            }
+            UiEvent::PostStats { chat_id, views } => {
+                let mut changed = Vec::new();
+                if let Some(h) = self.histories.get_mut(&chat_id) {
+                    for (id, v) in views {
+                        if let Some(m) = h.messages.iter_mut().find(|m| m.id == id)
+                            && m.views != Some(v)
+                        {
+                            m.views = Some(v);
+                            changed.push(id);
+                        }
+                    }
+                }
+                for id in changed {
+                    self.remeasure_id(chat_id, id);
+                }
+                cx.notify();
+            }
+            UiEvent::CommentsInfo { chat_id, updates } => {
+                let mut changed = Vec::new();
+                if let Some(h) = self.histories.get_mut(&chat_id) {
+                    for (id, count) in updates {
+                        if let Some(m) = h.messages.iter_mut().find(|m| m.id == id)
+                            && m.comments_count != Some(count)
+                        {
+                            m.comments_count = Some(count);
+                            changed.push(id);
+                        }
+                    }
+                }
+                for id in changed {
+                    self.remeasure_id(chat_id, id);
+                }
+                cx.notify();
+            }
+            UiEvent::CommentPushed {
+                chat_id,
+                post_id,
+                message,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    if !p.rows.iter().any(|r| r.id == message.id) {
+                        p.rows.push(message);
+                        p.rows.sort_by_key(|r| (r.time, r.id));
+                    }
+                    cx.notify();
+                }
+                let _ = self.commands.send(UiCommand::LoadCommentsInfo {
+                    chat_id,
+                    post_ids: vec![post_id],
+                });
+            }
+            UiEvent::CommentEditedPushed {
+                chat_id,
+                post_id,
+                message,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                    && let Some(row) = p.rows.iter_mut().find(|r| r.id == message.id)
+                {
+                    *row = message;
+                    cx.notify();
+                }
+            }
+            UiEvent::CommentsRemoved {
+                chat_id,
+                post_id,
+                ids,
+            } => {
+                if let Some(p) = self
+                    .comments
+                    .as_mut()
+                    .filter(|p| p.chat_id == chat_id && p.post_id == post_id)
+                {
+                    p.rows.retain(|r| !ids.contains(&r.id));
+                    cx.notify();
+                }
+                let _ = self.commands.send(UiCommand::LoadCommentsInfo {
+                    chat_id,
+                    post_ids: vec![post_id],
+                });
+            }
             UiEvent::Reactions {
                 chat_id,
                 message_id,
@@ -1542,6 +2172,10 @@ impl AppView {
             }
             UiEvent::LoggedOut => {
                 self.viewer = None;
+                self.comments = None;
+                self.security_dialog = None;
+                self.blocked_ids.clear();
+                self.pending_comment_input = None;
                 self.video = None;
                 self.video_pending = None;
                 self.account = None;
@@ -1583,6 +2217,8 @@ impl AppView {
                 self.shown_transcript = None;
                 self.read_paused_for = None;
                 self.read_check_pending = false;
+                self.dismissed_pins.clear();
+                self.pending_jump_message = None;
                 self.cancel_pending_read();
                 self.history_list.reset(0);
                 self.images.clear();
@@ -1682,6 +2318,14 @@ impl AppView {
                 })
                 .detach();
             }
+            UiEvent::UnreadUpdated { chat_id, unread } => {
+                if let Screen::Main { chats, .. } = &mut self.screen
+                    && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
+                {
+                    row.unread = unread.max(0);
+                }
+                cx.notify();
+            }
             UiEvent::ReadElsewhere { chat_id, unread } => {
                 if let Screen::Main { chats, .. } = &mut self.screen
                     && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
@@ -1733,6 +2377,7 @@ impl AppView {
                         *selected = None;
                         self.page = ChatPage::Chat;
                     }
+                    self.composer_drafts.remove(&chat_id);
                 }
                 self.histories.remove(&chat_id);
                 if self
@@ -1915,6 +2560,7 @@ impl AppView {
                 for contact in &mut self.contacts {
                     contact.blocked = ids.contains(&contact.id);
                 }
+                self.blocked_ids = ids.into_iter().collect();
             }
             UiEvent::ContactBlocked {
                 contact_id,
@@ -1922,6 +2568,11 @@ impl AppView {
             } => {
                 if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == contact_id) {
                     contact.blocked = blocked;
+                }
+                if blocked {
+                    self.blocked_ids.insert(contact_id);
+                } else {
+                    self.blocked_ids.remove(&contact_id);
                 }
             }
             UiEvent::PhoneFound {
@@ -1991,25 +2642,61 @@ impl AppView {
                 }
             }
             UiEvent::Jumped { chat_id, messages } => {
-                if let Screen::Main {
-                    selected, chats, ..
-                } = &mut self.screen
-                {
-                    *selected = Some(chat_id);
-                    if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
-                        row.unread = 0;
+                let jump_target = match self.pending_jump_message {
+                    Some((cid, mid)) if cid == chat_id => {
+                        self.pending_jump_message = None;
+                        Some(mid)
                     }
+                    _ => None,
+                };
+                let prev_selected = match &self.screen {
+                    Screen::Main { selected, .. } => *selected,
+                    _ => None,
+                };
+                if prev_selected != Some(chat_id) {
+                    self.queue_draft_switch(chat_id, cx);
+                    self.compose = None;
                 }
+                if let Screen::Main { selected, .. } = &mut self.screen {
+                    *selected = Some(chat_id);
+                }
+                self.section = Section::Chats;
                 self.page = ChatPage::Chat;
                 self.server_search = None;
                 self.server_search_loading = false;
-                let h = self.histories.entry(chat_id).or_default();
-                h.messages = messages;
-                h.loading = false;
-                h.error = None;
-                h.has_more = true;
-                h.prepared.clear();
-                self.stick_history(chat_id);
+                self.initial_chat_position = None;
+                let (count, target_ix, target_id) = {
+                    let h = self.histories.entry(chat_id).or_default();
+                    h.messages = messages;
+                    h.loading = false;
+                    h.error = None;
+                    h.has_more = true;
+                    h.prepared.clear();
+                    let target_ix =
+                        jump_target.and_then(|mid| h.messages.iter().position(|m| m.id == mid));
+                    (
+                        h.messages.len(),
+                        target_ix,
+                        target_ix.map(|ix| h.messages[ix].id),
+                    )
+                };
+                if jump_target.is_some() {
+                    self.retry_failed_images(chat_id);
+                    self.history_list.reset(count);
+                    self.history_for = Some(chat_id);
+                    self.history_list.set_follow_mode(FollowMode::Normal);
+                    if let (Some(ix), Some(mid)) = (target_ix, target_id) {
+                        self.history_list.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(0.),
+                        });
+                        self.flash_message(chat_id, mid, cx);
+                    }
+                    self.cancel_pending_read();
+                    self.invalidate_read_check();
+                } else {
+                    self.stick_history(chat_id);
+                }
             }
             UiEvent::Members { chat_id, members } => {
                 self.members = members;
@@ -2142,6 +2829,8 @@ impl AppView {
             let mut row = chats.remove(pos);
             row.preview = message.preview();
             row.preview_thumb = message.preview_thumb();
+            row.preview_kind = message.preview_kind();
+            row.preview_dur = message.preview_dur();
             row.preview_sender = if row.kind == ChatKind::Group {
                 if message.out {
                     "Вы".to_string()
@@ -2746,14 +3435,7 @@ impl AppView {
         info: &messages::ReactionInfo,
         known_yours: bool,
     ) {
-        let found = {
-            let Some(row) = self
-                .histories
-                .get_mut(&chat_id)
-                .and_then(|h| h.messages.iter_mut().find(|m| m.id == message_id))
-            else {
-                return;
-            };
+        let update_row = |row: &mut MessageRow| {
             let kept = row
                 .reactions
                 .iter()
@@ -2765,11 +3447,30 @@ impl AppView {
                 kept.as_deref()
             };
             row.reactions = reaction_counts(info, yours);
-            true
         };
-        if found {
+        let mut in_history = false;
+        if let Some(row) = self
+            .histories
+            .get_mut(&chat_id)
+            .and_then(|h| h.messages.iter_mut().find(|m| m.id == message_id))
+        {
+            update_row(row);
+            in_history = true;
+        }
+        let mut in_comments = false;
+        if let Some(row) = self
+            .comments
+            .as_mut()
+            .filter(|p| p.chat_id == chat_id)
+            .and_then(|p| p.rows.iter_mut().find(|r| r.id == message_id))
+        {
+            update_row(row);
+            in_comments = true;
+        }
+        if in_history {
             self.remeasure_id(chat_id, message_id);
         }
+        let _ = in_comments || in_history;
     }
 
     /// The plate we show for a chat: the server's list, or the usual emoji.
@@ -2786,6 +3487,40 @@ impl AppView {
     }
 
     fn toggle_reaction(&mut self, chat_id: i64, message_id: i64, emoji: &str) {
+        let comment_post = self
+            .comments
+            .as_ref()
+            .filter(|p| p.chat_id == chat_id)
+            .and_then(|p| {
+                p.rows
+                    .iter()
+                    .position(|r| r.id == message_id)
+                    .map(|pos| (p.post_id, pos))
+            });
+        if let Some((post_id, pos)) = comment_post {
+            let removing = if let Some(p) = self.comments.as_mut() {
+                toggle_reaction_chips(&mut p.rows[pos], emoji)
+            } else {
+                false
+            };
+            let command = if removing {
+                UiCommand::CancelReaction {
+                    chat_id,
+                    message_id,
+                    post_id: Some(post_id),
+                }
+            } else {
+                UiCommand::React {
+                    chat_id,
+                    message_id,
+                    emoji: emoji.to_string(),
+                    post_id: Some(post_id),
+                }
+            };
+            let _ = self.commands.send(command);
+            self.reaction_picker = None;
+            return;
+        }
         let Some(row) = self
             .histories
             .get_mut(&chat_id)
@@ -2793,34 +3528,19 @@ impl AppView {
         else {
             return;
         };
-        let removing = row.reactions.iter().any(|r| r.mine && r.emoji == emoji);
-        if let Some(prev) = row.reactions.iter_mut().find(|r| r.mine) {
-            prev.mine = false;
-            prev.count -= 1;
-        }
-        row.reactions.retain(|r| r.count > 0);
-        if !removing {
-            if let Some(chip) = row.reactions.iter_mut().find(|r| r.emoji == emoji) {
-                chip.count += 1;
-                chip.mine = true;
-            } else {
-                row.reactions.push(ReactionCount {
-                    emoji: emoji.to_string(),
-                    count: 1,
-                    mine: true,
-                });
-            }
-        }
+        let removing = toggle_reaction_chips(row, emoji);
         let command = if removing {
             UiCommand::CancelReaction {
                 chat_id,
                 message_id,
+                post_id: None,
             }
         } else {
             UiCommand::React {
                 chat_id,
                 message_id,
                 emoji: emoji.to_string(),
+                post_id: None,
             }
         };
         let _ = self.commands.send(command);
@@ -4061,8 +4781,17 @@ impl AppView {
         cx.notify();
     }
 
-    /// Open a server hit: reload a history page ending at its message time.
-    fn open_search_hit(
+    /// Hide the pinned bar for this client only: no unpin request is sent, so
+    /// closing a pin in someone else's channel never fails or notifies anyone.
+    fn dismiss_pinned(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        tracing::debug!(target: "ui", chat = chat_id, message = message_id, "dismiss pinned bar locally");
+        self.dismissed_pins.insert(chat_id, message_id);
+        cx.notify();
+    }
+
+    /// Jump to the pinned message: scroll straight to it when already loaded,
+    /// otherwise fetch a window around its time without extra toast noise.
+    fn open_pinned_message(
         &mut self,
         chat_id: i64,
         time: i64,
@@ -4070,16 +4799,32 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.search_open = false;
-        self.flash_message(chat_id, message_id, cx);
-        if time > 0 {
-            if self
+        let loaded = self
+            .histories
+            .get(&chat_id)
+            .is_some_and(|h| h.messages.iter().any(|m| m.id == message_id));
+        tracing::debug!(target: "ui", chat = chat_id, message = message_id, loaded, "open pinned message");
+        let loaded_ix = self
+            .histories
+            .get(&chat_id)
+            .and_then(|h| h.messages.iter().position(|m| m.id == message_id));
+        if let Some(ix) = loaded_ix {
+            self.open_chat(chat_id, cx);
+            self.initial_chat_position = None;
+            self.history_list.set_follow_mode(FollowMode::Normal);
+            self.history_list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            self.cancel_pending_read();
+            self.invalidate_read_check();
+            self.flash_message(chat_id, message_id, cx);
+        } else if time > 0 {
+            self.pending_jump_message = Some((chat_id, message_id));
+            self.flash_message(chat_id, message_id, cx);
+            let _ = self
                 .commands
-                .send(UiCommand::JumpToMessage { chat_id, time })
-                .is_ok()
-                && matches!(self.screen, Screen::Main { .. })
-            {
-                self.show_toast("Открывается…".into(), cx);
-            }
+                .send(UiCommand::JumpToMessage { chat_id, time });
         } else {
             self.open_search_message(chat_id, message_id, cx);
         }
@@ -4376,13 +5121,15 @@ impl AppView {
         if let Some(row) = loaded {
             self.history_list.scroll_to_reveal_item(row);
         } else if hit.message.time > 0
-            && self
-                .commands
-                .send(UiCommand::JumpToMessage {
-                    chat_id,
-                    time: hit.message.time,
-                })
-                .is_ok()
+            && {
+                self.pending_jump_message = Some((chat_id, message_id));
+                self.commands
+                    .send(UiCommand::JumpToMessage {
+                        chat_id,
+                        time: hit.message.time,
+                    })
+                    .is_ok()
+            }
             && matches!(self.screen, Screen::Main { .. })
         {
             self.show_toast("Открывается…".into(), cx);
@@ -4526,13 +5273,54 @@ impl AppView {
         row
     }
 
+    /// Save the composer's current text as the draft of the selected chat.
+    fn stash_composer_draft(&mut self, cx: &mut Context<Self>) {
+        let chat_id = match &self.screen {
+            Screen::Main {
+                selected: Some(id), ..
+            } => *id,
+            _ => return,
+        };
+        let text = self.composer.read(cx).value().to_string();
+        if text.is_empty() {
+            self.composer_drafts.remove(&chat_id);
+        } else {
+            self.composer_drafts.insert(chat_id, text);
+        }
+    }
+
+    /// Stash the outgoing chat's draft and queue the target chat's draft for restore.
+    fn queue_draft_switch(&mut self, to_chat: i64, cx: &mut Context<Self>) {
+        self.stash_composer_draft(cx);
+        self.pending_composer_set = Some(
+            self.composer_drafts
+                .get(&to_chat)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        self.animoji_picks.clear();
+    }
+
     fn open_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
         tracing::debug!(target: "ui", chat = chat_id, "open chat");
         let current = match &self.screen {
             Screen::Main { selected, .. } => *selected,
             _ => None,
         };
+        let needs_position = current != Some(chat_id) || self.history_for != Some(chat_id);
+        if needs_position {
+            let unread = match &self.screen {
+                Screen::Main { chats, .. } => chats
+                    .iter()
+                    .find(|c| c.id == chat_id)
+                    .map(|c| c.unread)
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            self.initial_chat_position = Some(InitialChatPosition { chat_id, unread });
+        }
         if current != Some(chat_id) {
+            self.queue_draft_switch(chat_id, cx);
             self.compose = None;
             self.emoji_open = false;
             self.picker_stickers = false;
@@ -4557,14 +5345,13 @@ impl AppView {
         else {
             return;
         };
-        if self.read_paused_for == Some(chat_id) {
+        if current != Some(chat_id) && self.read_paused_for == Some(chat_id) {
             self.read_paused_for = None;
         }
         *selected = Some(chat_id);
         self.section = Section::Chats;
-        if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
-            row.unread = 0;
-        }
+        // Unread count stays until bubbles are actually shown and marked read;
+        // server answers to MarkRead / mark pushes update it progressively.
         let kind = chats.iter().find(|c| c.id == chat_id).map(|c| c.kind);
         if self.page == ChatPage::Info
             && matches!(kind, Some(ChatKind::Group | ChatKind::Channel))
@@ -4595,9 +5382,11 @@ impl AppView {
             self.history_for = Some(chat_id);
             self.cancel_pending_read();
         }
-        self.history_list.set_follow_mode(FollowMode::Tail);
-        // The read mark is sent by the visibility check after the transcript is
-        // laid out and the newest bubble has been visible for the debounce.
+        // Stop tail-following right away while an initial first-unread position is pending.
+        if self.initial_chat_position.is_some() {
+            self.history_list.set_follow_mode(FollowMode::Normal);
+        }
+        self.try_apply_initial_position(chat_id);
         self.invalidate_read_check();
         cx.notify();
     }
@@ -4615,11 +5404,20 @@ impl AppView {
 
     /// Show the newest loaded message as the chat's preview (after an edit or a delete).
     fn refresh_preview(&mut self, chat_id: i64) {
-        let Some((preview, preview_thumb, sender, out)) = self
+        let Some((preview, preview_thumb, pkind, pdur, sender, out)) = self
             .histories
             .get(&chat_id)
             .and_then(|h| h.messages.last())
-            .map(|m| (m.preview(), m.preview_thumb(), m.sender.clone(), m.out))
+            .map(|m| {
+                (
+                    m.preview(),
+                    m.preview_thumb(),
+                    m.preview_kind(),
+                    m.preview_dur(),
+                    m.sender.clone(),
+                    m.out,
+                )
+            })
         else {
             return;
         };
@@ -4628,6 +5426,8 @@ impl AppView {
         {
             row.preview = preview;
             row.preview_thumb = preview_thumb;
+            row.preview_kind = pkind;
+            row.preview_dur = pdur;
             if row.kind == ChatKind::Group {
                 let title = row.title.clone();
                 row.preview_sender = if out {
@@ -4653,10 +5453,19 @@ impl AppView {
         else {
             return;
         };
+        let text = self.composer.read(cx).value().to_string();
+        if text.is_empty() {
+            self.composer_drafts.remove(&chat_id);
+        } else {
+            self.composer_drafts.insert(chat_id, text.clone());
+        }
+        if self.suppress_next_typing {
+            self.suppress_next_typing = false;
+            return;
+        }
         if !self.chat_writable(chat_id) {
             return;
         }
-        let text = self.composer.read(cx).value().to_string();
         self.animoji_picks = max_core::assets::claim_animoji(&text, &self.animoji_picks);
         if text.trim().is_empty() {
             return;
@@ -4717,6 +5526,9 @@ impl AppView {
             SettingsPage::Devices => self.open_account(cx),
             SettingsPage::Data => {
                 let _ = self.commands.send(UiCommand::CacheStats);
+            }
+            SettingsPage::Security => {
+                let _ = self.commands.send(UiCommand::LoadSecuritySettings);
             }
             _ => {}
         }
@@ -5491,67 +6303,876 @@ impl AppView {
         )
     }
 
-    /// Security notes; the actual password/2FA settings live in the official client.
-    fn render_security(&self, cx: &mut Context<Self>) -> Div {
-        let ui = self.ui;
+    fn sec_card(rows: Vec<AnyElement>, cx: &App) -> AnyElement {
+        let border = cx.theme().border;
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(14.))
+            .bg(cx.theme().background)
+            .overflow_hidden();
+        for (i, row) in rows.into_iter().enumerate() {
+            if i > 0 {
+                card = card.child(div().h(px(1.)).mx_4().bg(border.opacity(0.6)));
+            }
+            card = card.child(row);
+        }
+        card.into_any_element()
+    }
+
+    fn sec_nav_row(
+        spec: SecRowSpec,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let SecRowSpec {
+            id,
+            icon,
+            label,
+            subtitle,
+            value,
+            warn_badge,
+        } = spec;
         let muted = cx.theme().muted_foreground;
-        let line = |text: &str| {
+        let fg = cx.theme().foreground;
+        let hover = fg.opacity(0.05);
+        div()
+            .id(id)
+            .w_full()
+            .px(px(16.))
+            .py(px(12.))
+            .cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .when_some(icon, |this, icon| {
+                        this.child(Icon::new(icon).size(px(20.)).text_color(muted))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().text_color(fg).child(label))
+                            .when_some(subtitle, |this, st| {
+                                this.child(div().text_xs().text_color(muted).child(st))
+                            }),
+                    )
+                    .when_some(value, |this, val| {
+                        this.child(div().text_sm().text_color(muted).child(val))
+                    })
+                    .when(warn_badge, |this| {
+                        this.child(
+                            div()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(cx.theme().danger)
+                                .text_color(gpui_kit::white())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .child("!"),
+                        )
+                    })
+                    .child(
+                        Icon::new(Lucide::ChevronRight)
+                            .size(px(18.))
+                            .text_color(muted),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn clear_security_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.sec_pass_old,
+            &self.sec_pass_new,
+            &self.sec_pass_repeat,
+            &self.sec_pass_hint,
+            &self.sec_email,
+            &self.sec_email_code,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn open_two_factor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.security_focus.focus(window, cx);
+        self.clear_security_inputs(window, cx);
+        self.security_dialog = Some(SecurityDialog::TwoFactor);
+        self.two_factor_tab = TwoFactorTab::Change;
+        self.security_busy = false;
+        self.security_error = None;
+        self.two_factor_email_step = false;
+        let _ = self.commands.send(UiCommand::LoadSecuritySettings);
+        cx.notify();
+    }
+
+    fn close_security_dialog(&mut self, cx: &mut Context<Self>) {
+        self.security_dialog = None;
+        self.security_busy = false;
+        self.security_error = None;
+        self.two_factor_email_step = false;
+        self.pending_security_input_clear = true;
+        cx.notify();
+    }
+
+    fn submit_two_factor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.security_busy {
+            return;
+        }
+        self.security_error = None;
+        if self.two_factor_email_step {
+            let code = self.sec_email_code.read(cx).value().trim().to_string();
+            if code.is_empty() {
+                self.security_error = Some("Введите код из письма".into());
+            } else {
+                self.security_busy = true;
+                let _ = self.commands.send(UiCommand::Confirm2faEmail { code });
+            }
+            cx.notify();
+            return;
+        }
+        if !self.two_factor_enabled {
+            let password = self.sec_pass_new.read(cx).value().trim().to_string();
+            let repeat = self.sec_pass_repeat.read(cx).value().trim().to_string();
+            let hint = self.sec_pass_hint.read(cx).value().trim().to_string();
+            let email = self.sec_email.read(cx).value().trim().to_string();
+            if password.is_empty() {
+                self.security_error = Some("Введите новый пароль".into());
+            } else if password != repeat {
+                self.security_error = Some("Пароли не совпадают".into());
+            } else if !email.is_empty() && !email.contains('@') {
+                self.security_error = Some("Проверьте адрес почты".into());
+            } else {
+                self.security_busy = true;
+                let _ = self.commands.send(UiCommand::Set2fa {
+                    password,
+                    hint: (!hint.is_empty()).then_some(hint),
+                    email: (!email.is_empty()).then_some(email),
+                });
+            }
+            cx.notify();
+            return;
+        }
+        match self.two_factor_tab {
+            TwoFactorTab::Change => {
+                let old_password = self.sec_pass_old.read(cx).value().to_string();
+                let new_password = self.sec_pass_new.read(cx).value().trim().to_string();
+                let repeat = self.sec_pass_repeat.read(cx).value().trim().to_string();
+                if old_password.is_empty() {
+                    self.security_error = Some("Введите текущий пароль".into());
+                } else if new_password.is_empty() {
+                    self.security_error = Some("Введите новый пароль".into());
+                } else if new_password != repeat {
+                    self.security_error = Some("Новые пароли не совпадают".into());
+                } else {
+                    self.security_busy = true;
+                    let _ = self.commands.send(UiCommand::Change2fa {
+                        old_password,
+                        new_password,
+                    });
+                }
+            }
+            TwoFactorTab::Remove => {
+                let password = self.sec_pass_old.read(cx).value().to_string();
+                if password.is_empty() {
+                    self.security_error = Some("Введите текущий пароль для подтверждения".into());
+                } else {
+                    self.security_busy = true;
+                    let _ = self.commands.send(UiCommand::Remove2fa { password });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn security_input(input: &Entity<InputState>) -> Div {
+        div().w_full().child(Input::new(input))
+    }
+
+    fn security_error_view(&self, cx: &App) -> Option<AnyElement> {
+        self.security_error.as_ref().map(|err| {
+            div()
+                .w_full()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(err.clone())
+                .into_any_element()
+        })
+    }
+
+    fn security_two_factor_body(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let muted = cx.theme().muted_foreground;
+        let busy = self.security_busy;
+        let mut out: Vec<AnyElement> = Vec::new();
+
+        if self.two_factor_email_step {
+            out.push(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Письмо с кодом отправлено. Введите код ниже, чтобы завершить включение пароля.")
+                    .into_any_element(),
+            );
+            out.push(Self::security_input(&self.sec_email_code).into_any_element());
+            if let Some(err) = self.security_error_view(cx) {
+                out.push(err);
+            }
+            out.push(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("sec-2fa-cancel-code")
+                            .ghost()
+                            .label("Назад")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.two_factor_email_step = false;
+                                this.security_error = None;
+                                this.clear_security_inputs(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sec-2fa-confirm-code")
+                            .primary()
+                            .label(if busy {
+                                "Проверка…"
+                            } else {
+                                "Подтвердить и включить"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_two_factor(window, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+            return out;
+        }
+
+        if !self.two_factor_enabled {
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Облачный пароль защищает вход на новых устройствах в дополнение к коду из SMS или QR.")
+                    .into_any_element(),
+            );
+            out.push(Self::security_input(&self.sec_pass_new).into_any_element());
+            out.push(Self::security_input(&self.sec_pass_repeat).into_any_element());
+            out.push(Self::security_input(&self.sec_pass_hint).into_any_element());
+            out.push(Self::security_input(&self.sec_email).into_any_element());
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Если указать почту, сервер отправит на неё код подтверждения перед включением.")
+                    .into_any_element(),
+            );
+            if let Some(err) = self.security_error_view(cx) {
+                out.push(err);
+            }
+            out.push(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("sec-2fa-close")
+                            .ghost()
+                            .label("Отмена")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_security_dialog(cx))),
+                    )
+                    .child(
+                        Button::new("sec-2fa-enable")
+                            .primary()
+                            .label(if busy {
+                                "Сохранение…"
+                            } else {
+                                "Включить"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_two_factor(window, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+            return out;
+        }
+
+        let mut status = "Пароль включён.".to_string();
+        if let Some(h) = &self.two_factor_hint {
+            status.push_str(&format!("\nПодсказка: {h}"));
+        }
+        if let Some(e) = &self.two_factor_email {
+            status.push_str(&format!("\nПочта для восстановления: {e}"));
+        }
+        out.push(
             div()
                 .text_sm()
                 .text_color(muted)
-                .child(text.to_string())
-                .into_any_element()
+                .child(status)
+                .into_any_element(),
+        );
+        let tab = self.two_factor_tab;
+        out.push(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("sec-tab-change")
+                        .outline()
+                        .when(tab == TwoFactorTab::Change, |b| b.primary())
+                        .small()
+                        .label("Сменить пароль")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.two_factor_tab = TwoFactorTab::Change;
+                            this.security_error = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("sec-tab-remove")
+                        .outline()
+                        .when(tab == TwoFactorTab::Remove, |b| b.danger())
+                        .small()
+                        .label("Отключить")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.two_factor_tab = TwoFactorTab::Remove;
+                            this.security_error = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+
+        match tab {
+            TwoFactorTab::Change => {
+                out.push(Self::security_input(&self.sec_pass_old).into_any_element());
+                out.push(Self::security_input(&self.sec_pass_new).into_any_element());
+                out.push(Self::security_input(&self.sec_pass_repeat).into_any_element());
+                if let Some(err) = self.security_error_view(cx) {
+                    out.push(err);
+                }
+                out.push(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            Button::new("sec-2fa-change")
+                                .primary()
+                                .label(if busy {
+                                    "Сохранение…"
+                                } else {
+                                    "Сохранить пароль"
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_two_factor(window, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            TwoFactorTab::Remove => {
+                out.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Введите текущий пароль, чтобы отключить двухфакторную защиту аккаунта.")
+                        .into_any_element(),
+                );
+                out.push(Self::security_input(&self.sec_pass_old).into_any_element());
+                if let Some(err) = self.security_error_view(cx) {
+                    out.push(err);
+                }
+                out.push(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            Button::new("sec-2fa-remove")
+                                .danger()
+                                .label(if busy {
+                                    "Отключение…"
+                                } else {
+                                    "Отключить пароль"
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_two_factor(window, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    fn render_security_overlay(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.security_dialog.as_ref()?;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+
+        let card: AnyElement = match dialog {
+            SecurityDialog::PrivacyChoice(field) => {
+                let field = *field;
+                let current = field.current_label(&self.user_settings);
+                let mut list = v_flex().w_full().gap_1();
+                for (i, (label, patch)) in field.choices().into_iter().enumerate() {
+                    let selected = current == label;
+                    let patch_for_click = patch.clone();
+                    list = list.child(
+                        div()
+                            .id(("sec-privacy-opt", i as u64))
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(gpui_kit::black().opacity(0.05)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                patch_for_click.apply_to(&mut this.user_settings);
+                                let patch_to_send = patch_for_click.clone();
+                                let _ = this.commands.send(UiCommand::SetPrivacy {
+                                    patch: patch_to_send,
+                                });
+                                this.close_security_dialog(cx);
+                            }))
+                            .child(div().text_sm().child(label.to_string()))
+                            .child(if selected {
+                                Icon::new(Lucide::Check)
+                                    .size(px(18.))
+                                    .text_color(cx.theme().primary)
+                                    .into_any_element()
+                            } else {
+                                div().w(px(18.)).into_any_element()
+                            }),
+                    );
+                }
+                v_flex()
+                    .id("security-privacy-dialog")
+                    .w(px(400.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_lg().font_semibold().child(field.label()))
+                    .child(list)
+                    .into_any_element()
+            }
+            SecurityDialog::FamilyProtection => {
+                let status = crate::format::family_protection_label(
+                    self.user_settings.family_protection.as_deref(),
+                );
+                v_flex()
+                    .id("security-family-dialog")
+                    .w(px(440.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_lg().font_semibold().child("Семейная защита"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("Текущий статус на аккаунте: {status}.")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Семейная защита подключает родительский контроль и управление доступом для близких. Включение, приглашение участников и расписание настраиваются через официальное мобильное приложение или бота семейной защиты — сервер не принимает их переключение с десктопного профиля. Статус здесь обновляется синхронно с сервером."),
+                    )
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            Button::new("security-family-ok")
+                                .primary()
+                                .label("Понятно")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_security_dialog(cx)
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            SecurityDialog::Blacklist => {
+                let mut ids: Vec<i64> = self.blocked_ids.iter().copied().collect();
+                ids.sort_unstable();
+                let mut list = v_flex().w_full().gap_2();
+                if ids.is_empty() {
+                    list = list.child(
+                        div()
+                            .py_6()
+                            .text_center()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Чёрный список пуст"),
+                    );
+                } else {
+                    for id in ids {
+                        let name = self
+                            .contacts
+                            .iter()
+                            .find(|c| c.id == id)
+                            .map(|c| c.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| format!("Пользователь {id}"));
+                        let first = name.chars().next().unwrap_or('?').to_string();
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(34.))
+                                                .h(px(34.))
+                                                .rounded_full()
+                                                .bg(cx.theme().primary.opacity(0.15))
+                                                .text_color(cx.theme().primary)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .child(first),
+                                        )
+                                        .child(div().text_sm().truncate().child(name)),
+                                )
+                                .child(
+                                    Button::new(("unblock-user", id as u64))
+                                        .outline()
+                                        .small()
+                                        .label("Разблокировать")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.security_focus.focus(window, cx);
+                                            let _ =
+                                                this.commands.send(UiCommand::SetContactBlocked {
+                                                    contact_id: id,
+                                                    blocked: false,
+                                                });
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                v_flex()
+                    .id("security-blacklist-dialog")
+                    .w(px(480.))
+                    .max_h(px(540.))
+                    .p_5()
+                    .gap_4()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_lg().font_semibold().child("Чёрный список"))
+                            .child(
+                                Button::new("blacklist-close")
+                                    .ghost()
+                                    .small()
+                                    .label("Закрыть")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_security_dialog(cx)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("blacklist-scroll")
+                            .w_full()
+                            .max_h(px(420.))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .into_any_element()
+            }
+            SecurityDialog::TwoFactor => {
+                let rows = self.security_two_factor_body(cx);
+                v_flex()
+                    .id("security-2fa-dialog")
+                    .w(px(460.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_lg().font_semibold().child("Пароль для входа"))
+                            .child(
+                                Button::new("two-factor-close")
+                                    .ghost()
+                                    .small()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .tooltip("Закрыть")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_security_dialog(cx)
+                                        }),
+                                    )
+                                    .child(Icon::new(Lucide::X).size(px(18.))),
+                            ),
+                    )
+                    .children(rows)
+                    .into_any_element()
+            }
         };
+
+        Some(
+            div()
+                .id("security-dialog-backdrop")
+                .track_focus(&self.security_focus)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::black().opacity(0.38))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        this.close_security_dialog(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_security_dialog(cx);
+                }))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Cloud password (2FA) status row, privacy options, information visibility and blacklist.
+    fn render_security(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let us = &self.user_settings;
+        let two_factor_sub = if self.two_factor_enabled {
+            "Включён".to_string()
+        } else {
+            "Отключён".to_string()
+        };
+        let safe_mode = us.safe_mode.unwrap_or(false);
+        let family_sub = crate::format::family_protection_label(us.family_protection.as_deref());
+
+        let card_pass = Self::sec_card(
+            vec![Self::sec_nav_row(
+                SecRowSpec {
+                    id: "sec-2fa",
+                    icon: Some(Lucide::KeyRound),
+                    label: "Пароль для входа",
+                    subtitle: Some(two_factor_sub),
+                    value: None,
+                    warn_badge: !self.two_factor_enabled,
+                },
+                cx,
+                |this, window, cx| this.open_two_factor_dialog(window, cx),
+            )],
+            cx,
+        );
+        let card_family = Self::sec_card(
+            vec![Self::sec_nav_row(
+                SecRowSpec {
+                    id: "sec-family",
+                    icon: Some(Lucide::ShieldCheck),
+                    label: "Семейная защита",
+                    subtitle: Some(family_sub),
+                    value: None,
+                    warn_badge: false,
+                },
+                cx,
+                |this, window, cx| {
+                    this.security_focus.focus(window, cx);
+                    this.security_dialog = Some(SecurityDialog::FamilyProtection);
+                    cx.notify();
+                },
+            )],
+            cx,
+        );
+
+        // Grouped main privacy card: safe mode switch + 4 access settings with dividers.
+        let safe_mode_row = h_flex()
+            .w_full()
+            .px(px(16.))
+            .py(px(10.))
+            .items_center()
+            .gap_3()
+            .child(Icon::new(Lucide::Lock).size(px(20.)).text_color(muted))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().font_medium().child("Безопасный режим"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Доступно только в мобильном приложении"),
+                    ),
+            )
+            .child(
+                Switch::new("security-safe-mode")
+                    .checked(safe_mode)
+                    .disabled(true)
+                    .on_click(|_, _, _| {}),
+            )
+            .into_any_element();
+        let privacy_row = |field: PrivacyField, id: &'static str, cx: &mut Context<Self>| {
+            let value = field.current_label(&self.user_settings);
+            Self::sec_nav_row(
+                SecRowSpec {
+                    id,
+                    icon: None,
+                    label: field.label(),
+                    subtitle: None,
+                    value: Some(value),
+                    warn_badge: false,
+                },
+                cx,
+                move |this, window, cx| {
+                    this.security_focus.focus(window, cx);
+                    this.security_dialog = Some(SecurityDialog::PrivacyChoice(field));
+                    cx.notify();
+                },
+            )
+        };
+        let card_privacy = Self::sec_card(
+            vec![
+                safe_mode_row,
+                privacy_row(PrivacyField::SearchByPhone, "sec-p-phone-search", cx),
+                privacy_row(PrivacyField::IncomingCall, "sec-p-call", cx),
+                privacy_row(PrivacyField::ChatsInvite, "sec-p-invite", cx),
+                privacy_row(PrivacyField::ContentLevel, "sec-p-content", cx),
+            ],
+            cx,
+        );
+
+        let info_card = v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(muted)
+                    .child("Информация"),
+            )
+            .child(Self::sec_card(
+                vec![
+                    privacy_row(PrivacyField::OnlineStatus, "sec-p-online", cx),
+                    privacy_row(PrivacyField::PhoneNumber, "sec-p-number", cx),
+                ],
+                cx,
+            ));
+
+        let card_blacklist = Self::sec_card(
+            vec![Self::sec_nav_row(
+                SecRowSpec {
+                    id: "sec-blacklist",
+                    icon: None,
+                    label: "Чёрный список",
+                    subtitle: Some(
+                        "Список тех, кто не может вам писать, звонить и добавлять в чаты".into(),
+                    ),
+                    value: None,
+                    warn_badge: false,
+                },
+                cx,
+                |this, window, cx| {
+                    this.security_focus.focus(window, cx);
+                    this.security_dialog = Some(SecurityDialog::Blacklist);
+                    let _ = this.commands.send(UiCommand::LoadBlocked);
+                    cx.notify();
+                },
+            )],
+            cx,
+        );
+
         Self::page(
             "security",
             SettingsPage::Security.title(),
             vec![
+                card_pass.into_any_element(),
+                card_family,
+                card_privacy,
+                info_card.into_any_element(),
+                card_blacklist,
                 Self::group(
-                    "Приватность и присутствие",
+                    "На этом устройстве",
                     vec![
                         Self::setting_switch(
                             "ghost-mode",
                             "Режим призрака",
                             "Не передавать статус «онлайн», не ставить отметки о прочтении и не слать «печатает…»",
-                            ui.ghost,
+                            self.ui.ghost,
                             true,
                             |ui, on| ui.ghost = on,
                             cx,
                         ),
-                        line(
-                            "Блокировка идёт на клиенте: фоновые сетевые сигналы не уходят даже при просмотре открытого чата. Сообщения и реакции, которые вы отправляете сами, видны собеседнику как обычно.",
-                        ),
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Блокировка идёт на клиенте: фоновые сетевые сигналы не уходят даже при просмотре открытого чата. Настройки приватности выше синхронизируются с сервером MAX.").into_any_element(),
+                        h_flex().child(
+                            Button::new("security-devices")
+                                .outline()
+                                .small()
+                                .label("Активные устройства")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings_page(SettingsPage::Devices, window, cx)
+                                })),
+                        )
+                        .into_any_element(),
                     ],
-                    cx,
-                ),
-                Self::group(
-                    "Защита аккаунта",
-                    vec![
-                        line(
-                            "Пароль и двухфакторная защита настраиваются в официальном клиенте MAX.",
-                        ),
-                        line(
-                            "Выход из всех сеансов и завершение других устройств — в разделе «Устройства».",
-                        ),
-                        h_flex()
-                            .child(
-                                Button::new("security-devices")
-                                    .outline()
-                                    .small()
-                                    .label("Открыть устройства")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings_page(SettingsPage::Devices, window, cx)
-                                    })),
-                            )
-                            .into_any_element(),
-                    ],
-                    cx,
-                ),
-                Self::group(
-                    "Данные",
-                    vec![line(
-                        "Ключ базы и токен входа хранятся в системном хранилище (Диспетчер учётных данных Windows или Secret Service на Linux).",
-                    )],
                     cx,
                 ),
             ],
@@ -5807,33 +7428,85 @@ impl AppView {
         self.read_gen = self.read_gen.wrapping_add(1);
     }
 
-    /// The newest incoming message that is visible enough to count as read.
-    fn visible_read_candidate(&self, chat_id: i64) -> Option<ReadPoint> {
-        let history = self.histories.get(&chat_id)?;
+    /// Apply the pending initial position of a freshly opened transcript once its
+    /// rows exist. Returns `true` when the position was applied during this call.
+    fn try_apply_initial_position(&mut self, chat_id: i64) -> bool {
+        let Some(pending) = self.initial_chat_position else {
+            return false;
+        };
+        if pending.chat_id != chat_id || self.history_for != Some(chat_id) {
+            return false;
+        }
+        let count = self
+            .histories
+            .get(&chat_id)
+            .map(|h| h.messages.len())
+            .unwrap_or(0);
+        if count == 0 {
+            if pending.unread <= 0 {
+                self.initial_chat_position = None;
+                self.history_list.set_follow_mode(FollowMode::Tail);
+            }
+            return false;
+        }
+        self.initial_chat_position = None;
+        self.cancel_pending_read();
+        if pending.unread > 0 {
+            let ix = self
+                .histories
+                .get(&chat_id)
+                .map(|h| read_marks::first_unread_index(&h.messages, pending.unread))
+                .unwrap_or(0);
+            // Normal mode: the list must not pull itself to the bottom on layout.
+            self.history_list.set_follow_mode(FollowMode::Normal);
+            self.history_list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+        } else {
+            self.history_list.set_follow_mode(FollowMode::Tail);
+        }
+        self.read_bounds_retry = 0;
+        self.invalidate_read_check();
+        true
+    }
+
+    /// Newest incoming message visible enough to count as read, and whether some
+    /// visible rows still lack measured bounds (worth a bounded frame retry).
+    fn visible_read_candidate(&self, chat_id: i64) -> (Option<ReadPoint>, bool) {
+        let Some(history) = self.histories.get(&chat_id) else {
+            return (None, false);
+        };
         let count = history.messages.len().min(self.history_list.item_count());
         if count == 0 {
-            return None;
+            return (None, false);
         }
-        // At the tail the newest incoming message counts even if a tall bubble
-        // fills more than the viewport.
+        // At the tail the newest incoming message counts; messages below it are none.
         if self.history_list.is_following_tail() {
-            return read_marks::newest_in_tail(&history.messages[..count]);
+            return (
+                read_marks::newest_in_tail(&history.messages[..count]),
+                false,
+            );
         }
         let viewport = self.history_list.viewport_bounds();
         let (view_top, view_bottom) = (f32::from(viewport.top()), f32::from(viewport.bottom()));
         if view_bottom <= view_top {
-            return None;
+            return (None, false);
         }
         let top = self.history_list.logical_scroll_top().item_ix.min(count);
         let mut rows = Vec::new();
+        let mut missing_bounds = false;
         for ix in top..count {
             let Some(bounds) = self.history_list.bounds_for_item(ix) else {
+                // Rows in the list overdraw window can still be unmeasured on the
+                // first frame after a jump; retry a few frames rather than giving up.
+                missing_bounds = true;
                 break;
             };
             if bounds.top() >= viewport.bottom() {
                 break;
             }
-            let fraction = read_marks::visible_fraction(
+            let fraction = read_marks::effective_fraction(
                 f32::from(bounds.top()),
                 f32::from(bounds.size.height),
                 view_top,
@@ -5841,7 +7514,10 @@ impl AppView {
             );
             rows.push((ix, fraction));
         }
-        read_marks::newest_visible(&history.messages[..count], rows)
+        (
+            read_marks::newest_visible(&history.messages[..count], rows),
+            missing_bounds,
+        )
     }
 
     /// Runs after a frame is laid out: propose the newest visible bubble as the
@@ -5853,9 +7529,28 @@ impl AppView {
         let Some(chat_id) = self.shown_chat() else {
             return;
         };
-        let Some(candidate) = self.visible_read_candidate(chat_id) else {
+        // Never mark anything until the open chat reached its initial position.
+        if self
+            .initial_chat_position
+            .as_ref()
+            .is_some_and(|p| p.chat_id == chat_id)
+        {
+            return;
+        }
+        let (candidate, missing_bounds) = self.visible_read_candidate(chat_id);
+        let Some(candidate) = candidate else {
+            if missing_bounds && self.read_bounds_retry < 5 {
+                self.read_bounds_retry += 1;
+                self.invalidate_read_check();
+            }
             return;
         };
+        if missing_bounds && self.read_bounds_retry < 5 {
+            self.read_bounds_retry += 1;
+            self.invalidate_read_check();
+        } else {
+            self.read_bounds_retry = 0;
+        }
         let Some(history) = self.histories.get(&chat_id) else {
             return;
         };
@@ -5896,7 +7591,12 @@ impl AppView {
             return;
         }
         self.read_pending = None;
-        if self.shown_chat() != Some(chat_id) {
+        if self.shown_chat() != Some(chat_id)
+            || self
+                .initial_chat_position
+                .as_ref()
+                .is_some_and(|p| p.chat_id == chat_id)
+        {
             return;
         }
         let Some(history) = self.histories.get_mut(&chat_id) else {
@@ -6437,20 +8137,50 @@ impl AppView {
         let thumb_failed = matches!(thumb_state, Some(ImageState::Failed));
         let show_thumb =
             thumb.is_some() || (!is_typing && row.preview_thumb.is_some() && !thumb_failed);
-        let show_text = !show_thumb;
+        let preview_icon = if is_typing {
+            None
+        } else {
+            preview_kind_icon(row.preview_kind)
+        };
         let sender = row.preview_sender.as_str();
         let preview_text = if let Some(t) = typing {
             t
-        } else if show_text {
-            match (sender.is_empty(), row.preview.is_empty()) {
-                (true, _) => row.preview.clone(),
-                (false, true) => sender.to_string(),
-                (false, false) => format!("{sender}: {}", row.preview),
-            }
         } else {
-            sender.to_string()
+            let mut body = row.preview.clone();
+            if row.preview_kind == PreviewKind::Voice && row.preview_dur > 0 {
+                body = format!("{body} · {}", media_duration(row.preview_dur));
+            }
+            match (sender.is_empty(), body.is_empty()) {
+                (true, _) => body,
+                (false, true) => sender.to_string(),
+                (false, false) => format!("{sender}: {body}"),
+            }
         };
-        let show_preview_line = show_text || !sender.is_empty();
+        let show_preview_line = !preview_text.is_empty() || preview_icon.is_some();
+        let preview_color = if is_typing {
+            palette::link(cx.theme().is_dark())
+        } else {
+            muted
+        };
+        let thumb_inner = match thumb.clone() {
+            Some(image) => img(image)
+                .size(px(40.))
+                .rounded(px(8.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => h_flex()
+                .size(px(40.))
+                .rounded(px(8.))
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().muted)
+                .child(
+                    Icon::new(Lucide::Image)
+                        .size(px(16.))
+                        .text_color(muted.opacity(0.6)),
+                )
+                .into_any_element(),
+        };
         h_flex()
             .id(("chat", u64::from_ne_bytes(id.to_ne_bytes())))
             .w_full()
@@ -6519,35 +8249,66 @@ impl AppView {
                             .min_w_0()
                             .gap_2()
                             .items_center()
-                            .when(show_thumb, |this| {
-                                this.child(match thumb.clone() {
-                                    Some(image) => img(image)
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .rounded(px(6.))
-                                        .object_fit(ObjectFit::Cover)
-                                        .into_any_element(),
-                                    None => div()
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .rounded(px(6.))
-                                        .bg(cx.theme().muted)
-                                        .into_any_element(),
-                                })
-                            })
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_sm()
-                                    .text_color(if is_typing {
-                                        palette::link(cx.theme().is_dark())
-                                    } else {
-                                        muted
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when_some(preview_icon, |this, icon| {
+                                        this.child(
+                                            Icon::new(icon)
+                                                .size(px(15.))
+                                                .flex_shrink_0()
+                                                .text_color(preview_color),
+                                        )
                                     })
-                                    .line_clamp(2)
-                                    .when(show_preview_line, |this| this.child(preview_text)),
+                                    .when(show_preview_line, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .text_color(preview_color)
+                                                .truncate()
+                                                .child(preview_text),
+                                        )
+                                    }),
                             )
+                            .when(show_thumb, |this| {
+                                this.child(
+                                    div()
+                                        .relative()
+                                        .size(px(40.))
+                                        .flex_shrink_0()
+                                        .rounded(px(8.))
+                                        .overflow_hidden()
+                                        .child(thumb_inner)
+                                        .when(row.preview_kind == PreviewKind::Video, |this| {
+                                            this.child(
+                                                h_flex()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .size(px(20.))
+                                                            .rounded_full()
+                                                            .bg(gpui_kit::black().opacity(0.45))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                Icon::new(Lucide::Play)
+                                                                    .size(px(12.))
+                                                                    .text_color(gpui_kit::white()),
+                                                            ),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                            })
                             .when_some(unread_badge_label(row.unread), |this, label| {
                                 let is_muted = row.muted;
                                 let dark = cx.theme().is_dark();
@@ -6967,9 +8728,11 @@ impl AppView {
         bars
     }
 
-    /// Time, "edited", delivery tick and status for the bottom-right corner of a bubble.
+    /// Optional channel view count, time, "edited", delivery tick and status at the
+    /// bottom-right corner of a bubble. Views are passed only for channel posts.
     fn bubble_meta(
         m: &MessageRow,
+        views: Option<i32>,
         read: bool,
         status: &str,
         dark: bool,
@@ -6982,6 +8745,20 @@ impl AppView {
             .h(px(16.))
             .items_center()
             .gap_1()
+            .when_some(views, |this, views| {
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(Icon::new(Lucide::Eye).size(px(14.)).text_color(muted))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(crate::format::compact_views(views)),
+                        ),
+                )
+            })
             .child(div().text_xs().text_color(muted).child(format!(
                 "{}{}",
                 if m.edited { "изменено · " } else { "" },
@@ -7779,6 +9556,11 @@ impl AppView {
             .collect();
         let index = photos.iter().position(|p| p.url == url).unwrap_or(0);
         self.viewer_gen = self.viewer_gen.wrapping_add(1);
+        // Explicit click retries a failed load; an unloaded image is queued now.
+        if matches!(self.images.get(url), Some(ImageState::Failed) | None) {
+            self.images.remove(url);
+            self.request_images(vec![url.to_string()]);
+        }
         self.viewer = Some(Viewer::new(photos, index));
         self.menu_row = None;
         self.viewer_focus.focus(window, cx);
@@ -8251,6 +10033,16 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        // Paging to a photo we have not fetched yet starts its load once (None -> Loading).
+        if let Some(next_url) = self
+            .viewer
+            .as_ref()
+            .and_then(|v| v.current())
+            .map(|p| p.url.clone())
+            .filter(|u| !self.images.contains_key(u))
+        {
+            self.request_images(vec![next_url]);
+        }
         let frame = self.viewer_frame(window, cx);
         let viewport = window.viewport_size();
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -8291,6 +10083,11 @@ impl AppView {
         let inside = move |x: f32, y: f32| {
             x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
         };
+        let loading = self
+            .viewer
+            .as_ref()
+            .and_then(|v| v.current())
+            .is_some_and(|p| matches!(self.images.get(&p.url), None | Some(ImageState::Loading)));
         let photo = match frame {
             Some(frame) => img(frame)
                 .absolute()
@@ -8306,7 +10103,11 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .text_color(dim)
-                .child("Фото не загрузилось")
+                .child(if loading {
+                    "Загрузка фото…"
+                } else {
+                    "Фото не загрузилось"
+                })
                 .into_any_element(),
         };
         let arrow = |id: &'static str, icon: Lucide, by: isize, cx: &mut Context<Self>| {
@@ -8788,13 +10589,10 @@ impl AppView {
             .zip(&layout.cells)
             .enumerate()
             .map(|(i, (a, c))| {
-                // A loaded photo opens the full-screen viewer.
+                // Clicking a photo cell opens the viewer even while the thumbnail is loading;
+                // `open_viewer` makes sure the image bytes are being fetched.
                 let photo_url = match a {
-                    Attachment::Photo { url, .. }
-                        if matches!(self.images.get(url), Some(ImageState::Ready(_))) =>
-                    {
-                        Some(url.clone())
-                    }
+                    Attachment::Photo { url, .. } => Some(url.clone()),
                     _ => None,
                 };
                 let video = match a {
@@ -8919,6 +10717,515 @@ impl AppView {
     /// Fill, text and the dimmer time colour of a message bubble.
     ///
     /// Own messages keep MAX's blue in both themes; see [`palette`].
+    /// Batch-request channel view counters and comment counts for visible post rows once.
+    fn prefetch_post_meta(&mut self, chat_id: i64, ix: usize) {
+        let comments_enabled = match &self.screen {
+            Screen::Main { chats, .. } => chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .is_some_and(|c| c.kind == ChatKind::Channel && c.comments_enabled),
+            _ => false,
+        };
+        let is_channel = match &self.screen {
+            Screen::Main { chats, .. } => chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .is_some_and(|c| c.kind == ChatKind::Channel),
+            _ => false,
+        };
+        if !is_channel {
+            return;
+        }
+        let (stats_ids, comments_ids) = {
+            let Some(history) = self.histories.get_mut(&chat_id) else {
+                return;
+            };
+            let len = history.messages.len();
+            if len == 0 {
+                return;
+            }
+            let start = ix.saturating_sub(MEDIA_PREFETCH_ROWS);
+            let end = (ix + MEDIA_PREFETCH_ROWS + 1).min(len);
+            let mut stats_ids = Vec::new();
+            let mut comments_ids = Vec::new();
+            for m in &history.messages[start..end] {
+                if m.id == 0 || m.delivery != Delivery::Sent {
+                    continue;
+                }
+                let key = row_key(m);
+                if history.post_meta_prepared.contains(&key) {
+                    continue;
+                }
+                history.post_meta_prepared.insert(key);
+                stats_ids.push(m.id);
+                if comments_enabled || m.comments_count.is_some() {
+                    comments_ids.push(m.id);
+                }
+            }
+            (stats_ids, comments_ids)
+        };
+        if !stats_ids.is_empty() {
+            let _ = self.commands.send(UiCommand::LoadPostStats {
+                chat_id,
+                message_ids: stats_ids,
+            });
+        }
+        if !comments_ids.is_empty() {
+            let _ = self.commands.send(UiCommand::LoadCommentsInfo {
+                chat_id,
+                post_ids: comments_ids,
+            });
+        }
+    }
+
+    /// Open the comments overlay for a channel post and ask for its first page.
+    fn open_comments(
+        &mut self,
+        chat_id: i64,
+        post_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = match &self.screen {
+            Screen::Main { chats, .. } => chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .map(|c| c.title.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let post_preview = self
+            .histories
+            .get(&chat_id)
+            .and_then(|h| h.messages.iter().find(|m| m.id == post_id))
+            .map(|m| {
+                if m.text.is_empty() {
+                    m.preview()
+                } else {
+                    m.text.chars().take(140).collect()
+                }
+            })
+            .unwrap_or_default();
+        if !self
+            .commands
+            .send(UiCommand::OpenComments { chat_id, post_id })
+            .is_ok()
+        {
+            self.show_toast("Не удалось открыть комментарии: нет соединения".into(), cx);
+            return;
+        }
+        self.comments_gen = self.comments_gen.wrapping_add(1);
+        self.pending_comment_input = Some(String::new());
+        self.comment_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.comments = Some(CommentsView {
+            chat_id,
+            post_id,
+            title,
+            post_preview,
+            loading: true,
+            error: None,
+            rows: Vec::new(),
+            has_more: false,
+            loading_more: false,
+        });
+        let handle = self.comment_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.comments.take() {
+            let _ = self.commands.send(UiCommand::CloseComments {
+                chat_id: panel.chat_id,
+                post_id: panel.post_id,
+            });
+            cx.notify();
+        }
+    }
+
+    fn reload_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.comments.as_mut() {
+            panel.loading = true;
+            panel.error = None;
+            let _ = self.commands.send(UiCommand::OpenComments {
+                chat_id: panel.chat_id,
+                post_id: panel.post_id,
+            });
+            cx.notify();
+        }
+    }
+
+    fn load_more_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.comments.as_mut()
+            && panel.has_more
+            && !panel.loading_more
+            && let Some(first) = panel.rows.first()
+        {
+            panel.loading_more = true;
+            let _ = self.commands.send(UiCommand::LoadOlderComments {
+                chat_id: panel.chat_id,
+                post_id: panel.post_id,
+                before: first.time,
+            });
+            cx.notify();
+        }
+    }
+
+    fn send_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &self.comments else {
+            return;
+        };
+        let (chat_id, post_id) = (panel.chat_id, panel.post_id);
+        let text = self.comment_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let elements = max_core::assets::animoji_elements(&text, &[]);
+        let cid = jiff::Timestamp::now().as_millisecond();
+        if self
+            .commands
+            .send(UiCommand::SendComment {
+                chat_id,
+                post_id,
+                text,
+                elements,
+                cid,
+            })
+            .is_ok()
+        {
+            self.comment_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        } else {
+            self.show_toast(
+                "Не удалось отправить комментарий: нет соединения".into(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn comment_item(
+        &self,
+        chat_id: i64,
+        m: &MessageRow,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bpal = palette::bubble(false, dark);
+        let key = row_key(m);
+        let sender = if m.sender.is_empty() {
+            "Подписчик".to_string()
+        } else {
+            m.sender.clone()
+        };
+        let mut photos: Vec<AnyElement> = Vec::new();
+        for a in &m.attachments {
+            if let Attachment::Photo { url, .. } = a
+                && let Some(ImageState::Ready(image)) = self.images.get(url)
+            {
+                photos.push(
+                    img(image.clone())
+                        .w(px(280.))
+                        .h(px(170.))
+                        .rounded(px(8.))
+                        .into_any_element(),
+                );
+            }
+        }
+        v_flex()
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(4.))
+            .rounded(px(10.))
+            .bg(bpal.bg)
+            .text_color(bpal.fg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(bpal.accent)
+                            .child(sender),
+                    )
+                    .child(div().text_xs().text_color(bpal.muted).child(format!(
+                        "{}{}",
+                        if m.edited { "изменено · " } else { "" },
+                        clock(m.time)
+                    ))),
+            )
+            .when(!m.text.is_empty(), |this| {
+                this.child(self.rich_text(m, key, cx))
+            })
+            .children(photos)
+            .when(!m.reactions.is_empty(), |this| {
+                this.child(self.reaction_row(chat_id, m, key, window, cx))
+            })
+            .into_any_element()
+    }
+
+    /// Centered comments dialog of a channel post: context post, pages of comments,
+    /// live reactions and a comment input at the bottom.
+    fn render_comments_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(panel) = &self.comments else {
+            return None;
+        };
+        let chat_id = panel.chat_id;
+        let comment_photo_urls: Vec<String> = panel
+            .rows
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .filter_map(|a| match a {
+                Attachment::Photo { url, .. } if !self.images.contains_key(url) => {
+                    Some(url.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !comment_photo_urls.is_empty() {
+            self.request_images(comment_photo_urls);
+        }
+
+        let panel = self.comments.as_ref()?;
+        let title = panel.title.clone();
+        let preview = panel.post_preview.clone();
+        let loading = panel.loading;
+        let error = panel.error.clone();
+        let empty = panel.rows.is_empty();
+        let has_more = panel.has_more;
+        let loading_more = panel.loading_more;
+        let dark = cx.theme().is_dark();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let view = cx.entity().downgrade();
+
+        let mut body = v_flex().w_full().gap_2();
+        if loading {
+            body = body.child(
+                div()
+                    .w_full()
+                    .py(px(40.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Загрузка комментариев…"),
+            );
+        } else if let Some(err) = error.filter(|_| empty) {
+            body = body
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(format!("Не удалось загрузить комментарии: {err}")),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("comments-retry")
+                            .primary()
+                            .label("Повторить")
+                            .on_click(cx.listener(|this, _, _, cx| this.reload_comments(cx))),
+                    ),
+                );
+        } else {
+            if has_more {
+                let label = if loading_more {
+                    "Загрузка…"
+                } else {
+                    "Показать более ранние"
+                };
+                body = body.child(
+                    h_flex().w_full().justify_center().child(
+                        Button::new("comments-more")
+                            .ghost()
+                            .small()
+                            .label(label)
+                            .disabled(loading_more)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_more_comments(cx))),
+                    ),
+                );
+            }
+            if empty {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .py(px(36.))
+                        .text_center()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Пока нет комментариев — станьте первым"),
+                );
+            } else {
+                for m in &panel.rows {
+                    body = body.child(self.comment_item(chat_id, m, dark, window, cx));
+                }
+            }
+        }
+
+        let esc_view = view.clone();
+        Some(
+            div()
+                .id("comments-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::black().opacity(0.38))
+                .opacity(motion::enter(
+                    (self.comments_gen, "comments-fade"),
+                    window,
+                    cx,
+                ))
+                .capture_action(move |_: &Escape, _window, cx| {
+                    let closed = esc_view
+                        .update(cx, |this, cx| {
+                            this.close_comments(cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if closed {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_comments(cx);
+                }))
+                .child(
+                    v_flex()
+                        .id("comments-card")
+                        .w(px(620.))
+                        .h(px(580.))
+                        .max_w(px(900.))
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().foreground)
+                        .overflow_hidden()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(border)
+                                .child(
+                                    v_flex()
+                                        .gap(px(1.))
+                                        .child(
+                                            div().text_base().font_semibold().child("Комментарии"),
+                                        )
+                                        .when(!title.is_empty(), |this| {
+                                            this.child(
+                                                div().text_xs().text_color(muted).child(title),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new("comments-close")
+                                        .ghost()
+                                        .small()
+                                        .w(px(34.))
+                                        .h(px(34.))
+                                        .tooltip("Закрыть")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_comments(cx);
+                                        }))
+                                        .child(Icon::new(Lucide::X).size(px(18.))),
+                                ),
+                        )
+                        .when(!preview.is_empty(), |this| {
+                            this.child(
+                                div().w_full().px_4().pt_3().child(
+                                    div()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(8.))
+                                        .bg(cx.theme().foreground.opacity(0.05))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("Пост: {preview}")),
+                                ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("comments-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px_4()
+                                .py_3()
+                                .child(body),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .rounded(px(12.))
+                                                .border_1()
+                                                .border_color(border)
+                                                .px_3()
+                                                .child(
+                                                    Input::new(&self.comment_input)
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .h(px(44.)),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("comment-send")
+                                                .primary()
+                                                .rounded_full()
+                                                .w(px(40.))
+                                                .h(px(40.))
+                                                .tooltip("Отправить комментарий")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_comment(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(Lucide::ArrowUp)
+                                                        .size(px(20.))
+                                                        .text_color(gpui_kit::white()),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn bubble(
         &self,
         chat: &ChatRow,
@@ -8957,11 +11264,23 @@ impl AppView {
             && m.attachments.len() == 1
             && matches!(m.attachments.first(), Some(Attachment::Audio { .. }));
         // A short one-line text puts time and checks beside the text, not on a second row.
+        // Official client shows view counters on channel posts only — never in groups or DMs.
+        let views = if chat.kind == ChatKind::Channel {
+            m.views
+        } else {
+            None
+        };
+        let comments_bar = chat.kind == ChatKind::Channel
+            && chat.comments_enabled
+            && m.id != 0
+            && m.delivery == Delivery::Sent;
         let plain_short = cards.is_empty()
             && m.attachments.is_empty()
             && !m.text.is_empty()
             && !m.text.trim().contains('\n')
-            && m.text.trim().chars().count() <= 32;
+            && m.text.trim().chars().count() <= 32
+            && views.is_none()
+            && !comments_bar;
         let mut attachments: Vec<AnyElement> = album.map(|(_, e)| e).into_iter().collect();
         attachments.extend(
             m.attachments
@@ -8977,27 +11296,22 @@ impl AppView {
                 })
                 .map(|a| {
                     let meta = voice_only.then(|| {
-                        Self::bubble_meta(m, read, status, dark, bpal.muted, cx).into_any_element()
+                        Self::bubble_meta(m, views, read, status, dark, bpal.muted, cx)
+                            .into_any_element()
                     });
                     self.attachment_view(chat_id, m, a, meta, window, cx)
                 }),
         );
         // With an album the caption wraps at the album's width, as in other messengers.
         let max_w = album_width.map_or(540., |w| w + 24.);
-        let bubble = v_flex()
-            .max_w(px(max_w))
+        let on_server = m.id != 0 && m.delivery == Delivery::Sent;
+        let show_bottom_meta = !plain_short && !voice_only;
+        let content = v_flex()
+            .w_full()
             .px(px(12.))
             .pt(px(8.))
             .pb(px(5.))
             .gap(px(3.))
-            .rounded(px(14.))
-            .bg(bpal.bg)
-            .text_color(bpal.fg)
-            .border_1()
-            .border_color(bpal.border)
-            .when(m.delivery == Delivery::Failed, |this| {
-                this.border_1().border_color(cx.theme().danger)
-            })
             .when(show_sender, |this| {
                 this.child(
                     div()
@@ -9046,7 +11360,9 @@ impl AppView {
                         .gap_2()
                         .items_end()
                         .child(self.rich_text(m, message_key, cx))
-                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
+                        .child(Self::bubble_meta(
+                            m, views, read, status, dark, bpal.muted, cx,
+                        )),
                 )
             })
             .when(!plain_short && !m.text.is_empty(), |this| {
@@ -9058,18 +11374,108 @@ impl AppView {
                     .enumerate()
                     .map(|(i, card)| self.share_card(message_key, i, &card, cx)),
             )
-            .when(!plain_short && !voice_only, |this| {
-                this.child(
-                    h_flex()
+            .when(show_bottom_meta || on_server, |this| {
+                let meta = show_bottom_meta
+                    .then(|| Self::bubble_meta(m, views, read, status, dark, bpal.muted, cx));
+                if on_server && !m.reactions.is_empty() {
+                    // Reactions on the left, views + time on the right, aligned with the
+                    // last chip row when chips wrap (reference channel post layout).
+                    let row = h_flex()
                         .w_full()
-                        .mt(px(-1.))
-                        .justify_end()
-                        .items_center()
-                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
-                )
+                        .items_end()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(self.reaction_row(
+                            chat_id,
+                            m,
+                            message_key,
+                            window,
+                            cx,
+                        )));
+                    match meta {
+                        Some(meta) => this.child(row.child(meta)),
+                        None => this.child(row),
+                    }
+                } else {
+                    let this = match meta {
+                        Some(meta) => this.child(
+                            h_flex()
+                                .w_full()
+                                .mt(px(-1.))
+                                .justify_end()
+                                .items_center()
+                                .child(meta),
+                        ),
+                        None => this,
+                    };
+                    if on_server {
+                        this.child(self.reaction_row(chat_id, m, message_key, window, cx))
+                    } else {
+                        this
+                    }
+                }
+            });
+        let footer_hover = bpal.fg.opacity(0.06);
+        let footer_accent = bpal.accent;
+        let footer_muted = bpal.muted;
+        let footer_border = bpal.border;
+        let bubble = v_flex()
+            .max_w(px(max_w))
+            .rounded(px(14.))
+            .bg(bpal.bg)
+            .text_color(bpal.fg)
+            .border_1()
+            .border_color(bpal.border)
+            .overflow_hidden()
+            .when(m.delivery == Delivery::Failed, |this| {
+                this.border_1().border_color(cx.theme().danger)
             })
-            .when(m.id != 0 && m.delivery == Delivery::Sent, |this| {
-                this.child(self.reaction_row(chat_id, m, message_key, window, cx))
+            .child(content)
+            .when(comments_bar, |this| {
+                let m_id = m.id;
+                let label = crate::format::comments_label(m.comments_count);
+                this.child(
+                    div()
+                        .id(("comments-bar", message_key))
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(footer_border)
+                        .cursor_pointer()
+                        .hover(move |this| this.bg(footer_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_comments(chat_id, m_id, window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(Lucide::MessageCircle)
+                                                .size(px(18.))
+                                                .text_color(footer_accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(footer_accent)
+                                                .child(label),
+                                        ),
+                                )
+                                .child(
+                                    Icon::new(Lucide::ChevronRight)
+                                        .size(px(18.))
+                                        .text_color(footer_muted),
+                                ),
+                        ),
+                )
             });
         let key = message_key;
         // The row under the mouse, and the row whose menu is open, are tinted across the width.
@@ -9614,6 +12020,7 @@ impl AppView {
         // The list calls this only for rows on screen plus its overdraw; media
         // for the rows around them starts loading here, as the reader scrolls.
         self.prefetch_media(chat_id, ix);
+        self.prefetch_post_meta(chat_id, ix);
         let Screen::Main { chats, .. } = &self.screen else {
             return div().into_any_element();
         };
@@ -9696,7 +12103,7 @@ impl AppView {
             .border_b_1()
             .border_color(cx.theme().border)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_search_hit(chat_id, time, message_id, cx)
+                this.open_pinned_message(chat_id, time, message_id, cx)
             }))
             .child(Icon::new(Lucide::Pin))
             .child(
@@ -9712,14 +12119,15 @@ impl AppView {
                     .child(div().text_sm().truncate().child(format!("{sender}{label}"))),
             )
             .child(
-                Button::new(("unpin", chat_id as u64))
+                Button::new(("dismiss-pin", chat_id as u64))
                     .ghost()
                     .small()
                     .icon(Lucide::X)
-                    .tooltip("Открепить сообщение")
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.pin_message(chat_id, None, cx)),
-                    ),
+                    .tooltip("Скрыть закреплённое")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_pinned(chat_id, message_id, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -9813,7 +12221,10 @@ impl AppView {
                             .when_some(
                                 self.pinned
                                     .as_ref()
-                                    .filter(|(id, _)| *id == chat_id)
+                                    .filter(|(id, m)| {
+                                        *id == chat_id
+                                            && self.dismissed_pins.get(id) != Some(&m.id)
+                                    })
                                     .map(|(_, message)| message),
                                 |this, message| {
                                     // The bar drops in from nothing when the pin arrives; taking
@@ -9930,6 +12341,9 @@ impl AppView {
                             )
                             .vertical_scrollbar(&self.history_list)
                             // Floating overlay: the feed and its canvas continue underneath it.
+                            // A background color alone inserts no hitbox in GPUI, so without
+                            // block_mouse_except_scroll clicks on padding, gaps between buttons
+                            // and rounded margins pass through to bubbles behind the bar.
                             .child(
                                 h_flex()
                                     .absolute()
@@ -9940,6 +12354,7 @@ impl AppView {
                                     .px_4()
                                     .pt_2()
                                     .pb_3()
+                                    .block_mouse_except_scroll()
                                     .child(
                                         v_flex()
                                             .w(px(CANVAS_W))
@@ -10438,6 +12853,7 @@ impl AppView {
                     .icon(Lucide::ArrowLeft)
                     .tooltip("К списку чатов")
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.stash_composer_draft(cx);
                         if let Screen::Main { selected, .. } = &mut this.screen {
                             *selected = None;
                         }
@@ -12551,6 +14967,7 @@ impl AppView {
                     sender_chars: row.preview_sender.chars().count(),
                     has_thumb: row.preview_thumb.is_some(),
                     thumb_loaded,
+                    preview_kind: row.preview_kind,
                     typing: self.typing_label(row).is_some(),
                 })
             }));
@@ -14046,10 +16463,29 @@ impl Render for AppView {
                 self.invalidate_read_check();
             }
         }
+        let cur_scroll = self.history_list.logical_scroll_top();
+        if self.last_read_scroll != Some(cur_scroll) {
+            self.last_read_scroll = Some(cur_scroll);
+            self.read_bounds_retry = 0;
+            if shown.is_some() {
+                // Any scroll movement (wheel glide, scrollbar drag, keys, trackpad)
+                // schedules a post-layout visibility check.
+                self.invalidate_read_check();
+            }
+        }
         if self.read_check_pending {
             self.read_check_pending = false;
             if shown.is_some() {
-                cx.on_next_frame(window, |this, _window, cx| this.check_read_mark(cx));
+                cx.on_next_frame(window, |this, _window, cx| {
+                    if let Some(pos) = this.initial_chat_position
+                        && this.try_apply_initial_position(pos.chat_id)
+                    {
+                        // Position just changed: let the list lay out the new anchor
+                        // before measuring bubble visibility on the next frame.
+                        return;
+                    }
+                    this.check_read_mark(cx);
+                });
             }
         }
         if self.video.is_none()
@@ -14061,6 +16497,27 @@ impl Render for AppView {
         if std::mem::take(&mut self.pending_composer_clear) {
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if let Some(value) = self.pending_composer_set.take() {
+            self.suppress_next_typing = true;
+            self.composer
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        if let Some(value) = self.pending_comment_input.take() {
+            self.comment_input
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        if std::mem::take(&mut self.pending_security_input_clear) {
+            for input in [
+                &self.sec_pass_old,
+                &self.sec_pass_new,
+                &self.sec_pass_repeat,
+                &self.sec_pass_hint,
+                &self.sec_email,
+                &self.sec_email_code,
+            ] {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
         }
         self.ensure_lottie_clock(cx);
         let body: AnyElement = match &self.screen {
@@ -14109,6 +16566,8 @@ impl Render for AppView {
                     (me.clone(), chats.clone(), *selected, status.clone());
                 let viewer = self.render_viewer(window, cx);
                 let people = self.reaction_people_overlay(window, cx);
+                let comments_overlay = self.render_comments_overlay(window, cx);
+                let security_overlay = self.render_security_overlay(window, cx);
                 let video = self.render_video(window, cx);
                 let drop_reveal =
                     motion::presence("file-drop-overlay", self.file_drag_active, window, cx);
@@ -14155,6 +16614,8 @@ impl Render for AppView {
                     .child(self.render_main(&me, &chats, selected, window, cx))
                     .children(viewer)
                     .children(people)
+                    .children(comments_overlay)
+                    .children(security_overlay)
                     .children(video)
                     .children(conn_banner.map(|pill| {
                         div()

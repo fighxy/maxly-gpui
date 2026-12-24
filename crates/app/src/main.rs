@@ -212,7 +212,14 @@ icon_assets!(
         Film,
         FaceSlightlySmiling,
         CircleAlert,
-        Info
+        Info,
+        KeyRound,
+        Lock,
+        ShieldCheck,
+        Check,
+        Mic,
+        Play,
+        Link
     ]
 );
 

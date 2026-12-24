@@ -2109,9 +2109,11 @@ async fn demo_flow(
                         .unwrap_or(0);
                     let header = crate::attachments::read_header(&spec.path, 256);
                     attachments.push(if crate::attachments::looks_like_photo(&name, &header) {
+                        // Like the real server: the confirmed message points at a CDN-style
+                        // URL, not the sender's local preview file (which is later removed).
                         Attachment::Photo {
-                            photo_id: None,
-                            url: crate::attachments::local_image_url(&spec.path),
+                            photo_id: Some(4242),
+                            url: "demo://photo/640x420".into(),
                             width: 640,
                             height: 420,
                         }
@@ -2124,7 +2126,15 @@ async fn demo_flow(
                     });
                 }
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                let mut row = demo_row(cid, true, &text, now_ms(), Delivery::Sent);
+                // Server message id differs from client id, as on the live server.
+                let mut row = demo_row(
+                    cid.wrapping_add(1_000_000_000),
+                    true,
+                    &text,
+                    now_ms(),
+                    Delivery::Sent,
+                );
+                row.cid = Some(cid);
                 row.attachments = attachments;
                 let _ = ui.send(UiEvent::MessageAdded {
                     chat_id,

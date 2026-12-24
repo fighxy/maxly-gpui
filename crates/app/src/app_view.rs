@@ -7779,6 +7779,11 @@ impl AppView {
             .collect();
         let index = photos.iter().position(|p| p.url == url).unwrap_or(0);
         self.viewer_gen = self.viewer_gen.wrapping_add(1);
+        // Explicit click retries a failed load; an unloaded image is queued now.
+        if matches!(self.images.get(url), Some(ImageState::Failed) | None) {
+            self.images.remove(url);
+            self.request_images(vec![url.to_string()]);
+        }
         self.viewer = Some(Viewer::new(photos, index));
         self.menu_row = None;
         self.viewer_focus.focus(window, cx);
@@ -8251,6 +8256,16 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        // Paging to a photo we have not fetched yet starts its load once (None -> Loading).
+        if let Some(next_url) = self
+            .viewer
+            .as_ref()
+            .and_then(|v| v.current())
+            .map(|p| p.url.clone())
+            .filter(|u| !self.images.contains_key(u))
+        {
+            self.request_images(vec![next_url]);
+        }
         let frame = self.viewer_frame(window, cx);
         let viewport = window.viewport_size();
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -8291,6 +8306,11 @@ impl AppView {
         let inside = move |x: f32, y: f32| {
             x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
         };
+        let loading = self
+            .viewer
+            .as_ref()
+            .and_then(|v| v.current())
+            .is_some_and(|p| matches!(self.images.get(&p.url), None | Some(ImageState::Loading)));
         let photo = match frame {
             Some(frame) => img(frame)
                 .absolute()
@@ -8306,7 +8326,11 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .text_color(dim)
-                .child("Фото не загрузилось")
+                .child(if loading {
+                    "Загрузка фото…"
+                } else {
+                    "Фото не загрузилось"
+                })
                 .into_any_element(),
         };
         let arrow = |id: &'static str, icon: Lucide, by: isize, cx: &mut Context<Self>| {
@@ -8788,13 +8812,10 @@ impl AppView {
             .zip(&layout.cells)
             .enumerate()
             .map(|(i, (a, c))| {
-                // A loaded photo opens the full-screen viewer.
+                // Clicking a photo cell opens the viewer even while the thumbnail is loading;
+                // `open_viewer` makes sure the image bytes are being fetched.
                 let photo_url = match a {
-                    Attachment::Photo { url, .. }
-                        if matches!(self.images.get(url), Some(ImageState::Ready(_))) =>
-                    {
-                        Some(url.clone())
-                    }
+                    Attachment::Photo { url, .. } => Some(url.clone()),
                     _ => None,
                 };
                 let video = match a {

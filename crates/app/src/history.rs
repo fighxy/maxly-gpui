@@ -80,6 +80,8 @@ impl History {
 
     /// Add a message, or replace our pending copy with the same `cid`; skip known ids. A
     /// confirmed reply keeps the pending copy's quote if the server's copy has none.
+    /// `prepared` is cleared for both row keys: pending photo previews use `local-file://`
+    /// addresses while the confirmed row carries server CDN URLs that must be fetched.
     pub(crate) fn add(&mut self, mut message: MessageRow) -> Stored {
         if let Some(cid) = message.cid
             && let Some(ix) = self
@@ -87,13 +89,8 @@ impl History {
                 .iter()
                 .position(|m| m.out && m.cid == Some(cid))
         {
-            // The pending copy's key was its client id; the confirmed one's is
-            // the server id. Keep its media marked as requested.
-            let old_key = row_key(&self.messages[ix]);
-            let new_key = row_key(&message);
-            if old_key != new_key && self.prepared.remove(&old_key) {
-                self.prepared.insert(new_key);
-            }
+            self.prepared.remove(&row_key(&self.messages[ix]));
+            self.prepared.remove(&row_key(&message));
             if message.reply.is_none() {
                 message.reply = self.messages[ix].reply.take();
             }
@@ -454,6 +451,63 @@ mod edit_rules_tests {
             h.messages[0].attachments.len(),
             1,
             "omitted attaches keeps files"
+        );
+    }
+}
+
+#[cfg(test)]
+mod confirmed_media_tests {
+    use super::{Delivery, History, MessageRow, row_key};
+    use max_core::media::Attachment;
+
+    #[test]
+    fn replacing_local_preview_with_server_row_drops_prepared_flag() {
+        let mut h = History::default();
+        let pending = MessageRow {
+            cid: Some(777),
+            out: true,
+            text: String::new(),
+            time: 100,
+            delivery: Delivery::Pending,
+            attachments: vec![Attachment::Photo {
+                photo_id: None,
+                url: "local-file:///tmp/shot.png".into(),
+                width: 0,
+                height: 0,
+            }],
+            ..MessageRow::default()
+        };
+        h.add(pending);
+        let old_key = row_key(&h.messages[0]);
+        h.prepared.insert(old_key);
+
+        let confirmed = MessageRow {
+            id: 555_000,
+            cid: Some(777),
+            out: true,
+            text: String::new(),
+            time: 101,
+            delivery: Delivery::Sent,
+            attachments: vec![Attachment::Photo {
+                photo_id: Some(42),
+                url: "https://cdn.example/photo.jpg".into(),
+                width: 640,
+                height: 360,
+            }],
+            ..MessageRow::default()
+        };
+        h.add(confirmed);
+        assert_eq!(
+            h.messages.len(),
+            1,
+            "confirmed row replaces the pending one"
+        );
+        let new_key = row_key(&h.messages[0]);
+        assert_ne!(old_key, new_key);
+        assert!(!h.prepared.contains(&old_key), "old preview key dropped");
+        assert!(
+            !h.prepared.contains(&new_key),
+            "server photo URL will be requested"
         );
     }
 }

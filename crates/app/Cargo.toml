@@ -54,3 +54,4 @@ winsafe = { version = "0.0.29", features = ["user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] }
+x11rb = { version = "0.13.2", default-features = false }

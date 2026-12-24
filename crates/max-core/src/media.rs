@@ -806,13 +806,45 @@ pub async fn send_attachment(
     caption: Option<&str>,
     cid: i64,
 ) -> Result<SendResponse> {
+    send_attachments(
+        transport,
+        chat_id,
+        std::slice::from_ref(attachment),
+        caption,
+        None,
+        &[],
+        cid,
+    )
+    .await
+}
+
+/// Send a message with one or more attachments, an optional caption, a reply link
+/// and `ANIMOJI` elements for the caption (`MSG_SEND` with several `attaches`).
+pub async fn send_attachments(
+    transport: &Transport,
+    chat_id: i64,
+    attachments: &[OutgoingAttachment],
+    caption: Option<&str>,
+    reply_to: Option<i64>,
+    elements: &[max_proto::schema::types::MessageElement],
+    cid: i64,
+) -> Result<SendResponse> {
+    let link = reply_to.map(|message_id| {
+        max_proto::schema::types::outgoing_message::OutgoingMessageLink {
+            type_: crate::messages::LINK_REPLY.to_string(),
+            message_id,
+            ..max_proto::schema::types::outgoing_message::OutgoingMessageLink::default()
+        }
+    });
     let params = send::Parameters {
         chat_id: Some(chat_id),
         notify: Some(true),
         message: OutgoingMessage {
             cid: Some(cid),
-            text: caption.map(str::to_string),
-            attaches: Some(vec![Any(attachment.to_value())]),
+            text: caption.filter(|text| !text.is_empty()).map(str::to_string),
+            link,
+            attaches: Some(attachments.iter().map(|a| Any(a.to_value())).collect()),
+            elements: (!elements.is_empty()).then(|| elements.to_vec()),
             ..OutgoingMessage::default()
         },
         ..send::Parameters::default()

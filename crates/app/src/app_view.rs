@@ -1,14 +1,14 @@
 //! The window content: login screens and the main view, driven by backend events.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::{MotionReveal, MotionStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -24,10 +24,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use max_core::media::Attachment;
 
 use crate::album;
+use crate::attachments::{self, StagedFile};
 use crate::backend::{
-    ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow, OwnProfile,
-    PublicHitRow, Quote, ReactionCount, SearchHitRow, SelfPresenceSnapshot, SessionRow, UiCommand,
-    UiEvent, element_marks, one_line, place_row, reaction_counts,
+    ChatKind, ChatRow, ContactRow, Delivery, InviteLinkRow, MemberRow, MessageRow,
+    OutgoingFileSpec, OwnProfile, PublicHitRow, Quote, ReactionCount, SearchHitRow,
+    SelfPresenceSnapshot, SessionRow, UiCommand, UiEvent, element_marks, one_line, place_row,
+    reaction_counts,
 };
 use crate::cache::{BucketStat, CacheScope, CacheStats, merge_history_page};
 use crate::chat_list::{
@@ -377,6 +379,21 @@ const TICK_SINGLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewB
 const TICK_DOUBLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 11.5" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7.6 7.05 L9.8 9.25 L16.8 2.25"/><path d="M1.2 5.85 L4.6 9.25 L11.6 2.25"/></svg>"#;
 
 /// Render the vector tick icon tinted grey (sent) or blue (read).
+fn file_icon_for(name: &str) -> Lucide {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "heic" | "tiff" | "tif" => {
+            Lucide::Image
+        }
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => Lucide::Film,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => Lucide::Archive,
+        "pdf" | "doc" | "docx" | "txt" | "rtf" | "odt" | "md" | "xls" | "xlsx" | "ppt" | "pptx"
+        | "csv" => Lucide::FileText,
+        _ => Lucide::File,
+    }
+}
+
 fn delivery_tick_icon(tick: DeliveryTick, dark: bool) -> AnyElement {
     match tick {
         DeliveryTick::None => div().into_any_element(),
@@ -471,6 +488,9 @@ struct VideoView {
     chat_id: i64,
     /// The message the video belongs to.
     message_id: i64,
+    /// The server's video id and playback token, for saving the video.
+    video_id: i64,
+    token: Option<String>,
     /// Sender and time shown in the top bar.
     title: String,
     /// Length in ms (0 while unknown).
@@ -551,6 +571,20 @@ pub struct AppView {
     sticker_note: Option<String>,
     /// Selected sticker set, an index into `sticker_catalog.packs`.
     sticker_pack: usize,
+    /// Files staged above the composer per chat (keyed by chat id so drafts never mix).
+    staged: BTreeMap<i64, Vec<StagedFile>>,
+    /// Small decoded thumbnails for staged photo chips, keyed by `StagedFile::id`.
+    staged_thumbs: HashMap<u64, Arc<Image>>,
+    /// Counter for unique `StagedFile::id`s.
+    next_stage_id: u64,
+    /// Whether an OS file drag is currently over the window.
+    file_drag_active: bool,
+    /// Paths of the current/last file drag (retained while the exit fade plays).
+    file_drag_paths: Vec<PathBuf>,
+    /// Bumped on each fresh external drag session to key entrance motion.
+    file_drag_gen: u64,
+    /// Last timestamp of an OS drag-move event, watched by the staleness timer.
+    file_drag_seen: Option<std::time::Instant>,
     screen: Screen,
     /// Bumped whenever the screen changes to another kind; keys the screen's
     /// enter fade.
@@ -772,6 +806,7 @@ impl AppView {
                 .masked(true)
                 .placeholder("Пароль")
         });
+        attachments::cleanup_old_paste_dirs();
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Найти"));
         let chat_search = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск в чате"));
@@ -1017,6 +1052,13 @@ impl AppView {
             sticker_loading: false,
             sticker_note: None,
             sticker_pack: 0,
+            staged: BTreeMap::new(),
+            staged_thumbs: HashMap::new(),
+            next_stage_id: 0,
+            file_drag_active: false,
+            file_drag_paths: Vec::new(),
+            file_drag_gen: 0,
+            file_drag_seen: None,
             commands,
             account: None,
             typing: HashMap::new(),
@@ -2531,49 +2573,599 @@ impl AppView {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Отправить".into()),
+            multiple: true,
+            prompt: Some("Прикрепить файлы".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |view, cx| view.send_file(chat_id, path, cx));
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = this.update(cx, |view, cx| view.stage_paths(chat_id, paths, &[], cx));
             }
         })
         .detach();
     }
 
-    fn send_file(&mut self, chat_id: i64, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        let cid = jiff::Timestamp::now().as_millisecond();
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("?")
-            .to_ascii_lowercase();
-        tracing::info!(target: "ui", chat = chat_id, bytes = size, ext = %ext, "send file");
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let pending = MessageRow {
-            id: 0,
-            cid: Some(cid),
-            out: true,
-            sender: String::new(),
-            text: format!("Отправка: {name}"),
-            time: cid,
-            delivery: Delivery::Pending,
-            ..MessageRow::default()
+    /// Add files to a chat's composer tray. Validates count, size, existence and
+    /// duplicates up front, removes rejected clipboard temp files and schedules
+    /// background thumbnails for photos.
+    fn stage_paths(
+        &mut self,
+        chat_id: i64,
+        paths: Vec<PathBuf>,
+        temp_paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let cleanup_temps = |items: &[PathBuf]| {
+            for p in items {
+                let _ = std::fs::remove_file(p);
+            }
         };
-        if self
-            .commands
-            .send(UiCommand::SendFile { chat_id, path, cid })
-            .is_ok()
+        if !self.chat_writable(chat_id) || matches!(self.compose, Some(Compose::Edit { .. })) {
+            cleanup_temps(temp_paths);
+            self.set_status("Сначала завершите редактирование сообщения".into(), cx);
+            return;
+        }
+        let temp_set: HashSet<&std::path::Path> = temp_paths.iter().map(PathBuf::as_path).collect();
+        let mut known: HashSet<PathBuf> = self
+            .staged
+            .get(&chat_id)
+            .into_iter()
+            .flatten()
+            .filter(|item| !item.temp)
+            .map(|item| item.path.clone())
+            .collect();
+        let mut count = self.staged.get(&chat_id).map_or(0, Vec::len);
+        let mut added: Vec<StagedFile> = Vec::new();
+        let mut skipped_limit = 0usize;
+        let mut skipped_big = 0usize;
+        let mut skipped_invalid = 0usize;
+        let mut skipped_dup = 0usize;
+
+        for path in paths {
+            let is_temp = temp_set.contains(path.as_path());
+            if !is_temp && known.contains(&path) {
+                skipped_dup += 1;
+                continue;
+            }
+            let meta = std::fs::metadata(&path).ok();
+            if meta.as_ref().is_none_or(|m| !m.is_file()) {
+                skipped_invalid += 1;
+                if is_temp {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let size = meta.map_or(0, |m| m.len());
+            if size > attachments::MAX_UPLOAD_BYTES {
+                skipped_big += 1;
+                if is_temp {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            if count >= attachments::MAX_STAGE_COUNT {
+                skipped_limit += 1;
+                if is_temp {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let header = attachments::read_header(&path, 256);
+            let photo = attachments::looks_like_photo(&name, &header);
+            self.next_stage_id = self.next_stage_id.wrapping_add(1).max(1);
+            let id = self.next_stage_id;
+            if !is_temp {
+                known.insert(path.clone());
+            }
+            added.push(StagedFile {
+                id,
+                path,
+                name,
+                size: i64::try_from(size).unwrap_or(i64::MAX),
+                photo,
+                temp: is_temp,
+            });
+            count += 1;
+        }
+
+        let new_photos = added.iter().filter(|f| f.photo).count();
+        let new_files = added.len() - new_photos;
+        let added_count = added.len();
+        let thumb_jobs: Vec<(u64, PathBuf)> = added
+            .iter()
+            .filter(|f| f.photo)
+            .map(|f| (f.id, f.path.clone()))
+            .collect();
+        if !added.is_empty() {
+            self.staged.entry(chat_id).or_default().extend(added);
+        }
+        for (id, path) in thumb_jobs {
+            self.load_stage_thumb(id, path, cx);
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if added_count > 0 {
+            parts.push(format!(
+                "Прикреплено: {}",
+                attachments::describe_attachments(new_photos, new_files)
+            ));
+        } else if skipped_limit + skipped_big + skipped_invalid + skipped_dup > 0 {
+            parts.push("Ничего не добавлено".into());
+        }
+        if skipped_limit > 0 {
+            parts.push(format!(
+                "не больше {} файлов за раз (пропущено {skipped_limit})",
+                attachments::MAX_STAGE_COUNT
+            ));
+        }
+        if skipped_big > 0 {
+            parts.push(format!("файлов больше 2 ГБ не добавлено: {skipped_big}"));
+        }
+        if skipped_invalid > 0 {
+            parts.push(format!(
+                "пропущены папки или недоступные файлы: {skipped_invalid}"
+            ));
+        }
+        if skipped_dup > 0 && added_count == 0 {
+            parts.push("такие файлы уже прикреплены".into());
+        }
+        if !parts.is_empty() {
+            self.set_status(parts.join("; "), cx);
+        }
+        cx.notify();
+    }
+
+    fn set_status(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Screen::Main { status, .. } = &mut self.screen {
+            *status = Some(text);
+        }
+        cx.notify();
+    }
+
+    fn load_stage_thumb(&mut self, id: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { attachments::make_thumb_png(&path, 128) });
+        cx.spawn(async move |this, cx| {
+            let Some(png) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.staged_thumbs
+                    .insert(id, Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_staged(&mut self, chat_id: i64, id: u64, cx: &mut Context<Self>) {
+        if let Some(items) = self.staged.get_mut(&chat_id)
+            && let Some(pos) = items.iter().position(|item| item.id == id)
         {
-            self.message_added(chat_id, pending);
+            let item = items.remove(pos);
+            if item.temp {
+                let _ = std::fs::remove_file(&item.path);
+            }
+            self.staged_thumbs.remove(&id);
+        }
+        if self.staged.get(&chat_id).is_some_and(Vec::is_empty) {
+            self.staged.remove(&chat_id);
+        }
+        cx.notify();
+    }
+
+    fn clear_staged(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if let Some(items) = self.staged.remove(&chat_id) {
+            for item in items {
+                if item.temp {
+                    let _ = std::fs::remove_file(&item.path);
+                }
+                self.staged_thumbs.remove(&item.id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Handle a `Paste` action before `InputState` inserts text. Returns `true`
+    /// when clipboard media (images, file paths, or a pure `file://` URI list)
+    /// was staged into the composer — then the caller stops propagation so raw
+    /// paths never land in the text field.
+    fn paste_into_composer(
+        &mut self,
+        item: Option<&ClipboardItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(chat_id) = (match self.screen {
+            Screen::Main {
+                selected: Some(id), ..
+            } => Some(id),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let (images, mut paths) = item
+            .map(attachments::clipboard_media_entries)
+            .unwrap_or_default();
+        if images.is_empty() && paths.is_empty() {
+            // On X11, files copied in a file manager offer only `text/uri-list`,
+            // which GPUI's clipboard reader skips; read it only when there is no
+            // ordinary text on the clipboard so normal text paste never waits.
+            let has_text = item.and_then(ClipboardItem::text).is_some();
+            if !has_text {
+                paths = attachments::read_x11_uri_list();
+            }
+            if paths.is_empty()
+                && let Some(text) = item.and_then(ClipboardItem::text)
+                && let Some(from_text) = attachments::text_file_uris(&text)
+            {
+                paths = from_text;
+            }
+            if paths.is_empty() {
+                return false;
+            }
+        }
+        if !self.chat_writable(chat_id) || matches!(self.compose, Some(Compose::Edit { .. })) {
+            self.set_status(
+                if matches!(self.compose, Some(Compose::Edit { .. })) {
+                    "Сначала завершите редактирование сообщения".into()
+                } else {
+                    "В этот чат нельзя прикреплять файлы".into()
+                },
+                cx,
+            );
+            return true;
+        }
+        let mut temp_paths = Vec::new();
+        let mut failed_images = 0usize;
+        for (format, bytes) in images {
+            match attachments::clipboard_image_payload(format, &bytes)
+                .ok_or(())
+                .and_then(|(payload, ext)| {
+                    attachments::write_clipboard_temp(&payload, ext)
+                        .map(|path| (path, ext))
+                        .map_err(|_| ())
+                }) {
+                Ok((path, _)) => {
+                    temp_paths.push(path.clone());
+                    paths.push(path);
+                }
+                Err(()) => failed_images += 1,
+            }
+        }
+        self.stage_paths(chat_id, paths, &temp_paths, cx);
+        if failed_images > 0 {
+            self.set_status(
+                "Не удалось прочитать изображение из буфера обмена".into(),
+                cx,
+            );
+        }
+        self.focus_composer(window, cx);
+        true
+    }
+
+    /// Animated card strip above the input bar with staged files and their remove buttons.
+    fn staged_tray_view(
+        &self,
+        chat_id: i64,
+        items: &[StagedFile],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = items.len();
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(Lucide::Paperclip)
+                            .size(px(13.))
+                            .text_color(palette::link(cx.theme().is_dark())),
+                    )
+                    .child(div().text_xs().font_semibold().child(format!(
+                        "Вложения: {count} из {}",
+                        attachments::MAX_STAGE_COUNT
+                    ))),
+            )
+            .child(
+                Button::new(("staged-clear", chat_id as u64))
+                    .ghost()
+                    .xsmall()
+                    .label("Очистить")
+                    .tooltip("Убрать все прикреплённые файлы")
+                    .on_click(cx.listener(move |this, _, _, cx| this.clear_staged(chat_id, cx))),
+            );
+
+        let chips: Vec<AnyElement> = items
+            .iter()
+            .map(|item| {
+                let enter = motion::enter((item.id, "staged-chip-in"), window, cx);
+                let preview: AnyElement = if item.photo {
+                    match self.staged_thumbs.get(&item.id) {
+                        Some(thumb) => img(thumb.clone())
+                            .size(px(46.))
+                            .rounded(px(7.))
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element(),
+                        None => div()
+                            .size(px(46.))
+                            .rounded(px(7.))
+                            .bg(cx.theme().popover)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(Lucide::Image)
+                                    .size(px(20.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .into_any_element(),
+                    }
+                } else {
+                    div()
+                        .size(px(46.))
+                        .rounded(px(7.))
+                        .bg(cx.theme().popover)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(file_icon_for(&item.name))
+                                .size(px(20.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .into_any_element()
+                };
+                let id = item.id;
+                h_flex()
+                    .id(("staged-chip", item.id))
+                    .items_center()
+                    .gap_2()
+                    .p_1()
+                    .pr_2()
+                    .rounded(px(10.))
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .opacity(enter)
+                    .child(preview)
+                    .child(
+                        v_flex()
+                            .max_w(px(165.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .max_w(px(165.))
+                                    .truncate()
+                                    .text_xs()
+                                    .font_medium()
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(human_size(item.size)),
+                            ),
+                    )
+                    .child(
+                        Button::new(("staged-remove", id))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::X)
+                            .tooltip("Убрать вложение")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_staged(chat_id, id, cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded(px(14.))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_sm()
+            .child(header)
+            .child(div().flex().flex_wrap().gap_2().children(chips))
+            .into_any_element()
+    }
+
+    /// Full-window drop target overlay while OS files are dragged over the client.
+    fn file_drop_overlay(
+        &self,
+        chat_title: &str,
+        progress: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dark = cx.theme().is_dark();
+        let accent = palette::link(dark);
+        let paths = &self.file_drag_paths;
+        let photos = paths
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| max_core::media::is_photo_name(&n.to_string_lossy()))
+                    .unwrap_or(false)
+            })
+            .count();
+        let files = paths.len().saturating_sub(photos);
+        let (title, icon) = if photos > 0 && files == 0 {
+            ("Отправить фото", Lucide::Images)
+        } else {
+            ("Отправить файлы", Lucide::Upload)
+        };
+
+        let mut mini: Vec<AnyElement> = paths
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, path)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                h_flex()
+                    .id(("drop-mini", i))
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(9.))
+                    .bg(cx.theme().muted)
+                    .child(
+                        Icon::new(file_icon_for(&name))
+                            .size(px(13.))
+                            .text_color(accent),
+                    )
+                    .child(div().max_w(px(150.)).truncate().text_xs().child(name))
+                    .into_any_element()
+            })
+            .collect();
+        if paths.len() > 5 {
+            mini.push(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(9.))
+                    .bg(accent.opacity(0.14))
+                    .text_xs()
+                    .text_color(accent)
+                    .child(format!("+{}", paths.len() - 5))
+                    .into_any_element(),
+            );
+        }
+
+        let card = v_flex()
+            .w(px(480.))
+            .max_w_full()
+            .gap_3()
+            .p_6()
+            .items_center()
+            .rounded(px(20.))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(accent)
+            .shadow_md()
+            .child(
+                div()
+                    .size(px(68.))
+                    .rounded_full()
+                    .bg(accent.opacity(0.14))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(icon).size(px(32.)).text_color(accent)),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .text_center()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .text_center()
+                    .child(format!("в «{chat_title}»")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .text_color(accent)
+                    .text_center()
+                    .child(attachments::describe_attachments(photos, files)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2()
+                    .children(mini),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .text_center()
+                    .child("Отпустите кнопку мыши: файлы прикрепятся к черновику, где их можно проверить и добавить подпись"),
+            );
+
+        div()
+            .id("file-drop-overlay")
+            .absolute()
+            .inset_0()
+            .bg(accent.opacity(if dark { 0.22 } else { 0.14 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .opacity(progress)
+            .child(card)
+            .into_any_element()
+    }
+
+    fn note_file_drag(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.file_drag_seen = Some(std::time::Instant::now());
+        let first = !self.file_drag_active;
+        let changed = first || (!paths.is_empty() && self.file_drag_paths.as_slice() != paths);
+        self.file_drag_active = true;
+        if first {
+            self.file_drag_gen = self.file_drag_gen.wrapping_add(1);
+        }
+        if changed {
+            if !paths.is_empty() {
+                self.file_drag_paths = paths.to_vec();
+            }
             cx.notify();
+        }
+        if first {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(200))
+                        .await;
+                    let mut stop = false;
+                    let ok = this.update(cx, |this, cx| {
+                        if !this.file_drag_active {
+                            stop = true;
+                            return;
+                        }
+                        let stale = this
+                            .file_drag_seen
+                            .map(|t| t.elapsed().as_millis() > 700)
+                            .unwrap_or(true);
+                        if stale {
+                            this.file_drag_active = false;
+                            stop = true;
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() || stop {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
     }
 
@@ -4989,8 +5581,10 @@ impl AppView {
         if !self.chat_writable(chat_id) {
             return;
         }
+        let staged = self.staged.get(&chat_id).cloned().unwrap_or_default();
+        let editing = matches!(self.compose, Some(Compose::Edit { .. }));
         let text = self.composer.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && (staged.is_empty() || editing) {
             return;
         }
         tracing::info!(
@@ -5026,6 +5620,69 @@ impl AppView {
             _ => None,
         };
         let cid = jiff::Timestamp::now().as_millisecond();
+        if !staged.is_empty() {
+            let attachments: Vec<Attachment> = staged
+                .iter()
+                .map(|f| {
+                    if f.photo {
+                        Attachment::Photo {
+                            photo_id: None,
+                            url: attachments::local_image_url(&f.path),
+                            width: 0,
+                            height: 0,
+                        }
+                    } else {
+                        Attachment::File {
+                            file_id: 0,
+                            name: f.name.clone(),
+                            size: f.size,
+                        }
+                    }
+                })
+                .collect();
+            let files: Vec<OutgoingFileSpec> = staged
+                .iter()
+                .map(|f| OutgoingFileSpec {
+                    path: f.path.clone(),
+                    temp: f.temp,
+                })
+                .collect();
+            let pending = MessageRow {
+                cid: Some(cid),
+                out: true,
+                text: text.clone(),
+                time: cid,
+                delivery: Delivery::Pending,
+                reply: quote.clone(),
+                marks: rich::autolinks(&text, &element_marks(&text, &elements)),
+                attachments,
+                ..MessageRow::default()
+            };
+            let sent = self.commands.send(UiCommand::SendAttachments {
+                chat_id,
+                files,
+                text,
+                reply_to: quote.map(|q| q.id),
+                elements,
+                cid,
+            });
+            if sent.is_ok() {
+                // Temp files themselves are removed by the backend once uploaded.
+                self.staged.remove(&chat_id);
+                for f in &staged {
+                    self.staged_thumbs.remove(&f.id);
+                }
+                self.compose = None;
+                self.animoji_picks.clear();
+                self.message_added(chat_id, pending);
+                self.composer
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                cx.notify();
+            } else {
+                self.set_status("Соединение недоступно: вложения не отправлены".into(), cx);
+            }
+            return;
+        }
         let pending = MessageRow {
             cid: Some(cid),
             out: true,
@@ -6190,10 +6847,24 @@ impl AppView {
                 size,
             } => {
                 let (message_id, file_id, name_c) = (m.id, *file_id, name.clone());
+                let link = palette::link(cx.theme().is_dark());
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().text_2xl().child("📄"))
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .rounded(px(10.))
+                            .bg(link.opacity(0.12))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(file_icon_for(name))
+                                    .size(px(22.))
+                                    .text_color(link),
+                            ),
+                    )
                     .child(
                         v_flex()
                             .min_w_0()
@@ -6772,6 +7443,8 @@ impl AppView {
             session,
             chat_id,
             message_id,
+            video_id,
+            token: token.clone(),
             title,
             duration_ms: duration_ms.max(0),
             position_ms: 0,
@@ -7074,20 +7747,48 @@ impl AppView {
         let Some(ImageState::Ready(image)) = self.images.get(&photo.url) else {
             return;
         };
-        let ext = match image.format() {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpg",
-            ImageFormat::Webp => "webp",
-            ImageFormat::Gif => "gif",
-            ImageFormat::Svg => "svg",
-            ImageFormat::Bmp => "bmp",
-            _ => "img",
+        let turns = v.turns % 4;
+        let stem = match photo.photo_id {
+            Some(id) => format!("photo_{id}"),
+            None => format!("photo_{}", photo.time),
         };
-        let name = match photo.photo_id {
-            Some(id) => format!("photo_{id}.{ext}"),
-            None => format!("photo_{}.{ext}", photo.time),
+        let saved = if turns != 0 {
+            image::load_from_memory(image.bytes())
+                .ok()
+                .and_then(|decoded| {
+                    let rotated = match turns {
+                        1 => decoded.rotate90(),
+                        2 => decoded.rotate180(),
+                        _ => decoded.rotate270(),
+                    };
+                    let mut png = Vec::new();
+                    rotated
+                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                        .ok()
+                        .map(|()| (png, "png"))
+                })
+        } else {
+            None
         };
-        v.notice = Some(match crate::backend::save_download(&name, image.bytes()) {
+        let result = if let Some((png, ext)) = saved {
+            let name = format!("{stem}.{ext}");
+            crate::backend::save_download(&name, &png)
+        } else {
+            let ext = match image.format() {
+                ImageFormat::Png => "png",
+                ImageFormat::Jpeg => "jpg",
+                ImageFormat::Webp => "webp",
+                ImageFormat::Gif => "gif",
+                ImageFormat::Svg => "svg",
+                ImageFormat::Bmp => "bmp",
+                ImageFormat::Tiff => "tiff",
+                ImageFormat::Ico => "ico",
+                ImageFormat::Pnm => "ppm",
+            };
+            let name = format!("{stem}.{ext}");
+            crate::backend::save_download(&name, image.bytes())
+        };
+        v.notice = Some(match result {
             Ok(path) => format!("Сохранено: {}", path.display()),
             Err(e) => format!("Не удалось сохранить: {e}"),
         });
@@ -7409,6 +8110,13 @@ impl AppView {
         let loading = video.loading;
         let error = video.error.clone();
         let path = video.path.clone();
+        let (v_chat, v_msg, v_vid, v_tok) = (
+            video.chat_id,
+            video.message_id,
+            video.video_id,
+            video.token.clone(),
+        );
+        let v_path = path.clone();
         let fraction = if duration > 0 {
             position as f32 / duration as f32
         } else {
@@ -7528,13 +8236,42 @@ impl AppView {
                     .truncate()
                     .child(title),
             )
-            .child(Self::viewer_button(
-                "video-close",
-                Lucide::X,
-                "Закрыть (Esc)",
-                |this, window, cx| this.close_video(window, cx),
-                cx,
-            ));
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Self::viewer_button(
+                        "video-save",
+                        Lucide::Download,
+                        "Сохранить видео в «Загрузки»",
+                        move |this, _, cx| {
+                            if this
+                                .commands
+                                .send(UiCommand::SaveVideo {
+                                    chat_id: v_chat,
+                                    message_id: v_msg,
+                                    video_id: v_vid,
+                                    token: v_tok.clone(),
+                                    local_path: v_path.clone(),
+                                })
+                                .is_ok()
+                            {
+                                if let Screen::Main { status, .. } = &mut this.screen {
+                                    *status = Some("Сохраняем видео…".into());
+                                }
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(Self::viewer_button(
+                        "video-close",
+                        Lucide::X,
+                        "Закрыть (Esc)",
+                        |this, window, cx| this.close_video(window, cx),
+                        cx,
+                    )),
+            );
         let track = div()
             .id("video-progress")
             .absolute()
@@ -7979,6 +8716,27 @@ impl AppView {
             .filter(|(id, _)| *id == chat_id)
             .map(|(_, message)| message.id);
         let is_pinned = pinned_id == Some(m.id);
+        let menu_photos: Vec<(String, Option<i64>)> = row
+            .attachments
+            .iter()
+            .filter_map(|a| match a {
+                Attachment::Photo { url, photo_id, .. } => Some((url.clone(), *photo_id)),
+                _ => None,
+            })
+            .collect();
+        let menu_videos: Vec<(i64, Option<String>)> = if row.id != 0 {
+            row.attachments
+                .iter()
+                .filter_map(|a| match a {
+                    Attachment::Video {
+                        video_id, token, ..
+                    } => Some((*video_id, token.clone())),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         move |menu, _, _| {
             let mut menu = menu;
             if on_server && writable {
@@ -8005,6 +8763,67 @@ impl AppView {
                                     *status = Some("Текст скопирован".into());
                                 }
                                 cx.notify();
+                            });
+                        }),
+                );
+            }
+            if !menu_photos.is_empty() {
+                let single = menu_photos.len() == 1;
+                let label = if single {
+                    "Сохранить фото".to_string()
+                } else {
+                    format!("Сохранить фото ({})", menu_photos.len())
+                };
+                let view = view.clone();
+                let photos = menu_photos.clone();
+                let base_id = if row.id != 0 { row.id } else { row.time };
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(Icon::new(Lucide::Download))
+                        .on_click(move |_, _, cx| {
+                            let count = photos.len().min(10);
+                            let _ = view.update(cx, |this, cx| {
+                                for (i, (url, photo_id)) in photos.iter().take(count).enumerate() {
+                                    let stem = match photo_id {
+                                        Some(pid) => format!("photo_{pid}"),
+                                        None if count > 1 => format!("photo_{base_id}_{}", i + 1),
+                                        None => format!("photo_{base_id}"),
+                                    };
+                                    let _ = this.commands.send(UiCommand::SavePhoto {
+                                        url: url.clone(),
+                                        stem,
+                                    });
+                                }
+                                this.menu_row = None;
+                                this.set_status("Сохраняем фото…".into(), cx);
+                            });
+                        }),
+                );
+            }
+            if !menu_videos.is_empty() {
+                let label = if menu_videos.len() == 1 {
+                    "Сохранить видео".to_string()
+                } else {
+                    format!("Сохранить видео ({})", menu_videos.len())
+                };
+                let view = view.clone();
+                let videos = menu_videos.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(Icon::new(Lucide::Download))
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                for (video_id, token) in &videos {
+                                    let _ = this.commands.send(UiCommand::SaveVideo {
+                                        chat_id,
+                                        message_id: row.id,
+                                        video_id: *video_id,
+                                        token: token.clone(),
+                                        local_path: None,
+                                    });
+                                }
+                                this.menu_row = None;
+                                this.set_status("Сохраняем видео…".into(), cx);
                             });
                         }),
                 );
@@ -8528,6 +9347,15 @@ impl AppView {
             window,
             cx,
         );
+        let staged_items = self.staged.get(&chat_id).cloned().unwrap_or_default();
+        let editing = matches!(self.compose, Some(Compose::Edit { .. }));
+        let staged_reveal = motion::presence(
+            (chat_id as u64, "staged-tray"),
+            !staged_items.is_empty() && !editing,
+            window,
+            cx,
+        );
+        let composer_view = cx.entity().downgrade();
         // None: no older page; Some(loading) otherwise.
         let older_state = history
             .filter(|h| h.has_more && !h.messages.is_empty())
@@ -8554,8 +9382,8 @@ impl AppView {
         )
         .size_full();
         let dark = cx.theme().is_dark();
-        let has_text = !self.composer.read(cx).value().trim().is_empty()
-            || matches!(self.compose, Some(Compose::Edit { .. }));
+        let has_text = !self.composer.read(cx).value().trim().is_empty() || editing;
+        let can_send = has_text || (!staged_items.is_empty() && !editing);
         v_flex()
             .flex_1()
             .min_w_0()
@@ -8746,6 +9574,18 @@ impl AppView {
                                                             .into_any_element(),
                                                     ))
                                                 })
+                                                .when(staged_reveal.should_render(), |this| {
+                                                    this.child(motion::reveal(
+                                                        ("staged-tray-reveal", chat_id as u64),
+                                                        staged_reveal.progress,
+                                                        self.staged_tray_view(
+                                                            chat_id,
+                                                            &staged_items,
+                                                            window,
+                                                            cx,
+                                                        ),
+                                                    ))
+                                                })
                                                 .child(
                                                     h_flex()
                                                         .w_full()
@@ -8772,12 +9612,33 @@ impl AppView {
                                                                 )),
                                                         )
                                                         .child(
-                                                            div().flex_1().min_w_0().child(
-                                                                Input::new(&self.composer)
-                                                                    .appearance(false)
-                                                                    .bordered(false)
-                                                                    .h(px(38.)),
-                                                            ),
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .capture_action(
+                                                                    move |_: &Paste, window, cx| {
+                                                                        let clipboard =
+                                                                            cx.read_from_clipboard();
+                                                                        let handled = composer_view
+                                                                            .update(cx, |this, cx| {
+                                                                                this.paste_into_composer(
+                                                                                    clipboard.as_ref(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                )
+                                                                            })
+                                                                            .unwrap_or(false);
+                                                                        if handled {
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    Input::new(&self.composer)
+                                                                        .appearance(false)
+                                                                        .bordered(false)
+                                                                        .h(px(38.)),
+                                                                ),
                                                         )
                                                         .when(chat.kind != ChatKind::Channel, |this| {
                                                             let open = self.emoji_open;
@@ -8838,7 +9699,7 @@ impl AppView {
                                                             )
                                                         })
                                                         .when(
-                                                            chat.kind != ChatKind::Channel && !has_text,
+                                                            chat.kind != ChatKind::Channel && !can_send,
                                                             |this| {
                                                                 this.child(
                                         Button::new("voice")
@@ -8855,7 +9716,7 @@ impl AppView {
                                     )
                                                             },
                                                         )
-                                                        .when(has_text, |this| {
+                                                        .when(can_send, |this| {
                                                             this.child(
                                                                 Button::new("send")
                                                                     .primary()
@@ -12734,13 +13595,50 @@ impl Render for AppView {
                 let viewer = self.render_viewer(window, cx);
                 let people = self.reaction_people_overlay(window, cx);
                 let video = self.render_video(window, cx);
-                div()
+                let drop_reveal =
+                    motion::presence("file-drop-overlay", self.file_drag_active, window, cx);
+                let drop_chat_title = selected
+                    .and_then(|id| chats.iter().find(|c| c.id == id))
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| "чат".into());
+                let mut root = div()
                     .size_full()
                     .relative()
+                    .on_drag_move::<ExternalPaths>(cx.listener(
+                        |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                            if let Some(paths) = ev.dragged_item().downcast_ref::<ExternalPaths>() {
+                                this.note_file_drag(paths.paths(), cx);
+                            }
+                        },
+                    ))
+                    .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                        if this.file_drag_active {
+                            this.file_drag_active = false;
+                            cx.notify();
+                        }
+                    }))
+                    .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.file_drag_active = false;
+                        let dropped = paths.paths().to_vec();
+                        if let Screen::Main {
+                            selected: Some(chat_id),
+                            ..
+                        } = this.screen
+                        {
+                            this.stage_paths(chat_id, dropped, &[], cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
                     .child(self.render_main(&me, &chats, selected, &status, window, cx))
                     .children(viewer)
                     .children(people)
-                    .children(video)
+                    .children(video);
+                if drop_reveal.should_render() {
+                    let progress = drop_reveal.progress;
+                    root = root.child(self.file_drop_overlay(&drop_chat_title, progress, cx));
+                }
+                root
             }
             Screen::Error(e) => Self::centered(
                 v_flex()

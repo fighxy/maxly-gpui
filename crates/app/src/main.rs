@@ -210,7 +210,9 @@ icon_assets!(
         Image,
         Images,
         Film,
-        FaceSlightlySmiling
+        FaceSlightlySmiling,
+        CircleAlert,
+        Info
     ]
 );
 

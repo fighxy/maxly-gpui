@@ -385,6 +385,44 @@ impl LottieClip {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ToastKind {
+    Info,
+    Progress,
+    Error,
+}
+
+impl ToastKind {
+    fn classify(text: &str) -> Self {
+        let trimmed = text.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("не удалось")
+            || lower.starts_with("ошибка")
+            || lower.contains("не удалось ")
+            || lower.contains("не сохранились")
+        {
+            Self::Error
+        } else if trimmed.ends_with('…') {
+            Self::Progress
+        } else {
+            Self::Info
+        }
+    }
+
+    fn duration(self) -> Duration {
+        match self {
+            Self::Info => Duration::from_millis(4000),
+            Self::Error => Duration::from_millis(7500),
+            Self::Progress => Duration::from_millis(15000),
+        }
+    }
+}
+
+struct ToastNotice {
+    text: String,
+    kind: ToastKind,
+}
+
 /// Oldest recently unused clip that is not on screen right now.
 fn oldest_lru_key<'a>(
     items: impl Iterator<Item = (&'a str, Instant)>,
@@ -590,6 +628,10 @@ pub struct AppView {
     shown_sensitive: HashSet<String>,
     /// Lottie emoji, keyed by the file address.
     lotties: HashMap<String, LottieState>,
+    /// Last/current floating toast and its visibility (kept for fade-out animation).
+    toast: Option<ToastNotice>,
+    toast_open: bool,
+    toast_gen: u64,
     /// A timer is redrawing visible Lottie clips.
     lottie_clock: bool,
     lottie_clock_gen: u64,
@@ -1094,6 +1136,9 @@ impl AppView {
             link_cards: HashMap::new(),
             shown_sensitive: HashSet::new(),
             lotties: HashMap::new(),
+            toast: None,
+            toast_open: false,
+            toast_gen: 0,
             lottie_clock: false,
             lottie_clock_gen: 0,
             lottie_session: 0,
@@ -1529,6 +1574,9 @@ impl AppView {
                 self.link_cards.clear();
                 self.shown_sensitive.clear();
                 self.lotties.clear();
+                self.toast = None;
+                self.toast_open = false;
+                self.toast_gen = self.toast_gen.wrapping_add(1);
                 self.lottie_clock = false;
                 self.lottie_clock_gen = self.lottie_clock_gen.wrapping_add(1);
                 self.lottie_session = self.lottie_session.wrapping_add(1);
@@ -1712,8 +1760,8 @@ impl AppView {
                 if self.history_for == Some(chat_id) {
                     self.history_list.reset(0);
                 }
-                if let Screen::Main { status, .. } = &mut self.screen {
-                    *status = Some("Переписка стёрта".into());
+                if matches!(self.screen, Screen::Main { .. }) {
+                    self.show_toast("Переписка стёрта".into(), cx);
                 }
             }
             UiEvent::Transcription {
@@ -1723,10 +1771,12 @@ impl AppView {
                 status,
             } => {
                 self.transcribing.remove(&(chat_id, message_id));
-                if let Screen::Main { status, .. } = &mut self.screen
-                    && status.as_deref() == Some("Расшифровывается…")
+                if self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.text == "Расшифровывается…")
                 {
-                    *status = None;
+                    self.dismiss_toast(cx);
                 }
                 let key = (chat_id, message_id);
                 let entry = self.transcripts.entry(key).or_insert((None, status));
@@ -1859,8 +1909,8 @@ impl AppView {
                 }
                 self.contact_selected = Some(contact_id);
                 self.section = Section::Contacts;
-                if let Screen::Main { status, .. } = &mut self.screen {
-                    *status = Some(format!("Найден: {display}"));
+                if matches!(self.screen, Screen::Main { .. }) {
+                    self.show_toast(format!("Найден: {display}"), cx);
                 }
             }
             UiEvent::ChatCreated(mut row) => {
@@ -1994,8 +2044,8 @@ impl AppView {
                 }
             }
             UiEvent::Notice(text) => {
-                if let Screen::Main { status, .. } = &mut self.screen {
-                    *status = Some(text);
+                if matches!(self.screen, Screen::Main { .. }) {
+                    self.show_toast(text, cx);
                 }
                 // A failed older page must not block the next try.
                 for h in self.histories.values_mut() {
@@ -2779,7 +2829,7 @@ impl AppView {
         };
         if !self.chat_writable(chat_id) || matches!(self.compose, Some(Compose::Edit { .. })) {
             cleanup_temps(temp_paths);
-            self.set_status("Сначала завершите редактирование сообщения".into(), cx);
+            self.show_toast("Сначала завершите редактирование сообщения".into(), cx);
             return;
         }
         let temp_set: HashSet<&std::path::Path> = temp_paths.iter().map(PathBuf::as_path).collect();
@@ -2891,15 +2941,39 @@ impl AppView {
             parts.push("такие файлы уже прикреплены".into());
         }
         if !parts.is_empty() {
-            self.set_status(parts.join("; "), cx);
+            self.show_toast(parts.join("; "), cx);
         }
         cx.notify();
     }
 
-    fn set_status(&mut self, text: String, cx: &mut Context<Self>) {
-        if let Screen::Main { status, .. } = &mut self.screen {
-            *status = Some(text);
+    /// Show a floating toast above the composer. It dismisses itself after a
+    /// bounded delay (or by click on its close button) and never shifts the sidebar.
+    fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            return;
         }
+        let kind = ToastKind::classify(&text);
+        let duration = kind.duration();
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let toast_gen_id = self.toast_gen;
+        self.toast = Some(ToastNotice { text, kind });
+        self.toast_open = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_gen == toast_gen_id {
+                    view.toast_open = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        self.toast_open = false;
         cx.notify();
     }
 
@@ -2988,7 +3062,7 @@ impl AppView {
             }
         }
         if !self.chat_writable(chat_id) || matches!(self.compose, Some(Compose::Edit { .. })) {
-            self.set_status(
+            self.show_toast(
                 if matches!(self.compose, Some(Compose::Edit { .. })) {
                     "Сначала завершите редактирование сообщения".into()
                 } else {
@@ -3017,7 +3091,7 @@ impl AppView {
         }
         self.stage_paths(chat_id, paths, &temp_paths, cx);
         if failed_images > 0 {
-            self.set_status(
+            self.show_toast(
                 "Не удалось прочитать изображение из буфера обмена".into(),
                 cx,
             );
@@ -3299,6 +3373,96 @@ impl AppView {
             .p_5()
             .opacity(progress)
             .child(card)
+            .into_any_element()
+    }
+
+    fn toast_overlay(&self, progress: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let note = self.toast.as_ref()?;
+        let icon: AnyElement = match note.kind {
+            ToastKind::Error => Icon::new(Lucide::CircleAlert)
+                .size(px(16.))
+                .text_color(cx.theme().danger)
+                .into_any_element(),
+            ToastKind::Progress => Spinner::new().xsmall().into_any_element(),
+            ToastKind::Info => Icon::new(Lucide::Info)
+                .size(px(16.))
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element(),
+        };
+        let card = h_flex()
+            .max_w(px(560.))
+            .gap_2p5()
+            .items_center()
+            .px_3()
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(if note.kind == ToastKind::Error {
+                cx.theme().danger.opacity(0.4)
+            } else {
+                cx.theme().border
+            })
+            .shadow_md()
+            .occlude()
+            .child(icon)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().popover_foreground)
+                    .child(note.text.clone()),
+            )
+            .child(
+                Button::new("toast-dismiss")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::X)
+                    .tooltip("Скрыть уведомление")
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_toast(cx))),
+            );
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(84.))
+                .flex()
+                .justify_center()
+                .opacity(progress)
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Compact connection banner above the transcript for `UiEvent::Status` while
+    /// logged in. Cleared on `LoggedIn`; never touches the sidebar search row.
+    fn connection_banner(&self, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .max_w(px(520.))
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py(px(6.))
+            .rounded_full()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().warning.opacity(0.35))
+            .shadow_md()
+            .occlude()
+            .child(
+                div()
+                    .size(px(7.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(cx.theme().warning),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .text_color(cx.theme().popover_foreground)
+                    .child(text.to_string()),
+            )
             .into_any_element()
     }
 
@@ -3867,9 +4031,9 @@ impl AppView {
                 .commands
                 .send(UiCommand::JumpToMessage { chat_id, time })
                 .is_ok()
-                && let Screen::Main { status, .. } = &mut self.screen
+                && matches!(self.screen, Screen::Main { .. })
             {
-                *status = Some("Открывается…".into());
+                self.show_toast("Открывается…".into(), cx);
             }
         } else {
             self.open_search_message(chat_id, message_id, cx);
@@ -3911,18 +4075,18 @@ impl AppView {
         if let Some(link) = link {
             self.search_open = false;
             if self.commands.send(UiCommand::JoinChat { link }).is_ok()
-                && let Screen::Main { status, .. } = &mut self.screen
+                && matches!(self.screen, Screen::Main { .. })
             {
-                *status = Some("Вступаем…".into());
+                self.show_toast("Вступаем…".into(), cx);
             }
         } else if let Some(contact_id) = contact_id
             && self
                 .commands
                 .send(UiCommand::AddContact { contact_id })
                 .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Добавляем контакт…".into());
+            self.show_toast("Добавляем контакт…".into(), cx);
         }
         cx.notify();
     }
@@ -4174,9 +4338,9 @@ impl AppView {
                     time: hit.message.time,
                 })
                 .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Открывается…".into());
+            self.show_toast("Открывается…".into(), cx);
         }
         cx.notify();
     }
@@ -4657,10 +4821,12 @@ impl AppView {
                     .commands
                     .send(UiCommand::SetGhost { on: self.ui.ghost })
                     .is_err()
-                    && let Screen::Main { status, .. } = &mut self.screen
+                    && matches!(self.screen, Screen::Main { .. })
                 {
-                    *status =
-                        Some("Не удалось применить режим призрака: канал с ядром закрыт.".into());
+                    self.show_toast(
+                        "Не удалось применить режим призрака: канал с ядром закрыт.".into(),
+                        cx,
+                    );
                 }
             }
             if cache_changed
@@ -4681,10 +4847,10 @@ impl AppView {
         }
         if save
             && let Err(e) = self.ui.save()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
             tracing::warn!(target: "ui", error = %e, "cannot save ui settings");
-            *status = Some(format!("Настройки не сохранились: {e}"));
+            self.show_toast(format!("Настройки не сохранились: {e}"), cx);
         }
         if changed || save {
             cx.notify();
@@ -5857,7 +6023,7 @@ impl AppView {
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 cx.notify();
             } else {
-                self.set_status("Соединение недоступно: вложения не отправлены".into(), cx);
+                self.show_toast("Соединение недоступно: вложения не отправлены".into(), cx);
             }
             return;
         }
@@ -8427,8 +8593,8 @@ impl AppView {
                                 })
                                 .is_ok()
                             {
-                                if let Screen::Main { status, .. } = &mut this.screen {
-                                    *status = Some("Сохраняем видео…".into());
+                                if matches!(this.screen, Screen::Main { .. }) {
+                                    this.show_toast("Сохраняем видео…".into(), cx);
                                 }
                                 cx.notify();
                             }
@@ -8930,8 +9096,8 @@ impl AppView {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             let _ = view.update(cx, |this, cx| {
                                 this.menu_row = None;
-                                if let Screen::Main { status, .. } = &mut this.screen {
-                                    *status = Some("Текст скопирован".into());
+                                if matches!(this.screen, Screen::Main { .. }) {
+                                    this.show_toast("Текст скопирован".into(), cx);
                                 }
                                 cx.notify();
                             });
@@ -8966,7 +9132,7 @@ impl AppView {
                                     });
                                 }
                                 this.menu_row = None;
-                                this.set_status("Сохраняем фото…".into(), cx);
+                                this.show_toast("Сохраняем фото…".into(), cx);
                             });
                         }),
                 );
@@ -8994,7 +9160,7 @@ impl AppView {
                                     });
                                 }
                                 this.menu_row = None;
-                                this.set_status("Сохраняем видео…".into(), cx);
+                                this.show_toast("Сохраняем видео…".into(), cx);
                             });
                         }),
                 );
@@ -9189,9 +9355,9 @@ impl AppView {
             .commands
             .send(UiCommand::ClearHistory { chat_id })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Переписка стирается…".into());
+            self.show_toast("Переписка стирается…".into(), cx);
             cx.notify();
         }
     }
@@ -9272,9 +9438,9 @@ impl AppView {
                 to_chat_id,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Пересылается…".into());
+            self.show_toast("Пересылается…".into(), cx);
             cx.notify();
         }
     }
@@ -10461,8 +10627,8 @@ impl AppView {
                                 .label("Копировать")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    if let Screen::Main { status, .. } = &mut this.screen {
-                                        *status = Some("Ссылка скопирована".into());
+                                    if matches!(this.screen, Screen::Main { .. }) {
+                                        this.show_toast("Ссылка скопирована".into(), cx);
                                     }
                                     cx.notify();
                                 })),
@@ -10800,10 +10966,11 @@ impl AppView {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(link.clone()),
                                                     );
-                                                    if let Screen::Main { status, .. } =
-                                                        &mut this.screen
-                                                    {
-                                                        *status = Some("Ссылка скопирована".into());
+                                                    if matches!(this.screen, Screen::Main { .. }) {
+                                                        this.show_toast(
+                                                            "Ссылка скопирована".into(),
+                                                            cx,
+                                                        );
                                                     }
                                                     cx.notify();
                                                 })),
@@ -10971,11 +11138,13 @@ impl AppView {
                                                                     copy_url.clone(),
                                                                 ),
                                                             );
-                                                            if let Screen::Main { status, .. } =
-                                                                &mut this.screen
-                                                            {
-                                                                *status = Some(
+                                                            if matches!(
+                                                                this.screen,
+                                                                Screen::Main { .. }
+                                                            ) {
+                                                                this.show_toast(
                                                                     "Ссылка скопирована".into(),
+                                                                    cx,
                                                                 );
                                                             }
                                                             cx.notify();
@@ -11166,10 +11335,7 @@ impl AppView {
 
     /// Show a short line in the status bar of the chat list.
     fn notice(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Screen::Main { status, .. } = &mut self.screen {
-            *status = Some(text.to_string());
-        }
-        cx.notify();
+        self.show_toast(text.to_string(), cx);
     }
 
     /// Plain emoji the picker offers. Animated ones come from the server.
@@ -11432,9 +11598,9 @@ impl AppView {
                 sticker_id,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Стикер отправляется…".into());
+            self.show_toast("Стикер отправляется…".into(), cx);
             cx.notify();
         }
     }
@@ -11459,9 +11625,9 @@ impl AppView {
                 url,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Загружается голосовое…".into());
+            self.show_toast("Загружается голосовое…".into(), cx);
             cx.notify();
         }
     }
@@ -11635,7 +11801,6 @@ impl AppView {
         me: &str,
         chats: &[ChatRow],
         selected: Option<i64>,
-        status: &Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -11726,9 +11891,6 @@ impl AppView {
                                 },
                             ),
                     )
-                    .when_some(status.clone(), |this, s| {
-                        this.child(div().text_xs().text_color(cx.theme().warning).child(s))
-                    })
                     .when(self.section == Section::Chats, |this| {
                         this.child(
                             div()
@@ -12554,9 +12716,9 @@ impl AppView {
             .commands
             .send(UiCommand::RenameContact { contact_id, name })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Переименовывается…".into());
+            self.show_toast("Переименовывается…".into(), cx);
             cx.notify();
         }
     }
@@ -12614,9 +12776,9 @@ impl AppView {
             .commands
             .send(UiCommand::RenameChat { chat_id, title })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Переименовывается…".into());
+            self.show_toast("Переименовывается…".into(), cx);
             cx.notify();
         }
     }
@@ -12664,9 +12826,9 @@ impl AppView {
 
     fn create_group(&mut self, title: String, cx: &mut Context<Self>) {
         if self.commands.send(UiCommand::CreateGroup { title }).is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Создаётся…".into());
+            self.show_toast("Создаётся…".into(), cx);
             cx.notify();
         }
     }
@@ -12730,9 +12892,9 @@ impl AppView {
             .commands
             .send(UiCommand::AddMember { chat_id, user_id })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Добавляется…".into());
+            self.show_toast("Добавляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12742,9 +12904,9 @@ impl AppView {
             .commands
             .send(UiCommand::RemoveMember { chat_id, user_id })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Удаляется…".into());
+            self.show_toast("Удаляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12759,13 +12921,16 @@ impl AppView {
                 admin,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some(if admin {
-                "Назначается админом…".into()
-            } else {
-                "Права снимаются…".into()
-            });
+            self.show_toast(
+                if admin {
+                    "Назначается админом…".into()
+                } else {
+                    "Права снимаются…".into()
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -12777,13 +12942,16 @@ impl AppView {
             .commands
             .send(UiCommand::PinMessage { chat_id, message })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some(if pinning {
-                "Закрепляется…".into()
-            } else {
-                "Открепляется…".into()
-            });
+            self.show_toast(
+                if pinning {
+                    "Закрепляется…".into()
+                } else {
+                    "Открепляется…".into()
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -12845,9 +13013,9 @@ impl AppView {
             .commands
             .send(UiCommand::CreateContact { phone, name })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Добавляется…".into());
+            self.show_toast("Добавляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12895,9 +13063,9 @@ impl AppView {
 
     fn find_phone(&mut self, phone: String, cx: &mut Context<Self>) {
         if self.commands.send(UiCommand::FindPhone { phone }).is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Ищем по номеру…".into());
+            self.show_toast("Ищем по номеру…".into(), cx);
             cx.notify();
         }
     }
@@ -12921,9 +13089,9 @@ impl AppView {
             .commands
             .send(UiCommand::CreateInviteLink { chat_id, channel })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Создаётся ссылка…".into());
+            self.show_toast("Создаётся ссылка…".into(), cx);
             cx.notify();
         }
     }
@@ -12943,9 +13111,9 @@ impl AppView {
                 link_id,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some("Ссылка удаляется…".into());
+            self.show_toast("Ссылка удаляется…".into(), cx);
             cx.notify();
         }
     }
@@ -12959,13 +13127,16 @@ impl AppView {
                 blocked,
             })
             .is_ok()
-            && let Screen::Main { status, .. } = &mut self.screen
+            && matches!(self.screen, Screen::Main { .. })
         {
-            *status = Some(if blocked {
-                "Блокируется…".into()
-            } else {
-                "Разблокируется…".into()
-            });
+            self.show_toast(
+                if blocked {
+                    "Блокируется…".into()
+                } else {
+                    "Разблокируется…".into()
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -13832,6 +14003,13 @@ impl Render for AppView {
                 let video = self.render_video(window, cx);
                 let drop_reveal =
                     motion::presence("file-drop-overlay", self.file_drag_active, window, cx);
+                let toast_reveal = motion::presence("app-toast", self.toast_open, window, cx);
+                let conn_banner = status.as_deref().map(|s| self.connection_banner(s, cx));
+                let toast_overlay = if toast_reveal.should_render() {
+                    self.toast_overlay(toast_reveal.progress, cx)
+                } else {
+                    None
+                };
                 let drop_chat_title = selected
                     .and_then(|id| chats.iter().find(|c| c.id == id))
                     .map(|c| c.title.clone())
@@ -13865,10 +14043,21 @@ impl Render for AppView {
                             cx.notify();
                         }
                     }))
-                    .child(self.render_main(&me, &chats, selected, &status, window, cx))
+                    .child(self.render_main(&me, &chats, selected, window, cx))
                     .children(viewer)
                     .children(people)
-                    .children(video);
+                    .children(video)
+                    .children(conn_banner.map(|pill| {
+                        div()
+                            .absolute()
+                            .top(px(10.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(pill)
+                    }))
+                    .children(toast_overlay);
                 if drop_reveal.should_render() {
                     let progress = drop_reveal.progress;
                     root = root.child(self.file_drop_overlay(&drop_chat_title, progress, cx));
@@ -14142,5 +14331,35 @@ mod link_preview_tests {
         }
         let picked = pick_link_cards(&m2.attachments, &[], &HashMap::new());
         assert_eq!(picked.len(), 3, "capped and deduplicated server cards");
+    }
+}
+
+#[cfg(test)]
+mod toast_tests {
+    use super::{Duration, ToastKind};
+
+    #[test]
+    fn toast_kind_separates_errors_progress_and_info() {
+        assert_eq!(
+            ToastKind::classify("Не удалось сохранить фото"),
+            ToastKind::Error
+        );
+        assert_eq!(
+            ToastKind::classify("Настройки не сохранились: сеть"),
+            ToastKind::Error
+        );
+        assert_eq!(
+            ToastKind::classify("Переименовывается…"),
+            ToastKind::Progress
+        );
+        assert_eq!(ToastKind::classify("Пересылается…"), ToastKind::Progress);
+        assert_eq!(ToastKind::classify("Текст скопирован"), ToastKind::Info);
+        assert_eq!(
+            ToastKind::classify("Сохранено: /tmp/a.png"),
+            ToastKind::Info
+        );
+
+        assert!(ToastKind::Info.duration() < ToastKind::Error.duration());
+        assert!(ToastKind::Progress.duration() < Duration::from_secs(30));
     }
 }

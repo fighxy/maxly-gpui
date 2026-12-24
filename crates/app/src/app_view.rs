@@ -8728,9 +8728,11 @@ impl AppView {
         bars
     }
 
-    /// Time, "edited", delivery tick and status for the bottom-right corner of a bubble.
+    /// Optional channel view count, time, "edited", delivery tick and status at the
+    /// bottom-right corner of a bubble. Views are passed only for channel posts.
     fn bubble_meta(
         m: &MessageRow,
+        views: Option<i32>,
         read: bool,
         status: &str,
         dark: bool,
@@ -8743,7 +8745,7 @@ impl AppView {
             .h(px(16.))
             .items_center()
             .gap_1()
-            .when_some(m.views, |this, views| {
+            .when_some(views, |this, views| {
                 this.child(
                     h_flex()
                         .items_center()
@@ -11262,6 +11264,12 @@ impl AppView {
             && m.attachments.len() == 1
             && matches!(m.attachments.first(), Some(Attachment::Audio { .. }));
         // A short one-line text puts time and checks beside the text, not on a second row.
+        // Official client shows view counters on channel posts only — never in groups or DMs.
+        let views = if chat.kind == ChatKind::Channel {
+            m.views
+        } else {
+            None
+        };
         let comments_bar = chat.kind == ChatKind::Channel
             && chat.comments_enabled
             && m.id != 0
@@ -11271,7 +11279,7 @@ impl AppView {
             && !m.text.is_empty()
             && !m.text.trim().contains('\n')
             && m.text.trim().chars().count() <= 32
-            && m.views.is_none()
+            && views.is_none()
             && !comments_bar;
         let mut attachments: Vec<AnyElement> = album.map(|(_, e)| e).into_iter().collect();
         attachments.extend(
@@ -11288,7 +11296,8 @@ impl AppView {
                 })
                 .map(|a| {
                     let meta = voice_only.then(|| {
-                        Self::bubble_meta(m, read, status, dark, bpal.muted, cx).into_any_element()
+                        Self::bubble_meta(m, views, read, status, dark, bpal.muted, cx)
+                            .into_any_element()
                     });
                     self.attachment_view(chat_id, m, a, meta, window, cx)
                 }),
@@ -11351,7 +11360,9 @@ impl AppView {
                         .gap_2()
                         .items_end()
                         .child(self.rich_text(m, message_key, cx))
-                        .child(Self::bubble_meta(m, read, status, dark, bpal.muted, cx)),
+                        .child(Self::bubble_meta(
+                            m, views, read, status, dark, bpal.muted, cx,
+                        )),
                 )
             })
             .when(!plain_short && !m.text.is_empty(), |this| {
@@ -11365,7 +11376,7 @@ impl AppView {
             )
             .when(show_bottom_meta || on_server, |this| {
                 let meta = show_bottom_meta
-                    .then(|| Self::bubble_meta(m, read, status, dark, bpal.muted, cx));
+                    .then(|| Self::bubble_meta(m, views, read, status, dark, bpal.muted, cx));
                 if on_server && !m.reactions.is_empty() {
                     // Reactions on the left, views + time on the right, aligned with the
                     // last chip row when chips wrap (reference channel post layout).

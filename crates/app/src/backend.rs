@@ -242,7 +242,9 @@ pub enum UiEvent {
     /// Show this link as a QR code.
     Qr(String),
     /// Ask for a phone number; `error` explains a failed attempt.
-    AskPhone { error: Option<String> },
+    AskPhone {
+        error: Option<String>,
+    },
     /// Ask for the code sent to `phone`.
     AskCode {
         phone: String,
@@ -256,7 +258,10 @@ pub enum UiEvent {
         error: Option<String>,
     },
     /// Logged in: who we are and the chat list.
-    LoggedIn { me: String, chats: Vec<ChatRow> },
+    LoggedIn {
+        me: String,
+        chats: Vec<ChatRow>,
+    },
     /// The account's own profile, after login or after a change on another device.
     OwnProfile(OwnProfile),
     /// Answer to a self-presence check (`CONTACT_PRESENCE` for our own id or `LOGIN` map).
@@ -278,11 +283,20 @@ pub enum UiEvent {
         has_more: bool,
     },
     /// Loading an older page failed; the history stays as it is.
-    OlderFailed { chat_id: i64, error: String },
+    OlderFailed {
+        chat_id: i64,
+        error: String,
+    },
     /// Loading a chat's history failed.
-    HistoryFailed { chat_id: i64, error: String },
+    HistoryFailed {
+        chat_id: i64,
+        error: String,
+    },
     /// A new message in a chat: received, or ours confirmed by the server (same `cid`).
-    MessageAdded { chat_id: i64, message: MessageRow },
+    MessageAdded {
+        chat_id: i64,
+        message: MessageRow,
+    },
     /// Sending the message with this `cid` failed.
     SendFailed {
         chat_id: i64,
@@ -290,9 +304,14 @@ pub enum UiEvent {
         error: String,
     },
     /// Image bytes for a photo or sticker address.
-    Image { url: String, bytes: bytes::Bytes },
+    Image {
+        url: String,
+        bytes: bytes::Bytes,
+    },
     /// An image could not be loaded.
-    ImageFailed { url: String },
+    ImageFailed {
+        url: String,
+    },
     /// A video download moved forward.
     VideoProgress {
         chat_id: i64,
@@ -327,17 +346,41 @@ pub enum UiEvent {
     /// Logged out: the token is gone and the login screens follow.
     LoggedOut,
     /// A message already shown was edited.
-    MessageEdited { chat_id: i64, message: MessageRow },
+    MessageEdited {
+        chat_id: i64,
+        message: MessageRow,
+        attachments_omitted: bool,
+    },
+    EditFailed {
+        message_id: i64,
+        error: String,
+    },
     /// Messages were deleted.
-    MessagesDeleted { chat_id: i64, ids: Vec<i64> },
+    MessagesDeleted {
+        chat_id: i64,
+        ids: Vec<i64>,
+    },
     /// Messages between two times (Unix ms, inclusive) were deleted.
-    MessagesDeletedRange { chat_id: i64, from: i64, to: i64 },
+    MessagesDeletedRange {
+        chat_id: i64,
+        from: i64,
+        to: i64,
+    },
     /// Someone is typing; `who` is their name, empty when unknown.
-    Typing { chat_id: i64, who: String },
+    Typing {
+        chat_id: i64,
+        who: String,
+    },
     /// We read the chat on another device; `unread` is what is left.
-    ReadElsewhere { chat_id: i64, unread: i32 },
+    ReadElsewhere {
+        chat_id: i64,
+        unread: i32,
+    },
     /// Another participant read the chat up to `mark` (Unix ms).
-    PeerRead { chat_id: i64, mark: i64 },
+    PeerRead {
+        chat_id: i64,
+        mark: i64,
+    },
     /// A chat changed or was added.
     ChatChanged(ChatRow),
     /// Pin index or mute of one chat changed. `None` leaves that field as it was.
@@ -349,14 +392,19 @@ pub enum UiEvent {
     /// The chat left this account's list.
     ChatRemoved(i64),
     /// The server's unread count after marking the chat unread.
-    MarkedUnread { chat_id: i64, unread: i32 },
+    MarkedUnread {
+        chat_id: i64,
+        unread: i32,
+    },
     /// The chat's pinned message, or `None` after unpinning.
     Pinned {
         chat_id: i64,
         message: Option<MessageRow>,
     },
     /// The chat's history was cleared for this account.
-    HistoryCleared { chat_id: i64 },
+    HistoryCleared {
+        chat_id: i64,
+    },
     /// A voice message transcription arrived.
     Transcription {
         chat_id: i64,
@@ -377,16 +425,24 @@ pub enum UiEvent {
         known_yours: bool,
     },
     /// Emoji a chat offers on its reaction plate. Empty is not sent.
-    ReactionChoices { chat_id: i64, emojis: Vec<String> },
+    ReactionChoices {
+        chat_id: i64,
+        emojis: Vec<String>,
+    },
     /// People who reacted, as (name, emoji).
     ReactionPeople {
         message_id: i64,
         people: Vec<(String, String)>,
     },
     /// A Lottie file for an animated emoji.
-    Lottie { url: String, bytes: bytes::Bytes },
+    Lottie {
+        url: String,
+        bytes: bytes::Bytes,
+    },
     /// A Lottie file did not load.
-    LottieFailed { url: String },
+    LottieFailed {
+        url: String,
+    },
     /// Animated emoji for the picker.
     AnimojiCatalog(Vec<max_core::assets::AnimojiFace>),
     /// The animated catalog did not load. The plain emoji stay available.
@@ -400,7 +456,10 @@ pub enum UiEvent {
     /// The people we know, for the contacts section.
     Contacts(Vec<ContactRow>),
     /// A contact was renamed on the server.
-    ContactRenamed { contact_id: i64, name: String },
+    ContactRenamed {
+        contact_id: i64,
+        name: String,
+    },
     /// A contact was added by phone.
     ContactAdded {
         contact_id: i64,
@@ -410,7 +469,10 @@ pub enum UiEvent {
     /// The account's blocked users, after login.
     BlockedContacts(Vec<i64>),
     /// A contact was blocked or unblocked on the server.
-    ContactBlocked { contact_id: i64, blocked: bool },
+    ContactBlocked {
+        contact_id: i64,
+        blocked: bool,
+    },
     /// A user was found by phone.
     PhoneFound {
         contact_id: i64,
@@ -457,9 +519,15 @@ pub enum UiEvent {
         links: Vec<InviteLinkRow>,
     },
     /// One invite link was created.
-    InviteLinkCreated { chat_id: i64, link: InviteLinkRow },
+    InviteLinkCreated {
+        chat_id: i64,
+        link: InviteLinkRow,
+    },
     /// One invite link was deleted.
-    InviteLinkDeleted { chat_id: i64, link_id: i64 },
+    InviteLinkDeleted {
+        chat_id: i64,
+        link_id: i64,
+    },
     /// Server chat folders, after login.
     Folders(Vec<max_core::folders::Folder>),
     /// Something failed; shown with a way to start over.
@@ -499,6 +567,7 @@ impl UiEvent {
             UiEvent::SessionsFailed(_) => "sessions_failed",
             UiEvent::LoggedOut => "logged_out",
             UiEvent::MessageEdited { .. } => "message_edited",
+            UiEvent::EditFailed { .. } => "edit_failed",
             UiEvent::MessagesDeleted { .. } => "messages_deleted",
             UiEvent::MessagesDeletedRange { .. } => "messages_deleted_range",
             UiEvent::Typing { .. } => "typing",
@@ -578,11 +647,13 @@ pub enum UiCommand {
         /// `ANIMOJI` elements for animated emoji in `text`.
         elements: Vec<max_proto::schema::types::MessageElement>,
     },
-    /// Replace the text of our message.
+    /// Replace the text of our message (`elements` and `attachments` are required by MSG_EDIT).
     EditText {
         chat_id: i64,
         message_id: i64,
         text: String,
+        elements: Vec<max_proto::schema::types::MessageElement>,
+        attachments: Vec<max_proto::schema::Any>,
     },
     /// Forward one message to another chat.
     Forward {
@@ -1687,6 +1758,8 @@ async fn demo_flow(
         });
     }
     // Serve the chat screen: history, sending, images and files.
+    let mut demo_histories: std::collections::HashMap<i64, Vec<MessageRow>> =
+        [(1, demo_history(1, t))].into_iter().collect();
     while let Some(cmd) = commands.recv().await {
         match cmd {
             UiCommand::CheckSelfPresence { .. } => {
@@ -1704,9 +1777,13 @@ async fn demo_flow(
             }
             UiCommand::OpenChat(chat_id) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                let messages = demo_histories
+                    .entry(chat_id)
+                    .or_insert_with(|| demo_history(chat_id, t))
+                    .clone();
                 let _ = ui.send(UiEvent::History {
                     chat_id,
-                    messages: demo_history(chat_id, t),
+                    messages,
                     has_more: true,
                 });
             }
@@ -1784,17 +1861,33 @@ async fn demo_flow(
                 chat_id,
                 message_id,
                 text,
+                ..
             } => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                let mut row = demo_row(message_id, true, &text, now_ms(), Delivery::Sent);
-                row.cid = None;
-                row.edited = true;
-                // The demo does not keep times: the UI keeps the original one.
-                row.time = 0;
-                let _ = ui.send(UiEvent::MessageEdited {
-                    chat_id,
-                    message: row,
-                });
+                let messages = demo_histories
+                    .entry(chat_id)
+                    .or_insert_with(|| demo_history(chat_id, t));
+                if let Some(row) = messages.iter_mut().find(|m| m.id == message_id) {
+                    row.text = text.clone();
+                    row.marks = rich::autolinks(&text, &[]);
+                    row.edited = true;
+                    let row = row.clone();
+                    let _ = ui.send(UiEvent::MessageEdited {
+                        chat_id,
+                        message: row,
+                        attachments_omitted: false,
+                    });
+                } else {
+                    let mut row = demo_row(message_id, true, &text, now_ms(), Delivery::Sent);
+                    row.cid = None;
+                    row.edited = true;
+                    row.time = 0;
+                    let _ = ui.send(UiEvent::MessageEdited {
+                        chat_id,
+                        message: row,
+                        attachments_omitted: false,
+                    });
+                }
             }
             UiCommand::Delete { chat_id, ids, .. } => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1867,14 +1960,23 @@ async fn demo_flow(
                 });
             }
             UiCommand::LinkInfo(link) => {
+                let slug = link.rsplit('/').next().unwrap_or("demo");
+                let hash = slug
+                    .bytes()
+                    .fold(0usize, |acc, b| acc.wrapping_add(usize::from(b)));
+                let title = match slug {
+                    "demo_rayon" => "Новости района".to_string(),
+                    "demo_scheme" => "Схема работ коммунальных служб".to_string(),
+                    _ => format!("Канал {slug}"),
+                };
                 let _ = ui.send(UiEvent::LinkCard {
                     url: link.clone(),
                     card: Some(Attachment::Share {
                         url: link,
-                        title: "Соседи".into(),
+                        title,
                         description: "12 участников".into(),
                         host: "max.ru".into(),
-                        image: Some("demo://avatar/2".into()),
+                        image: Some(format!("demo://avatar/{}", hash % 5)),
                         sensitive: false,
                     }),
                 });
@@ -1890,8 +1992,7 @@ async fn demo_flow(
                 });
             }
             UiCommand::FetchLottie(url) => {
-                let bytes =
-                    (url == "demo://lottie/pulse").then(|| bytes::Bytes::from(max_lottie::PULSE));
+                let bytes = demo_lottie_bytes(&url);
                 let _ = ui.send(match bytes {
                     Some(bytes) => UiEvent::Lottie { url, bytes },
                     None => UiEvent::LottieFailed { url },
@@ -2183,16 +2284,37 @@ fn demo_sessions(now: i64, only_current: bool) -> Vec<SessionRow> {
 }
 
 fn demo_animoji() -> Vec<max_core::assets::AnimojiFace> {
-    ["👋", "🔥", "😂", "❤️"]
-        .into_iter()
-        .enumerate()
-        .map(|(i, emoji)| max_core::assets::AnimojiFace {
-            id: i64::try_from(i).unwrap_or(0) + 1,
-            set_id: Some(1),
-            emoji: emoji.to_string(),
-            lottie_url: "demo://lottie/pulse".into(),
-        })
-        .collect()
+    [
+        ("👋", "demo://lottie/pulse"),
+        ("🔥", "demo://lottie/ember"),
+        ("😂", "demo://lottie/leaf"),
+        ("❤️", "demo://lottie/berry"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (emoji, lottie_url))| max_core::assets::AnimojiFace {
+        id: i64::try_from(i).unwrap_or(0) + 1,
+        set_id: Some(1),
+        emoji: emoji.to_string(),
+        lottie_url: lottie_url.to_string(),
+    })
+    .collect()
+}
+
+/// Distinct colored and differently paced pulse clips so the demo shows real
+/// per-clip timing and channel order, not four copies of one blue dot.
+fn demo_lottie_bytes(url: &str) -> Option<bytes::Bytes> {
+    let (fill, fr) = match url {
+        "demo://lottie/pulse" => return Some(bytes::Bytes::from(max_lottie::PULSE)),
+        "demo://lottie/ember" => ("[0.95,0.3,0.15,1]", 24),
+        "demo://lottie/leaf" => ("[0.2,0.8,0.35,1]", 30),
+        "demo://lottie/berry" => ("[0.8,0.2,0.55,1]", 60),
+        _ => return None,
+    };
+    let json = max_lottie::PULSE
+        .replace("[0.12,0.45,0.95,1]", fill)
+        .replace("\"fr\":30", &format!("\"fr\":{fr}"));
+    Some(bytes::Bytes::from(json.into_bytes()))
 }
 
 fn demo_row(id: i64, out: bool, text: &str, time: i64, delivery: Delivery) -> MessageRow {
@@ -2319,7 +2441,7 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
         (false, "Электрички в субботу: 9:12, 9:47, 10:20", 12),
         (false, "До завтра! 👋", 5),
     ];
-    lines
+    let mut rows: Vec<MessageRow> = lines
         .iter()
         .enumerate()
         .map(|(i, (out, text, minutes_ago))| {
@@ -2403,7 +2525,7 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
                 );
             }
             let photo = |w: i32, h: i32| Attachment::Photo {
-                photo_id: None,
+                photo_id: Some(i64::from(w) * 1000 + i64::from(h)),
                 url: format!("demo://photo/{w}x{h}"),
                 width: w,
                 height: h,
@@ -2480,7 +2602,56 @@ fn demo_history(chat_id: i64, now: i64) -> Vec<MessageRow> {
             }];
             voice
         }))
-        .collect()
+        .collect();
+    if chat_id == 1 {
+        // An outgoing photo with a caption so caption editing is one click away.
+        let mut own_photo = demo_row(
+            chat_id * 100 + 30,
+            true,
+            "Фото с места встречи — подпись",
+            now - 20_000,
+            Delivery::Sent,
+        );
+        own_photo.cid = None;
+        own_photo.attachments = vec![Attachment::Photo {
+            photo_id: Some(4242),
+            url: "demo://photo/640x420".into(),
+            width: 640,
+            height: 420,
+        }];
+        rows.push(own_photo);
+    }
+    if chat_id == 4 {
+        // News posts with several links: repeated `max.ru` addresses collapse into
+        // one preview card, and a post that already has a `SHARE` card keeps just it.
+        let mut multi = demo_row(
+            chat_id * 100 + 20,
+            false,
+            "Подробности отключения: https://max.ru/demo_rayon, схема работ https://max.ru/demo_scheme, повтор https://max.ru/demo_rayon",
+            now - 60_000,
+            Delivery::Sent,
+        );
+        multi.cid = None;
+        let mut with_share = demo_row(
+            chat_id * 100 + 21,
+            false,
+            "Карта отключений на сайте: https://example.com/water и канал https://max.ru/demo_water",
+            now - 30_000,
+            Delivery::Sent,
+        );
+        with_share.cid = None;
+        with_share.attachments.push(Attachment::Share {
+            url: "https://example.com/water".into(),
+            title: "Водоканал — отключения".into(),
+            description: "Официальная карта отключений по районам".into(),
+            host: "example.com".into(),
+            image: Some("demo://photo/640x360".into()),
+            sensitive: false,
+        });
+        rows.push(multi);
+        rows.push(with_share);
+    }
+    rows
 }
 
 // ---- real ----------------------------------------------------------------------------------
@@ -2595,6 +2766,9 @@ async fn run_logged_in(
     let http =
         Http::new(&CoreConfig::default().version.http_user_agent()).map_err(|e| e.to_string())?;
     let waiters: Arc<std::sync::Mutex<FileWaiters>> = Arc::default();
+    // Bound concurrent Lottie downloads: a catalog open queues up to a hundred
+    // files and must not open a hundred sockets at once.
+    let lottie_downloads = Arc::new(tokio::sync::Semaphore::new(4));
     let settings_hash = Arc::new(Mutex::new(String::new()));
     loop {
         tokio::select! {
@@ -3523,7 +3697,9 @@ async fn run_logged_in(
                             }
                         }
                         let cache = cache.clone();
+                        let lottie_downloads = lottie_downloads.clone();
                         tokio::spawn(async move {
+                            let _permit = lottie_downloads.acquire_owned().await.ok();
                             let _ = ui.send(match http.download(&url, MAX_LOTTIE_DOWNLOAD).await {
                                 Ok(bytes) if looks_like_lottie(&bytes) => {
                                     if let Some(cache) = &cache {
@@ -3858,21 +4034,22 @@ async fn run_logged_in(
                             });
                         });
                     }
-                    UiCommand::EditText { chat_id, message_id, text } => {
+                    UiCommand::EditText { chat_id, message_id, text, elements, attachments } => {
                         tokio::spawn(async move {
                             let result = match handle.transport() {
-                                Ok(t) => messages::edit_text(&t, chat_id, message_id, &text).await,
+                                Ok(t) => messages::edit_message(&t, chat_id, message_id, &text, &elements, &attachments).await,
                                 Err(e) => Err(e),
                             };
                             let _ = ui.send(match result {
                                 Ok(stored) => {
+                                    let attachments_omitted = stored.attaches.is_none();
                                     let names = names.read().unwrap_or_else(PoisonError::into_inner);
                                     let mut row = names.row(&stored);
                                     // The answer may leave out the status of a fresh edit.
                                     row.edited = true;
-                                    UiEvent::MessageEdited { chat_id, message: row }
+                                    UiEvent::MessageEdited { chat_id, message: row, attachments_omitted }
                                 }
-                                Err(e) => UiEvent::Notice(format!("Не удалось изменить сообщение: {}", message(&e))),
+                                Err(e) => UiEvent::EditFailed { message_id, error: message(&e) },
                             });
                         });
                     }
@@ -4854,6 +5031,7 @@ impl Names {
             },
             E::Edited { chat_id, message } => UiEvent::MessageEdited {
                 chat_id,
+                attachments_omitted: message.attaches.is_none(),
                 message: self.row(&message),
             },
             E::Deleted {

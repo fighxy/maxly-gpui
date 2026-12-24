@@ -136,16 +136,25 @@ pub async fn forward_message(
 /// Replace the text of our message (`MSG_EDIT`); the answer is the stored message. Only `text`
 /// is sent: leaving out `elements` and `attachments` is meant to keep them as they are
 /// (unverified on the real server).
-pub async fn edit_text(
+/// Edit message text, rich elements and its outgoing attachment list (`MSG_EDIT`).
+///
+/// The server requires `elements` and `attachments` to be present even when empty,
+/// and treats `attachments` as the full replacement list for the message. For a
+/// caption edit the caller passes the existing media attachments so they stay attached.
+pub async fn edit_message(
     transport: &Transport,
     chat_id: i64,
     message_id: i64,
     text: &str,
+    elements: &[max_proto::schema::types::MessageElement],
+    attachments: &[max_proto::schema::Any],
 ) -> Result<Message> {
     let params = edit::Parameters {
         chat_id,
         message_id,
         text: Some(text.to_string()),
+        elements: Some(elements.to_vec()),
+        attachments: Some(attachments.to_vec()),
         ..edit::Parameters::default()
     };
     let r: edit::Response = transport.call(Opcode::MessagingEdit, &params).await?;
@@ -340,4 +349,39 @@ pub async fn mark_unread(
         type_: Some(SET_AS_UNREAD.to_string()),
     };
     Ok(transport.call(Opcode::ChatMark, &params).await?)
+}
+
+#[cfg(test)]
+mod edit_tests {
+    #[test]
+    fn edit_parameters_always_carry_elements_and_attachments_arrays() {
+        let params = max_proto::schema::packets::messaging::edit::Parameters {
+            chat_id: 10,
+            message_id: 77,
+            text: Some("подпись".into()),
+            elements: Some(Vec::new()),
+            attachments: Some(vec![max_proto::schema::Any(rmpv::Value::Map(vec![(
+                rmpv::Value::from("_type"),
+                rmpv::Value::from("PHOTO"),
+            )]))]),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&params).expect("serialize edit parameters");
+        assert_eq!(json["text"], "подпись");
+        assert_eq!(json["elements"], serde_json::json!([]));
+        assert_eq!(json["attachments"][0]["_type"], "PHOTO");
+
+        let empty = max_proto::schema::packets::messaging::edit::Parameters {
+            elements: Some(Vec::new()),
+            attachments: Some(Vec::new()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&empty).expect("serialize empty arrays");
+        assert_eq!(json["elements"], serde_json::json!([]));
+        assert_eq!(json["attachments"], serde_json::json!([]));
+        assert!(
+            json.get("text").is_none(),
+            "None text is omitted, never empty"
+        );
+    }
 }

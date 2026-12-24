@@ -596,6 +596,11 @@ pub enum UiEvent {
         chat_id: i64,
         messages: Vec<MessageRow>,
     },
+    /// Server-confirmed unread count after our read mark moved.
+    UnreadUpdated {
+        chat_id: i64,
+        unread: i32,
+    },
     /// A page of a group/channel member list.
     Members {
         chat_id: i64,
@@ -705,6 +710,7 @@ impl UiEvent {
             UiEvent::SearchHits { .. } => "search_hits",
             UiEvent::PublicHits { .. } => "public_hits",
             UiEvent::ChatSearch { .. } => "chat_search",
+            UiEvent::UnreadUpdated { .. } => "unread_updated",
             UiEvent::Jumped { .. } => "jumped",
             UiEvent::Members { .. } => "members",
             UiEvent::InviteLinks { .. } => "invite_links",
@@ -2121,6 +2127,25 @@ async fn demo_flow(
                 }
             }
 
+            UiCommand::MarkRead {
+                chat_id,
+                message_id,
+            } => {
+                // Demo server: remaining unread incoming messages after this one.
+                let remaining = demo_histories
+                    .get(&chat_id)
+                    .and_then(|msgs| {
+                        msgs.iter()
+                            .position(|m| m.id == message_id)
+                            .map(|pos| (msgs, pos))
+                    })
+                    .map(|(msgs, pos)| msgs[pos + 1..].iter().filter(|m| !m.out).count() as i32)
+                    .unwrap_or(0);
+                let _ = ui.send(UiEvent::UnreadUpdated {
+                    chat_id,
+                    unread: remaining,
+                });
+            }
             UiCommand::OpenComments { chat_id, post_id } => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let list = demo_comments
@@ -4134,9 +4159,15 @@ async fn run_logged_in(
                     UiCommand::MarkRead { chat_id, message_id } => {
                         tokio::spawn(async move {
                             if let Ok(t) = handle.transport() {
-                                // A failed read mark is retried with the next one; nothing to show.
-                                if let Err(e) = messages::mark_read(&t, chat_id, message_id).await {
-                                    crate::trace::note(&format!("read mark failed: {e}"));
+                                // Read marks are cumulative: a later successful mark also covers
+                                // any earlier one that failed on the wire.
+                                match messages::mark_read(&t, chat_id, message_id).await {
+                                    Ok(answer) => {
+                                        if let Some(unread) = answer.unread {
+                                            let _ = ui.send(UiEvent::UnreadUpdated { chat_id, unread });
+                                        }
+                                    }
+                                    Err(e) => crate::trace::note(&format!("read mark failed: {e}")),
                                 }
                             }
                         });

@@ -19,6 +19,13 @@ pub const MIN_VISIBLE: f32 = 0.3;
 /// Slack for float rounding at the threshold.
 const EPSILON: f32 = 1e-4;
 
+/// How much of the viewport a bubble taller than [`TALL_RATIO`] of the viewport
+/// must cover to count as visible enough to read.
+pub const TALL_VIEWPORT_COVER: f32 = 0.6;
+
+/// A bubble starts counting as tall for viewport-cover rule above this multiple of viewport height.
+const TALL_RATIO: f32 = 1.5;
+
 /// Timeline position of a message: time first, then id, as the server orders them.
 pub type ReadPoint = (i64, i64);
 
@@ -67,6 +74,46 @@ pub fn newest_in_tail(messages: &[MessageRow]) -> Option<ReadPoint> {
 /// Whether `at` moves the read mark past `current`.
 pub fn is_newer(at: ReadPoint, current: Option<ReadPoint>) -> bool {
     current.is_none_or(|have| at > have)
+}
+
+/// Share of a bubble used by the read rule: either enough of the bubble itself is
+/// inside the viewport, or (for a bubble much taller than the viewport, such as a
+/// long photo or a big post) it fills a good part of the viewport and is reported
+/// with `MIN_VISIBLE` so the caller's threshold accepts it.
+pub fn effective_fraction(top: f32, height: f32, view_top: f32, view_bottom: f32) -> f32 {
+    let view_h = view_bottom - view_top;
+    if height <= 0. || view_h <= 0. {
+        return 0.;
+    }
+    if height > view_h * TALL_RATIO {
+        let shown = ((top + height).min(view_bottom) - top.max(view_top)).max(0.);
+        if shown / view_h >= TALL_VIEWPORT_COVER {
+            MIN_VISIBLE
+        } else {
+            (shown / height).min(MIN_VISIBLE - EPSILON * 2.)
+        }
+    } else {
+        visible_fraction(top, height, view_top, view_bottom)
+    }
+}
+
+/// Index of the first unread incoming message when `unread` unread messages exist
+/// (the last `unread` incoming messages of `messages`, or 0 when unread reaches
+/// past the loaded page). Callers handle `unread <= 0` by opening at the tail.
+pub fn first_unread_index(messages: &[MessageRow], unread: i32) -> usize {
+    if unread <= 0 || messages.is_empty() {
+        return 0;
+    }
+    let mut remaining = unread;
+    for (ix, m) in messages.iter().enumerate().rev() {
+        if point(m).is_some() {
+            remaining -= 1;
+            if remaining == 0 {
+                return ix;
+            }
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -154,5 +201,34 @@ mod tests {
         assert!(is_newer((20, 2), Some((20, 1))), "same time, larger id");
         assert!(!is_newer((20, 2), Some((20, 2))));
         assert!(!is_newer((10, 9), Some((20, 1))));
+    }
+
+    #[test]
+    fn first_unread_skips_own_messages_and_counts_incoming() {
+        let history = vec![
+            row(1, false, Delivery::Sent), // 0 incoming
+            row(2, true, Delivery::Sent),  // 1 own
+            row(3, false, Delivery::Sent), // 2 incoming
+            row(4, true, Delivery::Sent),  // 3 own
+            row(5, false, Delivery::Sent), // 4 incoming
+        ];
+        assert_eq!(first_unread_index(&history, 1), 4);
+        assert_eq!(first_unread_index(&history, 2), 2);
+        assert_eq!(first_unread_index(&history, 3), 0);
+        assert_eq!(first_unread_index(&history, 50), 0);
+        assert_eq!(first_unread_index(&history, 0), 0);
+    }
+
+    #[test]
+    fn tall_bubble_counts_once_enough_viewport_is_covered() {
+        // Viewport 0..200 (200px tall), bubble 800px tall (> 1.5x viewport).
+        // Only 80px of the bubble on screen: 40% of viewport covered -> counts.
+        let share = effective_fraction(0., 800., 0., 200.);
+        assert!(share + EPSILON >= MIN_VISIBLE);
+        // Only 60px (30% of viewport) covered, and 60/800 = 7.5% of bubble: below MIN_VISIBLE.
+        let share_low = effective_fraction(140., 800., 0., 200.);
+        assert!(share_low + EPSILON < MIN_VISIBLE);
+        // Normal bubble still uses its own fraction.
+        assert!((effective_fraction(180., 100., 0., 200.) - 0.2).abs() < 1e-5);
     }
 }

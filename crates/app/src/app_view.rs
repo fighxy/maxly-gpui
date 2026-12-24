@@ -836,6 +836,14 @@ impl PrivacyField {
     }
 }
 
+/// One-shot initial position of a freshly opened transcript: the tail when there
+/// are no unread messages, or the first unread bubble when `unread > 0`.
+#[derive(Clone, Copy)]
+struct InitialChatPosition {
+    chat_id: i64,
+    unread: i32,
+}
+
 /// State of the channel-post comments overlay while it is open.
 struct CommentsView {
     chat_id: i64,
@@ -1059,6 +1067,12 @@ pub struct AppView {
     read_paused_for: Option<i64>,
     /// Visibility changed; check read marks after the next frame is laid out.
     read_check_pending: bool,
+    /// Initial scroll position not yet applied for a newly opened chat.
+    initial_chat_position: Option<InitialChatPosition>,
+    /// Last `logical_scroll_top` seen in `render`, to catch every kind of scrolling.
+    last_read_scroll: Option<ListOffset>,
+    /// Bounded frame retries when viewport rows were not measured yet.
+    read_bounds_retry: u8,
     /// The newest visible bubble waiting out the read debounce: (chat, point).
     read_pending: Option<(i64, ReadPoint)>,
     /// Bumped when a debounce is replaced or cancelled, so an old timer does nothing.
@@ -1459,6 +1473,9 @@ impl AppView {
             shown_transcript: None,
             read_paused_for: None,
             read_check_pending: false,
+            initial_chat_position: None,
+            last_read_scroll: None,
+            read_bounds_retry: 0,
             read_pending: None,
             read_gen: 0,
             history_glide: 0.,
@@ -1641,17 +1658,34 @@ impl AppView {
                 }
                 h.messages.sort_by_key(|m| (m.time, m.id));
                 // `--demo-walk` sends a history without a click: open that chat.
+                let mut auto_opened = false;
                 if let Screen::Main {
                     selected, chats, ..
                 } = &mut self.screen
                     && selected.is_none()
                 {
+                    let unread = chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .map(|c| c.unread)
+                        .unwrap_or(0);
                     *selected = Some(chat_id);
-                    if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
-                        row.unread = 0;
-                    }
+                    self.initial_chat_position = Some(InitialChatPosition { chat_id, unread });
+                    auto_opened = true;
                 }
+                let same_chat_open = self.history_for == Some(chat_id);
+                let was_following = self.history_list.is_following_tail();
+                let prev_anchor = self.history_list.logical_scroll_top();
                 self.stick_history(chat_id);
+                if self.initial_chat_position.is_some() {
+                    self.history_list.set_follow_mode(FollowMode::Normal);
+                    self.try_apply_initial_position(chat_id);
+                } else if same_chat_open && !auto_opened && !was_following {
+                    // A background refresh of an open chat keeps the reader's place.
+                    self.history_list.set_follow_mode(FollowMode::Normal);
+                    self.history_list.scroll_to(prev_anchor);
+                }
+                self.invalidate_read_check();
             }
             UiEvent::Older {
                 chat_id,
@@ -2264,6 +2298,14 @@ impl AppView {
                 })
                 .detach();
             }
+            UiEvent::UnreadUpdated { chat_id, unread } => {
+                if let Screen::Main { chats, .. } = &mut self.screen
+                    && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
+                {
+                    row.unread = unread.max(0);
+                }
+                cx.notify();
+            }
             UiEvent::ReadElsewhere { chat_id, unread } => {
                 if let Screen::Main { chats, .. } = &mut self.screen
                     && let Some(row) = chats.iter_mut().find(|c| c.id == chat_id)
@@ -2600,6 +2642,7 @@ impl AppView {
                 self.page = ChatPage::Chat;
                 self.server_search = None;
                 self.server_search_loading = false;
+                self.initial_chat_position = None;
                 let h = self.histories.entry(chat_id).or_default();
                 h.messages = messages;
                 h.loading = false;
@@ -5188,6 +5231,18 @@ impl AppView {
             Screen::Main { selected, .. } => *selected,
             _ => None,
         };
+        let needs_position = current != Some(chat_id) || self.history_for != Some(chat_id);
+        if needs_position {
+            let unread = match &self.screen {
+                Screen::Main { chats, .. } => chats
+                    .iter()
+                    .find(|c| c.id == chat_id)
+                    .map(|c| c.unread)
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            self.initial_chat_position = Some(InitialChatPosition { chat_id, unread });
+        }
         if current != Some(chat_id) {
             self.queue_draft_switch(chat_id, cx);
             self.compose = None;
@@ -5214,14 +5269,13 @@ impl AppView {
         else {
             return;
         };
-        if self.read_paused_for == Some(chat_id) {
+        if current != Some(chat_id) && self.read_paused_for == Some(chat_id) {
             self.read_paused_for = None;
         }
         *selected = Some(chat_id);
         self.section = Section::Chats;
-        if let Some(row) = chats.iter_mut().find(|c| c.id == chat_id) {
-            row.unread = 0;
-        }
+        // Unread count stays until bubbles are actually shown and marked read;
+        // server answers to MarkRead / mark pushes update it progressively.
         let kind = chats.iter().find(|c| c.id == chat_id).map(|c| c.kind);
         if self.page == ChatPage::Info
             && matches!(kind, Some(ChatKind::Group | ChatKind::Channel))
@@ -5252,9 +5306,11 @@ impl AppView {
             self.history_for = Some(chat_id);
             self.cancel_pending_read();
         }
-        self.history_list.set_follow_mode(FollowMode::Tail);
-        // The read mark is sent by the visibility check after the transcript is
-        // laid out and the newest bubble has been visible for the debounce.
+        // Stop tail-following right away while an initial first-unread position is pending.
+        if self.initial_chat_position.is_some() {
+            self.history_list.set_follow_mode(FollowMode::Normal);
+        }
+        self.try_apply_initial_position(chat_id);
         self.invalidate_read_check();
         cx.notify();
     }
@@ -7285,33 +7341,85 @@ impl AppView {
         self.read_gen = self.read_gen.wrapping_add(1);
     }
 
-    /// The newest incoming message that is visible enough to count as read.
-    fn visible_read_candidate(&self, chat_id: i64) -> Option<ReadPoint> {
-        let history = self.histories.get(&chat_id)?;
+    /// Apply the pending initial position of a freshly opened transcript once its
+    /// rows exist. Returns `true` when the position was applied during this call.
+    fn try_apply_initial_position(&mut self, chat_id: i64) -> bool {
+        let Some(pending) = self.initial_chat_position else {
+            return false;
+        };
+        if pending.chat_id != chat_id || self.history_for != Some(chat_id) {
+            return false;
+        }
+        let count = self
+            .histories
+            .get(&chat_id)
+            .map(|h| h.messages.len())
+            .unwrap_or(0);
+        if count == 0 {
+            if pending.unread <= 0 {
+                self.initial_chat_position = None;
+                self.history_list.set_follow_mode(FollowMode::Tail);
+            }
+            return false;
+        }
+        self.initial_chat_position = None;
+        self.cancel_pending_read();
+        if pending.unread > 0 {
+            let ix = self
+                .histories
+                .get(&chat_id)
+                .map(|h| read_marks::first_unread_index(&h.messages, pending.unread))
+                .unwrap_or(0);
+            // Normal mode: the list must not pull itself to the bottom on layout.
+            self.history_list.set_follow_mode(FollowMode::Normal);
+            self.history_list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+        } else {
+            self.history_list.set_follow_mode(FollowMode::Tail);
+        }
+        self.read_bounds_retry = 0;
+        self.invalidate_read_check();
+        true
+    }
+
+    /// Newest incoming message visible enough to count as read, and whether some
+    /// visible rows still lack measured bounds (worth a bounded frame retry).
+    fn visible_read_candidate(&self, chat_id: i64) -> (Option<ReadPoint>, bool) {
+        let Some(history) = self.histories.get(&chat_id) else {
+            return (None, false);
+        };
         let count = history.messages.len().min(self.history_list.item_count());
         if count == 0 {
-            return None;
+            return (None, false);
         }
-        // At the tail the newest incoming message counts even if a tall bubble
-        // fills more than the viewport.
+        // At the tail the newest incoming message counts; messages below it are none.
         if self.history_list.is_following_tail() {
-            return read_marks::newest_in_tail(&history.messages[..count]);
+            return (
+                read_marks::newest_in_tail(&history.messages[..count]),
+                false,
+            );
         }
         let viewport = self.history_list.viewport_bounds();
         let (view_top, view_bottom) = (f32::from(viewport.top()), f32::from(viewport.bottom()));
         if view_bottom <= view_top {
-            return None;
+            return (None, false);
         }
         let top = self.history_list.logical_scroll_top().item_ix.min(count);
         let mut rows = Vec::new();
+        let mut missing_bounds = false;
         for ix in top..count {
             let Some(bounds) = self.history_list.bounds_for_item(ix) else {
+                // Rows in the list overdraw window can still be unmeasured on the
+                // first frame after a jump; retry a few frames rather than giving up.
+                missing_bounds = true;
                 break;
             };
             if bounds.top() >= viewport.bottom() {
                 break;
             }
-            let fraction = read_marks::visible_fraction(
+            let fraction = read_marks::effective_fraction(
                 f32::from(bounds.top()),
                 f32::from(bounds.size.height),
                 view_top,
@@ -7319,7 +7427,10 @@ impl AppView {
             );
             rows.push((ix, fraction));
         }
-        read_marks::newest_visible(&history.messages[..count], rows)
+        (
+            read_marks::newest_visible(&history.messages[..count], rows),
+            missing_bounds,
+        )
     }
 
     /// Runs after a frame is laid out: propose the newest visible bubble as the
@@ -7331,9 +7442,28 @@ impl AppView {
         let Some(chat_id) = self.shown_chat() else {
             return;
         };
-        let Some(candidate) = self.visible_read_candidate(chat_id) else {
+        // Never mark anything until the open chat reached its initial position.
+        if self
+            .initial_chat_position
+            .as_ref()
+            .is_some_and(|p| p.chat_id == chat_id)
+        {
+            return;
+        }
+        let (candidate, missing_bounds) = self.visible_read_candidate(chat_id);
+        let Some(candidate) = candidate else {
+            if missing_bounds && self.read_bounds_retry < 5 {
+                self.read_bounds_retry += 1;
+                self.invalidate_read_check();
+            }
             return;
         };
+        if missing_bounds && self.read_bounds_retry < 5 {
+            self.read_bounds_retry += 1;
+            self.invalidate_read_check();
+        } else {
+            self.read_bounds_retry = 0;
+        }
         let Some(history) = self.histories.get(&chat_id) else {
             return;
         };
@@ -7374,7 +7504,12 @@ impl AppView {
             return;
         }
         self.read_pending = None;
-        if self.shown_chat() != Some(chat_id) {
+        if self.shown_chat() != Some(chat_id)
+            || self
+                .initial_chat_position
+                .as_ref()
+                .is_some_and(|p| p.chat_id == chat_id)
+        {
             return;
         }
         let Some(history) = self.histories.get_mut(&chat_id) else {
@@ -16164,10 +16299,29 @@ impl Render for AppView {
                 self.invalidate_read_check();
             }
         }
+        let cur_scroll = self.history_list.logical_scroll_top();
+        if self.last_read_scroll != Some(cur_scroll) {
+            self.last_read_scroll = Some(cur_scroll);
+            self.read_bounds_retry = 0;
+            if shown.is_some() {
+                // Any scroll movement (wheel glide, scrollbar drag, keys, trackpad)
+                // schedules a post-layout visibility check.
+                self.invalidate_read_check();
+            }
+        }
         if self.read_check_pending {
             self.read_check_pending = false;
             if shown.is_some() {
-                cx.on_next_frame(window, |this, _window, cx| this.check_read_mark(cx));
+                cx.on_next_frame(window, |this, _window, cx| {
+                    if let Some(pos) = this.initial_chat_position
+                        && this.try_apply_initial_position(pos.chat_id)
+                    {
+                        // Position just changed: let the list lay out the new anchor
+                        // before measuring bubble visibility on the next frame.
+                        return;
+                    }
+                    this.check_read_mark(cx);
+                });
             }
         }
         if self.video.is_none()
